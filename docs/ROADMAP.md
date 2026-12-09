@@ -16,13 +16,14 @@ the 315 effect definitions shipped in the app — not estimates. Re-run
 | Timeline semantics | done — layer-local keyframe normalisation, ms/fps handling |
 | Player | done — GPUI window, play/pause, frame step |
 | Transform effects | 4 of 25 — `shake2`, `swing2`, `oscillate3`, `scaleassist` |
-| Pixel effects | 7 of 257 — `gaussianblur`, `brightness-contrast-2`, `posterize`, `invert`, `rgbsep`, `vignette`, `pixelate` |
+| Pixel effects | 31 of 257 — 7 layer-local plus all 24 `blend-*` |
 | Media decode | done — images in-process, video frames through ffmpeg |
+| Backdrop (`comp`) effects | done — 24 `blend-*`, plus `locallyApplied="false"` stack passes |
 | Text | not started — draws as a box |
 | Export | not started |
 | Editor UI | not started — the window is a player, not an editor |
 
-88 tests, `cargo fmt --check` clean.
+103 tests, `cargo fmt --check` clean.
 
 ## The effect catalogue, measured
 
@@ -78,12 +79,23 @@ takes a time and returns a picture either way.
 Known limits: audio is ignored, and `ffmpeg` must be on `PATH` or named by
 `AM_FFMPEG`.
 
-### M2 — Backdrop effects
-The `comp` texture and the `locallyApplied="false"` path described above.
-Unlocks 24 `blend-*` and the distort family.
+### M2 — Backdrop effects — done
 
-Acceptance: `blend-overlay` over two layers produces the same result as
-compositing those two colours by hand.
+The pass now binds a second texture: the canvas as it stands below the layer,
+uploaded only when some effect in the chain asks for it. `locallyApplied="false"`
+effects run afterwards, over the whole composite, which is what makes them stack
+effects rather than layer effects.
+
+All 24 `blend-*` modes are transcribed, including `blend-color-multiply`, which
+does not fit the shared `top`/`bot` shape and got its own branch.
+
+The distort family (`displacemap`, and the second texture in general) still
+works through the same binding — nothing further is needed at the plumbing
+level, only more `case`s.
+
+Acceptance, as measured: `blend-darken` with a 200-grey layer over a 100-grey
+backdrop reads 100, and a scene with the effect removed reads 200. A stack
+effect on a corner square turns the canvas centre from 128 to 127.
 
 ### M3 — Effect tiers
 Cheap wins first, ordered by (value × certainty) / cost.

@@ -138,6 +138,17 @@ fn draw_layers(
                 opacity,
             );
         }
+
+        // Non-local effects act on the composite, so they run last: after the
+        // layer and its children are down, and over the whole canvas.
+        let stack = pixel_effects(layer, t, false);
+        if !stack.is_empty() {
+            if let Some(gpu) = gpu {
+                let src = gpu.upload(canvas);
+                let out = am_render::apply_chain(gpu, src, &stack, LayerBox::default(), None);
+                *canvas = gpu.read(&out);
+            }
+        }
     }
     let _ = scene;
 }
@@ -194,7 +205,7 @@ fn draw_one(
         })
         .collect();
 
-    let chain = pixel_effects(layer, t);
+    let chain = pixel_effects(layer, t, true);
     let draw = |frame: &mut Frame| match (&picture, color) {
         (Some(image), _) => {
             // The picture is mapped through the layer's own inverse transform,
@@ -213,7 +224,19 @@ fn draw_one(
             let mut layer_frame = Frame::new(ctx.canvas_w, ctx.canvas_h);
             draw(&mut layer_frame);
             let bounds = layer_box(&points, ctx.canvas_w, ctx.canvas_h);
-            let effected = am_render::apply_chain(gpu, gpu.upload(&layer_frame), &chain, bounds);
+            // The backdrop is the canvas as it stands, which is exactly what
+            // sits below this layer — nothing has been stacked on top yet.
+            let comp = chain
+                .iter()
+                .any(am_render::needs_backdrop)
+                .then(|| gpu.upload(canvas));
+            let effected = am_render::apply_chain(
+                gpu,
+                gpu.upload(&layer_frame),
+                &chain,
+                bounds,
+                comp.as_ref(),
+            );
             composite(canvas, &gpu.read(&effected));
         }
         _ => draw(canvas),
@@ -358,10 +381,15 @@ impl Mat {
 /// The pixel effects on this layer, resolved at time `t`, in the order the
 /// original applies them. Effects that are not renderable are dropped so the
 /// layer still appears.
-fn pixel_effects(layer: &Layer, t: f32) -> Vec<PixelEffect> {
+///
+/// `local` selects which half of the list to build: `locallyApplied="true"`
+/// effects run on the layer's own pixels, the rest run on the composite after
+/// the layer and its children are down.
+fn pixel_effects(layer: &Layer, t: f32, local: bool) -> Vec<PixelEffect> {
     layer
         .effects
         .iter()
+        .filter(|effect| effect.locally_applied == local)
         .filter_map(|effect| {
             // Sensible defaults come from each effect's `<params>` block, so a
             // preset that leaves a value out behaves like the app would.
@@ -423,6 +451,8 @@ fn pixel_effects(layer: &Layer, t: f32) -> Vec<PixelEffect> {
                         screen_space: float("screenSpace", 0.0) > 0.5,
                     }
                 }
+                EffectKind::Blend(mode) => PixelEffect::Blend { mode },
+                EffectKind::BlendMultiply => PixelEffect::BlendMultiply,
                 EffectKind::Unsupported => return None,
             })
         })
@@ -697,6 +727,123 @@ mod tests {
             }
         }
         (n > 0).then(|| ((sx / n as f64) as f32, (sy / n as f64) as f32))
+    }
+
+    // ---------------------------------------------------------------- backdrop
+
+    /// Two layers: a full-frame backdrop, and a left-half layer carrying a
+    /// `blend-*` effect. The left half's colour is what the blend produced.
+    fn blend_scene(mode: &str, backdrop: &str, top: &str) -> String {
+        format!(
+            r##"<scene title="blend" width="200" height="200" totalTime="1000" fps="30">
+  <shape id="1" label="bg" startTime="0" endTime="1000" fillType="color">
+    <transform><location value="100.000000,100.000000"/></transform>
+    <fillColor value="{backdrop}"/>
+    <path d="M -100.0 -100.0L 100.0 -100.0L 100.0 100.0L -100.0 100.0L -100.0 -100.0Z"/>
+  </shape>
+  <shape id="2" label="top" startTime="0" endTime="1000" fillType="color">
+    <transform><location value="50.000000,100.000000"/></transform>
+    <fillColor value="{top}"/>
+    <path d="M -50.0 -100.0L 50.0 -100.0L 50.0 100.0L -50.0 100.0L -50.0 -100.0Z"/>
+    <effect id="com.alightcreative.effects.blend-{mode}" locallyApplied="true"/>
+  </shape>
+</scene>"##
+        )
+    }
+
+    /// `blend-darken` with a lighter layer over a darker backdrop must show the
+    /// *backdrop's* value, which it can only do by reading the composite.
+    ///
+    /// The assertion is chosen to fail in the interesting way: with no backdrop
+    /// bound, `bot` would be zero and `min(top, 0)` would be black. Seeing 100
+    /// is proof the canvas arrived; seeing 0 would mean the binding is a stub.
+    #[test]
+    fn blend_darken_shows_the_backdrop_it_read() {
+        let scene = parse_scene(&blend_scene("darken", "#FF646464", "#FFC8C8C8")).expect("parses");
+        let frame = render_with(&scene, 100.0, Some(gpu()), None);
+
+        let inside = frame.get(40, 100);
+        let backdrop = frame.get(160, 100);
+        assert_eq!(&backdrop[0..3], &[100, 100, 100], "backdrop is grey 100");
+        assert!(
+            (inside[0] as i32 - 100).abs() <= 2,
+            "darken(200, 100) is 100, got {} — 0 would mean no backdrop was bound",
+            inside[0]
+        );
+
+        // The same scene without the effect keeps the layer's own colour, so the
+        // test is measuring the blend and not just the fill.
+        let plain = parse_scene(&blend_scene("darken", "#FF646464", "#FFC8C8C8").replace(
+            r##"<effect id="com.alightcreative.effects.blend-darken" locallyApplied="true"/>"##,
+            "",
+        ))
+        .expect("parses");
+        let plain = render_with(&plain, 100.0, Some(gpu()), None);
+        assert_eq!(&plain.get(40, 100)[0..3], &[200, 200, 200]);
+    }
+
+    /// Changing only the backdrop must change the result, which rules out a
+    /// constant that merely happens to equal the expected number.
+    #[test]
+    fn blend_tracks_the_backdrop_not_a_constant() {
+        let dark = parse_scene(&blend_scene("lighten", "#FF646464", "#FFC8C8C8")).expect("parses");
+        let bright =
+            parse_scene(&blend_scene("lighten", "#FFE6E6E6", "#FFC8C8C8")).expect("parses");
+
+        let dark = render_with(&dark, 100.0, Some(gpu()), None).get(40, 100);
+        let bright = render_with(&bright, 100.0, Some(gpu()), None).get(40, 100);
+
+        assert!((dark[0] as i32 - 200).abs() <= 2, "lighten(200, 100) = 200");
+        assert!(
+            (bright[0] as i32 - 230).abs() <= 2,
+            "lighten(200, 230) = 230, got {}",
+            bright[0]
+        );
+    }
+
+    /// `locallyApplied="false"` means the effect belongs to the composite, not
+    /// to its own layer. The effect sits on a small red square in the corner but
+    /// must reach the backdrop in the middle of the canvas.
+    #[test]
+    fn a_stack_effect_reaches_past_its_own_layer() {
+        const STACK: &str = r##"<scene title="stack" width="200" height="200" totalTime="1000" fps="30">
+  <shape id="1" label="bg" startTime="0" endTime="1000" fillType="color">
+    <transform><location value="100.000000,100.000000"/></transform>
+    <fillColor value="#FF808080"/>
+    <path d="M -100.0 -100.0L 100.0 -100.0L 100.0 100.0L -100.0 100.0L -100.0 -100.0Z"/>
+  </shape>
+  <shape id="2" label="corner" startTime="0" endTime="1000" fillType="color">
+    <transform><location value="20.000000,20.000000"/></transform>
+    <fillColor value="#FFFF0000"/>
+    <path d="M -10.0 -10.0L 10.0 -10.0L 10.0 10.0L -10.0 10.0L -10.0 -10.0Z"/>
+    <effect id="com.alightcreative.effects.invert" locallyApplied="false">
+      <property name="invertRed" type="float" value="1.0"/>
+      <property name="invertGreen" type="float" value="1.0"/>
+      <property name="invertBlue" type="float" value="1.0"/>
+    </effect>
+  </shape>
+</scene>"##;
+
+        let frame = render_with(
+            &parse_scene(STACK).expect("parses"),
+            100.0,
+            Some(gpu()),
+            None,
+        );
+        let middle = frame.get(100, 100);
+        assert!(
+            (middle[0] as i32 - 127).abs() <= 2,
+            "the backdrop's 128 should read 127 once the stack is inverted, got {}",
+            middle[0]
+        );
+
+        // Without the effect the middle is untouched, proving the 127 came from
+        // the stack pass and not from the backdrop layer being drawn inverted.
+        let plain =
+            parse_scene(&STACK.replace("locallyApplied=\"false\"", "locallyApplied=\"true\""))
+                .expect("parses");
+        let plain = render_with(&plain, 100.0, Some(gpu()), None);
+        assert_eq!(plain.get(100, 100)[0], 128);
     }
 
     #[test]

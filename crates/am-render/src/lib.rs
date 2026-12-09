@@ -15,6 +15,98 @@ pub use color::{apply_color, ColorKind, ColorParams, LayerBox};
 pub use frame::Frame;
 pub use gpu::{Gpu, Texture};
 
+/// The `blend-*` modes, in the order the shader's `blend()` switch expects —
+/// the two lists are transcribed from the same source and must stay in step.
+///
+/// `blend-color-multiply` is deliberately absent: it multiplies the whole
+/// premultiplied colour by the backdrop rather than blending `top` against
+/// `bot`, so it does not fit the common signature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blend {
+    Subtract,
+    Darken,
+    Lighten,
+    Diff,
+    Divide,
+    ColorBurn,
+    ColorDodge,
+    LinearBurn,
+    LinearDodge,
+    Exclusion,
+    Overlay,
+    HardLight,
+    SoftLight,
+    SoftOverlay,
+    LinearLight,
+    VividLight,
+    PinLight,
+    DarkerColor,
+    LighterColor,
+    Color,
+    Luminance,
+    Hue,
+    Saturation,
+}
+
+impl Blend {
+    fn code(self) -> u32 {
+        match self {
+            Blend::Subtract => 0,
+            Blend::Darken => 1,
+            Blend::Lighten => 2,
+            Blend::Diff => 3,
+            Blend::Divide => 4,
+            Blend::ColorBurn => 5,
+            Blend::ColorDodge => 6,
+            Blend::LinearBurn => 7,
+            Blend::LinearDodge => 8,
+            Blend::Exclusion => 9,
+            Blend::Overlay => 10,
+            Blend::HardLight => 11,
+            Blend::SoftLight => 12,
+            Blend::SoftOverlay => 13,
+            Blend::LinearLight => 14,
+            Blend::VividLight => 15,
+            Blend::PinLight => 16,
+            Blend::DarkerColor => 17,
+            Blend::LighterColor => 18,
+            Blend::Color => 19,
+            Blend::Luminance => 20,
+            Blend::Hue => 21,
+            Blend::Saturation => 22,
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Blend> {
+        Some(match name {
+            "subtract" => Blend::Subtract,
+            "darken" => Blend::Darken,
+            "lighten" => Blend::Lighten,
+            "diff" => Blend::Diff,
+            "divide" => Blend::Divide,
+            "color-burn" => Blend::ColorBurn,
+            "color-dodge" => Blend::ColorDodge,
+            "linear-burn" => Blend::LinearBurn,
+            "linear-dodge" => Blend::LinearDodge,
+            "exclusion" => Blend::Exclusion,
+            "overlay" => Blend::Overlay,
+            "hard-light" => Blend::HardLight,
+            "soft-light" => Blend::SoftLight,
+            "soft-overlay" => Blend::SoftOverlay,
+            "linear-light" => Blend::LinearLight,
+            "vivid-light" => Blend::VividLight,
+            "pin-light" => Blend::PinLight,
+            "darker-color" => Blend::DarkerColor,
+            "lighter-color" => Blend::LighterColor,
+            "color" => Blend::Color,
+            "luminance" => Blend::Luminance,
+            "hue" => Blend::Hue,
+            "saturation" => Blend::Saturation,
+            _ => return None,
+        })
+    }
+}
+
 /// Which effect a layer asks for, resolved from its `com.alightcreative.effects.*` id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EffectKind {
@@ -25,12 +117,20 @@ pub enum EffectKind {
     RgbSep,
     Vignette,
     Pixelate,
+    Blend(Blend),
+    BlendMultiply,
     /// Recognised id, but no renderer yet. The layer is drawn unaltered so the
     /// preview stays usable instead of showing nothing.
     Unsupported,
 }
 
 pub fn classify(effect_id: &str) -> EffectKind {
+    if let Some(name) = effect_id.strip_prefix("com.alightcreative.effects.blend-") {
+        return match name {
+            "color-multiply" => EffectKind::BlendMultiply,
+            other => Blend::from_name(other).map_or(EffectKind::Unsupported, EffectKind::Blend),
+        };
+    }
     match effect_id {
         "com.alightcreative.effects.gaussianblur" => EffectKind::GaussianBlur,
         "com.alightcreative.effects.brightness-contrast-2" => EffectKind::BrightnessContrast,
@@ -88,6 +188,19 @@ pub enum PixelEffect {
         saturation: f32,
         screen_space: bool,
     },
+    Blend {
+        mode: Blend,
+    },
+    BlendMultiply,
+}
+
+/// True when the effect needs to read the composite underneath the layer. The
+/// renderer uses this to decide whether uploading the canvas is worth it.
+pub fn needs_backdrop(effect: &PixelEffect) -> bool {
+    matches!(
+        effect,
+        PixelEffect::Blend { .. } | PixelEffect::BlendMultiply
+    )
 }
 
 fn flag(on: bool) -> f32 {
@@ -100,7 +213,13 @@ fn flag(on: bool) -> f32 {
 
 /// Runs a single effect on `input`. `layer` is where the layer sits on the
 /// canvas, which the effects that measure from the layer's centre need.
-pub fn apply_one(gpu: &Gpu, input: &Texture, effect: &PixelEffect, layer: LayerBox) -> Texture {
+pub fn apply_one(
+    gpu: &Gpu,
+    input: &Texture,
+    effect: &PixelEffect,
+    layer: LayerBox,
+    comp: Option<&Texture>,
+) -> Texture {
     match *effect {
         PixelEffect::GaussianBlur { strength } => gaussian_blur(gpu, input, strength),
         PixelEffect::BrightnessContrast {
@@ -111,18 +230,21 @@ pub fn apply_one(gpu: &Gpu, input: &Texture, effect: &PixelEffect, layer: LayerB
             input,
             ColorKind::BrightnessContrast,
             ColorParams::new([brightness, contrast, 0.0, 0.0]),
+            comp,
         ),
         PixelEffect::Posterize { steps, offset } => apply_color(
             gpu,
             input,
             ColorKind::Posterize,
             ColorParams::new([steps, offset, 0.0, 0.0]),
+            comp,
         ),
         PixelEffect::Invert { red, green, blue } => apply_color(
             gpu,
             input,
             ColorKind::Invert,
             ColorParams::new([flag(red), flag(green), flag(blue), 0.0]),
+            comp,
         ),
         PixelEffect::RgbSep {
             strength,
@@ -134,6 +256,7 @@ pub fn apply_one(gpu: &Gpu, input: &Texture, effect: &PixelEffect, layer: LayerB
             input,
             ColorKind::RgbSep,
             ColorParams::new([strength, angle, center_channel as f32, mode as f32]),
+            comp,
         ),
         PixelEffect::Vignette {
             scale,
@@ -151,6 +274,7 @@ pub fn apply_one(gpu: &Gpu, input: &Texture, effect: &PixelEffect, layer: LayerB
                 .with_b([tint, 0.0, 0.0, 0.0])
                 .with_color([overlay[0], overlay[1], overlay[2], flag(punchout)])
                 .with_layer(layer),
+            comp,
         ),
         PixelEffect::Pixelate {
             size,
@@ -169,6 +293,21 @@ pub fn apply_one(gpu: &Gpu, input: &Texture, effect: &PixelEffect, layer: LayerB
                 .with_b([offset[0], offset[1], threshold, saturation])
                 .with_color([0.0, 0.0, 0.0, flag(screen_space)])
                 .with_layer(layer),
+            comp,
+        ),
+        PixelEffect::Blend { mode } => apply_color(
+            gpu,
+            input,
+            ColorKind::Blend,
+            ColorParams::new([mode.code() as f32, 0.0, 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::BlendMultiply => apply_color(
+            gpu,
+            input,
+            ColorKind::BlendMultiply,
+            ColorParams::new([0.0; 4]),
+            comp,
         ),
     }
 }
@@ -180,9 +319,77 @@ pub fn apply_chain(
     mut texture: Texture,
     chain: &[PixelEffect],
     layer: LayerBox,
+    comp: Option<&Texture>,
 ) -> Texture {
     for effect in chain {
-        texture = apply_one(gpu, &texture, effect, layer);
+        texture = apply_one(gpu, &texture, effect, layer, comp);
     }
     texture
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_blend_id_maps_to_a_mode() {
+        // The 24 ids the original ships, by their suffix.
+        let names = [
+            "color-burn",
+            "color-dodge",
+            "color-multiply",
+            "color",
+            "darken",
+            "darker-color",
+            "diff",
+            "divide",
+            "exclusion",
+            "hard-light",
+            "hue",
+            "lighten",
+            "lighter-color",
+            "linear-burn",
+            "linear-dodge",
+            "linear-light",
+            "luminance",
+            "overlay",
+            "pin-light",
+            "saturation",
+            "soft-light",
+            "soft-overlay",
+            "subtract",
+            "vivid-light",
+        ];
+        for name in names {
+            let kind = classify(&format!("com.alightcreative.effects.blend-{name}"));
+            assert_ne!(kind, EffectKind::Unsupported, "{name} is not classified");
+        }
+        // Two spot checks so a shift in the table cannot pass unnoticed.
+        assert_eq!(
+            classify("com.alightcreative.effects.blend-color-multiply"),
+            EffectKind::BlendMultiply
+        );
+        assert_eq!(
+            classify("com.alightcreative.effects.blend-overlay"),
+            EffectKind::Blend(Blend::Overlay)
+        );
+        // Modes are contiguous and unique, or the shader would run the wrong
+        // branch for one of them.
+        let mut codes: Vec<u32> = names
+            .iter()
+            .filter_map(
+                |n| match classify(&format!("com.alightcreative.effects.blend-{n}")) {
+                    EffectKind::Blend(b) => Some(b.code()),
+                    _ => None,
+                },
+            )
+            .collect();
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(
+            codes,
+            (0..23).collect::<Vec<u32>>(),
+            "23 shared modes, 0..22"
+        );
+    }
 }

@@ -32,6 +32,7 @@ is in [`docs/ROADMAP.md`](docs/ROADMAP.md).
 | Group/nested transforms | done, tested |
 | GPU effect renderer (wgpu) | 7 of 257 shader effects, tested |
 | Transform effects (shake2, swing2, oscillate3, scaleassist) | 4 of 25, tested |
+| Backdrop effects | all 24 `blend-*`, plus `locallyApplied="false"` stack passes |
 | Remaining effects | not started |
 | Media decoding | images in-process, video frames through ffmpeg |
 | Export | not started |
@@ -56,6 +57,13 @@ Two kinds of effect are supported, and they take different paths:
   same distance. All six single-pass effects share one pipeline — they differ
   only in the fragment maths selected by a `kind` uniform — so the next one costs
   a shader `case` plus an enum variant.
+- **Backdrop effects** — all 24 `blend-*`. These read the composite underneath
+  the layer through a second texture binding, which is uploaded only when an
+  effect in the chain asks for it. `blend-color-multiply` takes its own branch
+  because it multiplies the whole premultiplied colour rather than blending
+  `top` against `bot`. Effects marked `locallyApplied="false"` are the other
+  half of the same idea: they run over the finished composite instead of their
+  own layer, so an effect on a small corner square can reach the whole frame.
 
   Most of these are built for **premultiplied** colour (`invert` computes
   `alpha - channel`, brightness/contrast scales by `alpha`, `vignette` squares

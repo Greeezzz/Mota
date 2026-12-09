@@ -61,6 +61,24 @@ const TRANSFORM_SINKS: [(&str, &str); 7] = [
     ("z", "z"),
 ];
 
+/// Reads an `<effect>` element onto the layer being built. Shared by the
+/// `Start` and `Empty` arms: quick-xml reports `<effect .../>` as `Empty`, and
+/// every `blend-*` effect has no parameters at all, so dropping the empty form
+/// dropped all 24 of them.
+fn push_effect(stack: &mut [Layer], e: &quick_xml::events::BytesStart) {
+    if let Some(l) = stack.last_mut() {
+        let id = attr(e, "id").unwrap_or_default();
+        let locally_applied = attr(e, "locallyApplied")
+            .map(|v| v == "true")
+            .unwrap_or(false);
+        l.effects.push(Effect {
+            id,
+            locally_applied,
+            properties: Vec::new(),
+        });
+    }
+}
+
 /// Parses a scene document. Accepts a bare `<scene>` or a whole preset pack
 /// (a root element containing many `<scene>` children) — in the latter case the
 /// first scene is returned.
@@ -124,19 +142,7 @@ pub fn parse_scene(xml: &str) -> Result<Scene, ImportError> {
                             }
                         }
                     }
-                    "effect" => {
-                        if let Some(l) = stack.last_mut() {
-                            let id = attr(&e, "id").unwrap_or_default();
-                            let locally_applied = attr(&e, "locallyApplied")
-                                .map(|v| v == "true")
-                                .unwrap_or(false);
-                            l.effects.push(Effect {
-                                id,
-                                locally_applied,
-                                properties: Vec::new(),
-                            });
-                        }
-                    }
+                    "effect" => push_effect(&mut stack, &e),
                     "property" => {
                         if let Some(l) = stack.last_mut() {
                             if let Some(eff) = l.effects.last_mut() {
@@ -169,6 +175,7 @@ pub fn parse_scene(xml: &str) -> Result<Scene, ImportError> {
             Event::Empty(e) => {
                 let name = tag_name(e.name().as_ref());
                 match name.as_str() {
+                    "effect" => push_effect(&mut stack, &e),
                     "media" => {
                         if let Some(s) = scene.as_mut() {
                             s.media.push(media_from_attrs(&e));
@@ -841,6 +848,30 @@ mod tests {
             parse_scene("<html></html>"),
             Err(ImportError::NotAScene)
         ));
+    }
+
+    /// `<effect .../>` is a self-closing element, which quick-xml reports as
+    /// `Empty` rather than `Start`. All 24 `blend-*` effects have no parameters,
+    /// so every one of them is written this way — when the `Empty` arm did not
+    /// know about effects, they were silently dropped and the layer rendered
+    /// unaltered.
+    #[test]
+    fn an_effect_without_properties_still_attaches() {
+        const XML: &str = r#"<scene title="t" width="10" height="10" totalTime="100" fps="30">
+  <shape id="1" label="a">
+    <effect id="com.alightcreative.effects.blend-darken" locallyApplied="true"/>
+    <effect id="com.alightcreative.effects.invert" locallyApplied="false">
+      <property name="invertRed" type="float" value="0.0"/>
+    </effect>
+  </shape>
+</scene>"#;
+        let scene = parse_scene(XML).expect("parses");
+        let effects = &scene.layers[0].effects;
+        assert_eq!(effects.len(), 2, "the self-closing effect must survive");
+        assert_eq!(effects[0].id, "com.alightcreative.effects.blend-darken");
+        assert!(effects[0].locally_applied);
+        assert!(!effects[1].locally_applied);
+        assert_eq!(effects[1].properties.len(), 1, "properties still bind");
     }
 
     #[test]

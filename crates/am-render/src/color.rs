@@ -15,6 +15,7 @@
 
 use bytemuck::{Pod, Zeroable};
 
+use crate::frame::Frame;
 use crate::gpu::{sampler_entry, texture_entry, uniform_entry, Gpu, Texture};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +34,11 @@ pub enum ColorKind {
     /// `pixelate`: `a`: size, stretch, vignette, angle; `b`: offset x/y,
     /// threshold, saturation; `color.w`: screen-space switch.
     Pixelate,
+    /// Any of the 24 `blend-*` modes. `a.x` selects which — see `Blend` in the
+    /// renderer crate for the order. Reads the backdrop through `comp`.
+    Blend,
+    /// `blend-color-multiply`, which does not fit the shared `top`/`bot` shape.
+    BlendMultiply,
 }
 
 impl ColorKind {
@@ -44,6 +50,8 @@ impl ColorKind {
             ColorKind::RgbSep => 3,
             ColorKind::Vignette => 4,
             ColorKind::Pixelate => 5,
+            ColorKind::Blend => 6,
+            ColorKind::BlendMultiply => 7,
         }
     }
 }
@@ -154,6 +162,9 @@ struct Params {
 @group(0) @binding(0) var<uniform> u: Params;
 @group(0) @binding(1) var samp: sampler;
 @group(0) @binding(2) var t_input: texture_2d<f32>;
+// The composite below the layer. Always bound; a 1x1 transparent stand-in when
+// the effect does not read it.
+@group(0) @binding(3) var t_comp: texture_2d<f32>;
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
@@ -211,6 +222,119 @@ fn fmod2(v: vec2<f32>, y: vec2<f32>) -> vec2<f32> {
 fn layer_norm(uv: vec2<f32>) -> vec2<f32> {
     let origin = u.layer_center - u.layer_size * 0.5;
     return (uv - origin) / u.layer_size;
+}
+
+// The usual branchless rgb<->hsv from the original's blend shaders, kept as it
+// is rather than replaced with a nicer formulation: the point is to agree.
+fn rgb2hsv(c: vec3<f32>) -> vec3<f32> {
+    let K = vec4<f32>(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+    let p = mix(
+        vec4<f32>(c.b, c.g, K.w, K.z),
+        vec4<f32>(c.g, c.b, K.x, K.y),
+        vec4<f32>(step(c.b, c.g)),
+    );
+    let q = mix(
+        vec4<f32>(p.x, p.y, p.w, c.r),
+        vec4<f32>(c.r, p.y, p.z, p.x),
+        vec4<f32>(step(p.x, c.r)),
+    );
+    let d = q.x - min(q.w, q.y);
+    let e = 1.0e-10;
+    return vec3<f32>(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);
+}
+
+fn hsv2rgb(c: vec3<f32>) -> vec3<f32> {
+    let K = vec4<f32>(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+    let p = abs(fract(vec3<f32>(c.x) + K.xyz) * 6.0 - vec3<f32>(K.w));
+    return vec3<f32>(c.z) * mix(vec3<f32>(K.x), clamp(p - vec3<f32>(K.x), vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(c.y));
+}
+
+// `length(luminanceWeighting * v)` from the original — an L2 norm of the
+// weighted channels, not a dot product. Different number, so it is spelled out.
+fn weighted_len(v: vec3<f32>) -> f32 {
+    return length(LUMINANCE * v);
+}
+
+/// The 24 `blend-*` modes, transcribed from each effect's own GLSL.
+///
+/// `top` is the layer, `bot` is the backdrop premultiplied by the layer's alpha,
+/// exactly as the originals compute them. Mode order is mirrored by `Blend` in
+/// the crate root — the two must stay in step.
+fn blend(top: vec3<f32>, bot: vec3<f32>, mode: u32) -> vec3<f32> {
+    switch mode {
+        case 0u: { return bot - top; }                                   // subtract
+        case 1u: { return min(top, bot); }                               // darken
+        case 2u: { return max(top, bot); }                               // lighten
+        case 3u: { return abs(bot - top); }                              // diff
+        case 4u: { return bot / top; }                                   // divide
+        case 5u: { return vec3<f32>(1.0) - (vec3<f32>(1.0) - bot) / top; }        // color-burn
+        case 6u: { return bot / (vec3<f32>(1.0) - top); }                // color-dodge
+        case 7u: { return top + bot - vec3<f32>(1.0); }                  // linear-burn
+        case 8u: { return bot + top; }                                   // linear-dodge
+        case 9u: { return vec3<f32>(0.5) - 2.0 * (bot - vec3<f32>(0.5)) * (top - vec3<f32>(0.5)); } // exclusion
+        case 10u: {                                                      // overlay
+            let t = step(vec3<f32>(0.5), bot);
+            return t * (vec3<f32>(1.0) - (vec3<f32>(1.0) - 2.0 * (bot - vec3<f32>(0.5))) * (vec3<f32>(1.0) - top))
+                + (vec3<f32>(1.0) - t) * (2.0 * bot * top);
+        }
+        case 11u: {                                                      // hard-light
+            let t = step(vec3<f32>(0.5), top);
+            return t * (vec3<f32>(1.0) - (vec3<f32>(1.0) - bot) * (vec3<f32>(1.0) - 2.0 * (top - vec3<f32>(0.5))))
+                + (vec3<f32>(1.0) - t) * (bot * (2.0 * top));
+        }
+        case 12u: {                                                      // soft-light
+            let t = step(vec3<f32>(0.5), top);
+            return t * (vec3<f32>(1.0) - (vec3<f32>(1.0) - bot) * (vec3<f32>(1.0) - (top - vec3<f32>(0.5))))
+                + (vec3<f32>(1.0) - t) * (bot * (top + vec3<f32>(0.5)));
+        }
+        case 13u: {                                                      // soft-overlay
+            let t = step(vec3<f32>(0.5), bot);
+            return t * (vec3<f32>(1.0) - (vec3<f32>(1.0) - bot) * (vec3<f32>(1.0) - (top - vec3<f32>(0.5))))
+                + (vec3<f32>(1.0) - t) * (bot * (top + vec3<f32>(0.5)));
+        }
+        case 14u: {                                                      // linear-light
+            let t = step(vec3<f32>(0.5), top);
+            return t * (bot + 2.0 * (top - vec3<f32>(0.5)))
+                + (vec3<f32>(1.0) - t) * (bot + 2.0 * top - vec3<f32>(1.0));
+        }
+        case 15u: {                                                      // vivid-light
+            let t = step(vec3<f32>(0.5), top);
+            return t * (vec3<f32>(1.0) - (vec3<f32>(1.0) - bot) * (2.0 * (top - vec3<f32>(0.5))))
+                + (vec3<f32>(1.0) - t) * (bot * (vec3<f32>(1.0) - 2.0 * top));
+        }
+        case 16u: {                                                      // pin-light
+            let t = step(vec3<f32>(0.5), top);
+            return t * max(bot, 2.0 * (top - vec3<f32>(0.5)))
+                + (vec3<f32>(1.0) - t) * min(bot, 2.0 * top);
+        }
+        case 17u: {                                                      // darker-color
+            return select(top, bot, weighted_len(top) > weighted_len(bot));
+        }
+        case 18u: {                                                      // lighter-color
+            return select(bot, top, weighted_len(top) > weighted_len(bot));
+        }
+        case 19u: {                                                      // color
+            let b = rgb2yuv(bot);
+            let t = rgb2yuv(top);
+            return yuv2rgb(vec3<f32>(b.x, t.y, t.z));
+        }
+        case 20u: {                                                      // luminance
+            let b = rgb2yuv(bot);
+            let t = rgb2yuv(top);
+            return yuv2rgb(vec3<f32>(t.x, b.y, b.z));
+        }
+        case 21u: {                                                      // hue
+            let b = rgb2hsv(bot);
+            let t = rgb2hsv(top);
+            return hsv2rgb(vec3<f32>(t.x, b.y, b.z));
+        }
+        case 22u: {                                                      // saturation
+            let b = rgb2hsv(bot);
+            let t = rgb2hsv(top);
+            return hsv2rgb(vec3<f32>(b.x, t.y, b.z));
+        }
+        default: { return top; }
+    }
 }
 
 @fragment
@@ -343,6 +467,20 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
             let fade = step(1.5, u.a.x) * u.a.z * dist_center;
             return mix(c, vec4<f32>(cubed, c.a * c.a * c.a), fade);
         }
+        case 6u: {
+            let comp = textureSampleLevel(t_comp, samp, v.uv, 0.0);
+            let top = mid.rgb;
+            let bot = comp.rgb * mid.a;
+            return vec4<f32>(blend(top, bot, u32(round(u.a.x))), mid.a);
+        }
+        case 7u: {
+            // `blend-color-multiply` is the one that does not use `bot`: it
+            // multiplies the whole premultiplied colour by the backdrop laid
+            // over white, so it folds in the backdrop's alpha as well.
+            let comp = textureSampleLevel(t_comp, samp, v.uv, 0.0);
+            let backgrnd = (vec4<f32>(1.0) * (1.0 - comp.a)) + comp * comp.a;
+            return mid * backgrnd;
+        }
         default: {
             return mid;
         }
@@ -351,8 +489,15 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
 "#;
 
 /// Runs `kind` over `input`. `params` carries the effect's scalars, plus the
-/// layer box for the effects that measure from it.
-pub fn apply_color(gpu: &Gpu, input: &Texture, kind: ColorKind, params: ColorParams) -> Texture {
+/// layer box for the effects that measure from it. `comp` is the composite
+/// below the layer, which only the `blend-*` modes read.
+pub fn apply_color(
+    gpu: &Gpu,
+    input: &Texture,
+    kind: ColorKind,
+    params: ColorParams,
+    comp: Option<&Texture>,
+) -> Texture {
     let out = gpu.texture(input.width, input.height);
 
     // ponytail: pipeline rebuilt per call. Effect chains are short and this
@@ -369,7 +514,12 @@ pub fn apply_color(gpu: &Gpu, input: &Texture, kind: ColorKind, params: ColorPar
         .device
         .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("color_effect bgl"),
-            entries: &[uniform_entry(0), sampler_entry(1), texture_entry(2)],
+            entries: &[
+                uniform_entry(0),
+                sampler_entry(1),
+                texture_entry(2),
+                texture_entry(3),
+            ],
         });
 
     let layout = gpu
@@ -436,6 +586,17 @@ pub fn apply_color(gpu: &Gpu, input: &Texture, kind: ColorKind, params: ColorPar
     gpu.queue
         .write_buffer(&buffer, 0, bytemuck::bytes_of(&uniform));
 
+    // A 1x1 transparent stand-in keeps the layout fixed, so an effect that
+    // gains a backdrop later does not need a second pipeline.
+    let dummy;
+    let comp = match comp {
+        Some(t) => t,
+        None => {
+            dummy = gpu.upload(&Frame::new(1, 1));
+            &dummy
+        }
+    };
+
     let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("color_effect bind group"),
         layout: &bgl,
@@ -451,6 +612,10 @@ pub fn apply_color(gpu: &Gpu, input: &Texture, kind: ColorKind, params: ColorPar
             wgpu::BindGroupEntry {
                 binding: 2,
                 resource: wgpu::BindingResource::TextureView(&input.view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&comp.view),
             },
         ],
     });
@@ -520,6 +685,7 @@ mod tests {
             &input,
             ColorKind::Invert,
             ColorParams::new([1.0; 4]),
+            None,
         ));
         assert_eq!(out.get(8, 8), [0, 0, 0, 255]);
     }
@@ -535,6 +701,7 @@ mod tests {
             &input,
             ColorKind::Invert,
             ColorParams::new([0.0, 1.0, 0.0, 0.0]),
+            None,
         ));
         // Red off, green on, blue off. Green was 0, opaque, so it becomes 255.
         assert_eq!(out.get(8, 8), [255, 255, 255, 255]);
@@ -553,6 +720,7 @@ mod tests {
             &input,
             ColorKind::Posterize,
             ColorParams::new([4.0, 0.0, 0.0, 0.0]),
+            None,
         ));
 
         let levels: std::collections::BTreeSet<u8> = (0..256).map(|x| out.get(x, 0)[0]).collect();
@@ -580,6 +748,7 @@ mod tests {
                 &input,
                 ColorKind::BrightnessContrast,
                 ColorParams::new(a),
+                None,
             ));
             let pixels = out.data.as_chunks::<4>().0;
             pixels.iter().map(|p| p[0] as f32).sum::<f32>() / pixels.len() as f32
@@ -612,12 +781,14 @@ mod tests {
             &input,
             ColorKind::BrightnessContrast,
             ColorParams::new([0.0, 0.0, 0.0, 0.0]),
+            None,
         ));
         let punchy = gpu.read(&apply_color(
             gpu,
             &input,
             ColorKind::BrightnessContrast,
             ColorParams::new([0.0, 1.0, 0.0, 0.0]),
+            None,
         ));
 
         assert!(
@@ -652,6 +823,7 @@ mod tests {
             // strength is a fraction of the frame, so 0.15 is ~2.4 px at this
             // width — the app's own default, and roughly how it is used.
             ColorParams::new([0.15, 0.0, 1.0, 2.0]), // angle 0, centre green, "light" mode
+            None,
         ));
 
         // Past the bar's right edge there must now be red, and still no green.
@@ -684,6 +856,7 @@ mod tests {
             ColorParams::new([0.95, 1.5, 0.5, 0.8])
                 .with_b([0.2, 0.0, 0.0, 0.0])
                 .with_color([0.0, 0.0, 0.0, 0.0]),
+            None,
         ));
 
         let middle = out.get(n / 2, n / 2)[0];
@@ -725,6 +898,7 @@ mod tests {
             ColorParams::new([0.95, 1.5, 0.5, 1.0])
                 .with_b([0.0, 0.0, 0.0, 0.0])
                 .with_color([0.0, 0.0, 0.0, 1.0]), // punchout on
+            None,
         ));
 
         assert_eq!(out.get(n / 2, n / 2)[3], 255, "centre stays solid");
@@ -753,6 +927,7 @@ mod tests {
             ColorParams::new([20.0, 0.0, 0.0, 0.0])
                 .with_b([0.0, 0.0, 0.0, 0.0])
                 .with_color([0.0, 0.0, 0.0, 0.0]),
+            None,
         ));
 
         let row: Vec<u8> = (0..n).map(|x| out.get(x, 64)[0]).collect();
