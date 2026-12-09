@@ -45,10 +45,18 @@ Two kinds of effect are supported, and they take different paths:
 - **Transform effects** — `shake2`, `swing2`, `oscillate3`, `scaleassist`. These
   are scripts in the original, not shaders: they move, turn or scale the layer
   before it is drawn. Transcribed into `am-core::transform_effects`.
-- **Pixel effects** — `gaussian blur` so far. Its four passes and its
-  incremental-gaussian kernel are a direct port of the shader in the app's own
-  `gaussianblur.xml`, so a strength of `0.6` gives the same radius here as it
-  does there. Everything else currently shows its layer unblurred.
+- **Pixel effects** — `gaussian blur`, `brightness-contrast-2`, `posterize`,
+  `invert`, `rgbsep`. These are direct transcriptions of the GLSL in the app's
+  own effect definitions, so a slider value means the same thing here: a blur
+  strength of `0.6` gives the same radius, `posterize` band boundaries land in
+  the same place, and `rgbsep` splits the same channel by the same distance.
+  All four colour effects share one pipeline — they differ only in the fragment
+  maths selected by a `kind` uniform — so the next one costs a shader `case`
+  plus an enum variant.
+
+  Most of these are built for **premultiplied** colour (`invert` computes
+  `alpha - channel`, brightness/contrast scales by `alpha`), which is exactly
+  what this pipeline stores, so nothing is converted at the boundary.
 
 Two implementation notes worth knowing:
 
@@ -61,7 +69,7 @@ Two implementation notes worth knowing:
   compile as soon as GPUI's own `windows` dependency is in the same tree.
 
 Not done yet: media decoding (image and video layers draw as a placeholder tint),
-the other 314 effects, text shaping (text draws as a box), and export.
+the remaining ~310 effects, text shaping (text draws as a box), and export.
 
 ## Using the CLI
 
@@ -114,9 +122,9 @@ Time semantics that are easy to get wrong and are handled here:
 
 ## Not implemented
 
-* Rendering the 269 shader-based effects. Their GLSL is proprietary; the plan is
-  to reimplement the popular ones (shake2, swing2, oscillate3, blurs, chromatic
-  split, transforms) in WGSL against the parameter catalogue in `data/`.
+* Rendering most of the 310 remaining effects. Their GLSL is proprietary; the
+  approach is to reimplement the popular ones in WGSL against the parameter
+  catalogue in `data/`, which is what produced the four colour effects above.
 * The 38 JS-scripted effects (`AM.simplexNoise`, `AM.log`, `AM.triangle`), which
   would need a small script host.
 * Alight Cloud share-link resolution. The share page only exposes a thumbnail;

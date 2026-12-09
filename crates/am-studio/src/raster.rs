@@ -8,7 +8,7 @@
 
 use am_core::scene::{Fill, Layer, LayerKind, Scene};
 use am_core::Color;
-use am_render::{classify, gaussian_blur, EffectKind, Frame, Gpu};
+use am_render::{classify, EffectKind, Frame, Gpu, PixelEffect};
 
 use crate::path;
 
@@ -151,15 +151,15 @@ fn draw_one(
         })
         .collect();
 
-    match (blur_strength(layer, t), gpu) {
-        (Some(strength), Some(gpu)) => {
-            // Blur the layer on its own, then stack it: a layer-local effect must
-            // not smear what is already underneath it.
+    let chain = pixel_effects(layer, t);
+    match gpu {
+        Some(gpu) if !chain.is_empty() => {
+            // Effects are layer-local, so they run on the layer's own pixels
+            // before it is stacked: a blur must not smear what is underneath.
             let mut layer_frame = Frame::new(ctx.canvas_w, ctx.canvas_h);
             fill_polygon(&mut layer_frame, &points, color, alpha);
-            let texture = gpu.upload(&layer_frame);
-            let blurred = gpu.read(&gaussian_blur(gpu, &texture, strength));
-            composite(canvas, &blurred);
+            let effected = am_render::apply_chain(gpu, gpu.upload(&layer_frame), &chain);
+            composite(canvas, &gpu.read(&effected));
         }
         _ => fill_polygon(canvas, &points, color, alpha),
     }
@@ -218,15 +218,47 @@ impl Mat {
     }
 }
 
-/// The strength of a locally-applied gaussian blur on this layer, if any.
-fn blur_strength(layer: &Layer, t: f32) -> Option<f32> {
-    layer.effects.iter().find_map(|effect| {
-        if classify(&effect.id) != EffectKind::GaussianBlur {
-            return None;
-        }
-        let strength = effect.prop("strength")?.as_float_at(t);
-        (strength > 0.0001).then_some(strength)
-    })
+/// The pixel effects on this layer, resolved at time `t`, in the order the
+/// original applies them. Effects that are not renderable are dropped so the
+/// layer still appears.
+fn pixel_effects(layer: &Layer, t: f32) -> Vec<PixelEffect> {
+    layer
+        .effects
+        .iter()
+        .filter_map(|effect| {
+            // Sensible defaults come from each effect's `<params>` block, so a
+            // preset that leaves a value out behaves like the app would.
+            let float = |name: &str, default: f32| effect.float_at(name, t).unwrap_or(default);
+            Some(match classify(&effect.id) {
+                EffectKind::GaussianBlur => {
+                    let strength = float("strength", 0.0);
+                    // The original short-circuits at zero and returns its input,
+                    // so a zero-strength blur is dropped rather than run.
+                    (strength > 0.0001).then_some(PixelEffect::GaussianBlur { strength })?
+                }
+                EffectKind::BrightnessContrast => PixelEffect::BrightnessContrast {
+                    brightness: float("brightness", 0.0),
+                    contrast: float("contrast", 0.0),
+                },
+                EffectKind::Posterize => PixelEffect::Posterize {
+                    steps: float("stepCount", 10.0),
+                    offset: float("offset", 0.0),
+                },
+                EffectKind::Invert => PixelEffect::Invert {
+                    red: float("invertRed", 1.0) > 0.5,
+                    green: float("invertGreen", 1.0) > 0.5,
+                    blue: float("invertBlue", 1.0) > 0.5,
+                },
+                EffectKind::RgbSep => PixelEffect::RgbSep {
+                    strength: float("strength", 0.15),
+                    angle: float("angle", 0.0),
+                    center_channel: float("centerChannel", 1.0).clamp(0.0, 2.0) as u32,
+                    mode: float("mode", 2.0).clamp(0.0, 3.0) as u32,
+                },
+                EffectKind::Unsupported => return None,
+            })
+        })
+        .collect()
 }
 
 fn fill_all(frame: &mut Frame, color: Color) {
@@ -521,5 +553,77 @@ mod tests {
         let before = frame.get(0, 0);
         unpremultiply(&mut frame);
         assert_eq!(frame.get(0, 0), before);
+    }
+
+    /// A mid-grey box with `invert` on it comes out mid-grey-again (1 - 0.5),
+    /// while the black backdrop stays black. That second half is the point: an
+    /// invert applied to the whole frame would turn the backdrop white.
+    #[test]
+    fn a_pixel_effect_runs_on_the_layer_only() {
+        let scene = parse_scene(
+            r##"<?xml version='1.0' encoding='UTF-8' ?>
+<scene title="invert" width="200" height="200" totalTime="1000" fps="30">
+  <shape id="1" label="box" startTime="0" endTime="1000" fillType="color">
+    <transform><location value="100.000000,100.000000"/></transform>
+    <fillColor value="#FF808080"/>
+    <path d="M -40.0 -40.0L 40.0 -40.0L 40.0 40.0L -40.0 40.0L -40.0 -40.0Z"/>
+    <effect id="com.alightcreative.effects.invert" locallyApplied="true">
+      <property name="invertRed" type="bool" value="true"/>
+      <property name="invertGreen" type="bool" value="true"/>
+      <property name="invertBlue" type="bool" value="true"/>
+    </effect>
+  </shape>
+</scene>"##,
+        )
+        .expect("parses");
+
+        let gpu = Gpu::new().expect("no GPU adapter available");
+        let frame = render(&scene, 100.0, Some(&gpu));
+
+        let centre = frame.get(100, 100);
+        assert!(
+            centre[0].abs_diff(127) <= 2,
+            "128 inverted is 127, got {centre:?}"
+        );
+        assert_eq!(
+            frame.get(2, 2),
+            [0, 0, 0, 255],
+            "the backdrop must not be inverted with the layer"
+        );
+    }
+
+    /// Two effects on one layer must both land, and in list order.
+    #[test]
+    fn effects_stack_in_order() {
+        let scene = parse_scene(
+            r##"<?xml version='1.0' encoding='UTF-8' ?>
+<scene title="stack" width="200" height="200" totalTime="1000" fps="30">
+  <shape id="1" label="box" startTime="0" endTime="1000" fillType="color">
+    <transform><location value="100.000000,100.000000"/></transform>
+    <fillColor value="#FF808080"/>
+    <path d="M -40.0 -40.0L 40.0 -40.0L 40.0 40.0L -40.0 40.0L -40.0 -40.0Z"/>
+    <effect id="com.alightcreative.effects.posterize" locallyApplied="true">
+      <property name="stepCount" type="float" value="2.0"/>
+    </effect>
+    <effect id="com.alightcreative.effects.brightness-contrast-2" locallyApplied="true">
+      <property name="brightness" type="float" value="0.5"/>
+    </effect>
+  </shape>
+</scene>"##,
+        )
+        .expect("parses");
+
+        let gpu = Gpu::new().expect("no GPU adapter available");
+        let frame = render(&scene, 100.0, Some(&gpu));
+
+        // 0x80 is 0.502. Posterising to 2 steps snaps it to 0.475 (121), then
+        // +0.5 brightness lifts it to 0.975 (249). Either effect alone gives a
+        // different number — 121 or a clipped 255 — so this pins the run order.
+        let px = frame.get(100, 100);
+        assert!(
+            px[0] > 230,
+            "posterize must run before the lift; brightness alone would clip to 255, got {px:?}"
+        );
+        assert!(px[0] < 255, "posterize must have run first, got {px:?}");
     }
 }
