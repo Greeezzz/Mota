@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/am-core", "crates/am-import", "crates/am-cli", "crates/am-studio"]
+members = ["crates/am-core", "crates/am-import", "crates/am-cli", "crates/am-studio", "crates/am-render"]
 
 [workspace.package]
 version = "0.1.0"

@@ -1,0 +1,31 @@
+<?xml version='1.0' encoding='UTF-8' ?>
+<!--
+  A scene for checking the blur renderer by eye: two identical bars, the left
+  one sharp and the right one with a gaussian blur on it. If the renderer works
+  the right bar has soft edges and the left one stays crisp.
+
+  Not exported by any app; written by hand for this repository.
+-->
+<scene title="blur-check" width="720" height="720" exportWidth="720" exportHeight="720"
+       bgcolor="#FF12121A" totalTime="1000" fps="30" modifiedTime="1700000000000"
+       amver="106" ffver="101" am="am-studio/0.1" amplatform="android">
+
+  <shape id="1" label="sharp" startTime="0" endTime="1000" fillType="color" s=".rect">
+    <transform>
+      <location value="200.000000,300.000000"/>
+    </transform>
+    <fillColor value="#FFD9A6B5"/>
+    <path d="M -110.0 -70.0L 110.0 -70.0L 110.0 70.0L -110.0 70.0L -110.0 -70.0Z"/>
+  </shape>
+
+  <shape id="2" label="blurred" startTime="0" endTime="1000" fillType="color" s=".rect">
+    <transform>
+      <location value="520.000000,300.000000"/>
+    </transform>
+    <fillColor value="#FFD9A6B5"/>
+    <path d="M -110.0 -70.0L 110.0 -70.0L 110.0 70.0L -110.0 70.0L -110.0 -70.0Z"/>
+    <effect id="com.alightcreative.effects.gaussianblur" locallyApplied="true">
+      <property name="strength" type="float" value="0.600000"/>
+    </effect>
+  </shape>
+</scene>

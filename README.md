@@ -11,7 +11,8 @@ am-studio/
 ├── crates/am-core      scene model: easing curves, keyframes, layers
 ├── crates/am-import    scene XML + project package (.alight / zip) reader
 ├── crates/am-cli       headless inspector: inspect / package / sample / ease
-├── crates/am-studio    GPUI desktop app
+├── crates/am-render    wgpu effect renderer (gaussian blur so far)
+├── crates/am-studio    GPUI desktop app + CPU compositor
 └── data/effects.json   parameter catalogue for the 315 built-in effects
 ```
 
@@ -25,9 +26,36 @@ am-studio/
 | Project package reading + media relink by SHA-1 | done, tested |
 | Effect parameter catalogue (315 effects, 2862 params) | generated |
 | Headless CLI | done |
-| GPUI app | window, playback, layer painting |
-| Effect renderer (WGSL) | not started |
+| Group/nested transforms | done, tested |
+| GPU effect renderer (wgpu) | gaussian blur, tested |
+| Other 314 effects | not started |
+| Media decoding (image/video) | not started |
 | Export | not started |
+
+## Rendering
+
+Each frame is composited on the CPU in premultiplied alpha, then handed to GPUI
+as one image. Layers that carry a supported effect are rasterised on their own,
+pushed through the GPU, and stacked on top — so a layer-local blur never smears
+what is underneath it.
+
+Supported today: **gaussian blur**, the first of the 315 catalogue entries. Its
+four passes and its incremental-gaussian kernel are a direct port of the shader
+in the app's own `gaussianblur.xml`, so a strength of `0.6` gives the same radius
+here as it does there. Everything else currently shows its layer unblurred.
+
+Two implementation notes worth knowing:
+
+- **Float intermediates.** The working textures are `Rgba16Float`, not 8-bit.
+  Effect stacks multiply rounding error, and a soft tail or a thin glow quantises
+  to nothing at 8 bits.
+- **Vulkan only.** The wgpu build enables just the Vulkan backend. The DX12 one
+  pulls in `gpu-allocator`, whose `windows` version range lets cargo bind it to a
+  different copy of the `windows` crate than `wgpu-hal` uses — which fails to
+  compile as soon as GPUI's own `windows` dependency is in the same tree.
+
+Not done yet: media decoding (image and video layers draw as a placeholder tint),
+the other 314 effects, text shaping (text draws as a box), and export.
 
 ## Using the CLI
 
