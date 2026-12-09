@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = ["crates/am-core", "crates/am-import", "crates/am-cli", "crates/am-studio"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+am-core = { path = "crates/am-core" }
+am-import = { path = "crates/am-import" }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

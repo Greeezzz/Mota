@@ -1,0 +1,11 @@
+[package]
+name = "am-import"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Reads Alight Motion scene XML and .alight project packages"
+
+[dependencies]
+am-core = { workspace = true }
+quick-xml = "0.36"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }

@@ -1,0 +1,15 @@
+[package]
+name = "am-studio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Desktop player for Alight Motion presets, built on GPUI"
+
+[[bin]]
+name = "am-studio"
+path = "src/main.rs"
+
+[dependencies]
+am-core = { workspace = true }
+am-import = { workspace = true }
+gpui = "0.2.2"

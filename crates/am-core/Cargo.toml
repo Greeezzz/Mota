@@ -1,0 +1,8 @@
+[package]
+name = "am-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Alight Motion compatible scene model: easing, keyframes, layers"
+
+[dependencies]

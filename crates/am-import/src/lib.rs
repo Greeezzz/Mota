@@ -1,0 +1,863 @@
+//! Parses Alight Motion's `<scene>` XML into [`am_core::Scene`].
+//!
+//! The format is documented by the app's own exporter: a `<scene>` element
+//! carrying media declarations and layers, where every animatable number is
+//! either a plain `value="..."` attribute or a list of `<kf>` children.
+//!
+//! Design rules:
+//! * Unknown elements and attributes are ignored, never fatal — presets from
+//!   newer app versions must still open.
+//! * Unknown effect ids are kept verbatim so the UI can report them as
+//!   unsupported instead of silently dropping content.
+//! * A keyframed property ignores its `value=` attribute, exactly like the app.
+
+use am_core::keyframe::{Animated, Color, Keyframe};
+use am_core::scene::{
+    Effect, Fill, Gradient, GradientKind, Layer, LayerKind, MediaRef, PropValue, Scene, TextAlign,
+    TextContent, Transform,
+};
+use am_core::Easing;
+use quick_xml::events::{BytesStart, Event};
+use quick_xml::Reader;
+
+pub mod package;
+pub use package::{open_package, open_package_bytes, Package};
+
+#[derive(Debug)]
+pub enum ImportError {
+    Xml(String),
+    Io(String),
+    NotAScene,
+}
+
+impl std::fmt::Display for ImportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ImportError::Xml(m) => write!(f, "malformed XML: {m}"),
+            ImportError::Io(m) => write!(f, "io error: {m}"),
+            ImportError::NotAScene => write!(f, "no <scene> element found"),
+        }
+    }
+}
+
+impl std::error::Error for ImportError {}
+
+/// Where an incoming `<kf>` should be attached.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum KfSink {
+    EffectProp,
+    Transform(&'static str),
+    None,
+}
+
+/// Transform channel name to the field it fills.
+const TRANSFORM_SINKS: [(&str, &str); 7] = [
+    ("location", "location"),
+    ("scale", "scale"),
+    ("rotation", "rotation"),
+    ("anchor", "anchor"),
+    ("opacity", "opacity"),
+    ("skew", "skew"),
+    ("z", "z"),
+];
+
+/// Parses a scene document. Accepts a bare `<scene>` or a whole preset pack
+/// (a root element containing many `<scene>` children) — in the latter case the
+/// first scene is returned.
+pub fn parse_scene(xml: &str) -> Result<Scene, ImportError> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    reader.config_mut().check_end_names = false;
+
+    let mut scene: Option<Scene> = None;
+    let mut stack: Vec<Layer> = Vec::new();
+    let mut text_buf = String::new();
+    let mut in_text_content = false;
+    let mut sink = KfSink::None;
+
+    loop {
+        let ev = match reader.read_event() {
+            Err(e) => return Err(ImportError::Xml(e.to_string())),
+            Ok(e) => e,
+        };
+        match ev {
+            Event::Eof => break,
+
+            Event::Start(e) => {
+                let name = tag_name(e.name().as_ref());
+                match name.as_str() {
+                    "scene" => scene = Some(scene_from_attrs(&e)),
+                    "media" => {
+                        if let Some(s) = scene.as_mut() {
+                            s.media.push(media_from_attrs(&e));
+                        }
+                    }
+                    "shape" | "text" | "group" | "brush" | "solid" | "image" | "embedScene" => {
+                        stack.push(layer_from_attrs(&e, &name));
+                    }
+                    "location" | "scale" | "rotation" | "anchor" | "opacity" | "skew" | "z" => {
+                        if let Some(l) = stack.last_mut() {
+                            apply_transform_channel(l, &name, &e);
+                        }
+                        sink = TRANSFORM_SINKS
+                            .iter()
+                            .find(|(n, _)| *n == name)
+                            .map(|(_, s)| KfSink::Transform(s))
+                            .unwrap_or(KfSink::None);
+                    }
+                    "fillColor" => {
+                        if let Some(l) = stack.last_mut() {
+                            if let Some(c) = attr(&e, "value").and_then(|v| Color::from_hex(&v)) {
+                                l.fill = Fill::Color(Animated::Static(c));
+                            }
+                        }
+                    }
+                    "gradient" => {
+                        if let Some(l) = stack.last_mut() {
+                            l.fill = Fill::Gradient(gradient_from_attrs(&e));
+                        }
+                    }
+                    "path" => {
+                        if let Some(l) = stack.last_mut() {
+                            if let Some(d) = attr(&e, "d") {
+                                l.path = Some(d);
+                            }
+                        }
+                    }
+                    "effect" => {
+                        if let Some(l) = stack.last_mut() {
+                            let id = attr(&e, "id").unwrap_or_default();
+                            let locally_applied = attr(&e, "locallyApplied")
+                                .map(|v| v == "true")
+                                .unwrap_or(false);
+                            l.effects.push(Effect {
+                                id,
+                                locally_applied,
+                                properties: Vec::new(),
+                            });
+                        }
+                    }
+                    "property" => {
+                        if let Some(l) = stack.last_mut() {
+                            if let Some(eff) = l.effects.last_mut() {
+                                let pname = attr(&e, "name").unwrap_or_default();
+                                let ptype = attr(&e, "type").unwrap_or_else(|| "float".into());
+                                let raw = attr(&e, "value").unwrap_or_default();
+                                eff.properties
+                                    .push((pname, prop_from(ptype_of(&ptype), &raw)));
+                                sink = KfSink::EffectProp;
+                            }
+                        }
+                    }
+                    "content" => {
+                        text_buf.clear();
+                        in_text_content = true;
+                    }
+                    "size" => {
+                        if let Some(l) = stack.last_mut() {
+                            if let LayerKind::Text(t) = &mut l.kind {
+                                if let Some(v) = attr_f32(&e, "value") {
+                                    t.size = Animated::Static(v);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            Event::Empty(e) => {
+                let name = tag_name(e.name().as_ref());
+                match name.as_str() {
+                    "media" => {
+                        if let Some(s) = scene.as_mut() {
+                            s.media.push(media_from_attrs(&e));
+                        }
+                    }
+                    "location" | "scale" | "rotation" | "anchor" | "opacity" | "skew" | "z" => {
+                        if let Some(l) = stack.last_mut() {
+                            apply_transform_channel(l, &name, &e);
+                        }
+                    }
+                    "fillColor" => {
+                        if let Some(l) = stack.last_mut() {
+                            if let Some(c) = attr(&e, "value").and_then(|v| Color::from_hex(&v)) {
+                                l.fill = Fill::Color(Animated::Static(c));
+                            }
+                        }
+                    }
+                    "gradient" => {
+                        if let Some(l) = stack.last_mut() {
+                            l.fill = Fill::Gradient(gradient_from_attrs(&e));
+                        }
+                    }
+                    "path" => {
+                        if let Some(l) = stack.last_mut() {
+                            if let Some(d) = attr(&e, "d") {
+                                l.path = Some(d);
+                            }
+                        }
+                    }
+                    "property" => {
+                        if let Some(l) = stack.last_mut() {
+                            if let Some(eff) = l.effects.last_mut() {
+                                let pname = attr(&e, "name").unwrap_or_default();
+                                let ptype = attr(&e, "type").unwrap_or_else(|| "float".into());
+                                let raw = attr(&e, "value").unwrap_or_default();
+                                eff.properties
+                                    .push((pname, prop_from(ptype_of(&ptype), &raw)));
+                            }
+                        }
+                    }
+                    "kf" => {
+                        if let Some(k) = keyframe_from(&e) {
+                            apply_keyframe(&mut stack, sink, k);
+                        }
+                    }
+                    "shape" | "text" | "group" | "brush" | "solid" | "image" | "embedScene" => {
+                        // A self-closing layer (`<shape ... />`) has no children.
+                        let layer = layer_from_attrs(&e, &name);
+                        attach_layer(&mut stack, &mut scene, layer);
+                    }
+                    _ => {}
+                }
+            }
+
+            Event::Text(t) => {
+                if in_text_content {
+                    text_buf.push_str(&t.unescape().unwrap_or_default());
+                }
+            }
+
+            Event::End(e) => {
+                let name = tag_name(e.name().as_ref());
+                match name.as_str() {
+                    "content" => {
+                        if let Some(l) = stack.last_mut() {
+                            if let LayerKind::Text(t) = &mut l.kind {
+                                t.content = text_buf.clone();
+                            }
+                        }
+                        in_text_content = false;
+                    }
+                    "shape" | "text" | "group" | "brush" | "solid" | "image" | "embedScene" => {
+                        if let Some(done) = stack.pop() {
+                            attach_layer(&mut stack, &mut scene, done);
+                        }
+                        sink = KfSink::None;
+                    }
+                    "property" | "location" | "scale" | "rotation" | "anchor" | "opacity"
+                    | "skew" | "z" => sink = KfSink::None,
+                    _ => {}
+                }
+            }
+
+            _ => {}
+        }
+    }
+
+    let mut scene = scene.ok_or(ImportError::NotAScene)?;
+    sort_all_keyframes(&mut scene);
+    Ok(scene)
+}
+
+fn tag_name(raw: &[u8]) -> String {
+    String::from_utf8_lossy(raw).to_string()
+}
+
+/// Puts a finished layer into its parent, or at the top level of the scene.
+fn attach_layer(stack: &mut Vec<Layer>, scene: &mut Option<Scene>, layer: Layer) {
+    match stack.last_mut() {
+        Some(parent) => parent.children.push(layer),
+        None => {
+            if let Some(s) = scene.as_mut() {
+                s.layers.push(layer);
+            }
+        }
+    }
+}
+
+fn attr(e: &BytesStart<'_>, key: &str) -> Option<String> {
+    for a in e.attributes().flatten() {
+        if a.key.as_ref() == key.as_bytes() {
+            return Some(String::from_utf8_lossy(&a.value).to_string());
+        }
+    }
+    None
+}
+
+fn attr_f32(e: &BytesStart<'_>, key: &str) -> Option<f32> {
+    attr(e, key).and_then(|v| v.trim().parse().ok())
+}
+
+fn attr_i64(e: &BytesStart<'_>, key: &str) -> Option<i64> {
+    attr(e, key).and_then(|v| v.trim().parse().ok())
+}
+
+/// Splits `"1.0,2.0"` (or a single number) into components.
+fn split_nums(s: &str) -> Vec<f32> {
+    s.split(',')
+        .filter_map(|p| p.trim().parse::<f32>().ok())
+        .collect()
+}
+
+fn point2(s: &str, fallback: [f32; 2]) -> [f32; 2] {
+    let v = split_nums(s);
+    match v.len() {
+        0 => fallback,
+        1 => [v[0], v[0]],
+        _ => [v[0], v[1]],
+    }
+}
+
+fn point3(s: &str) -> [f32; 3] {
+    let v = split_nums(s);
+    match v.len() {
+        0 => [0.0, 0.0, 0.0],
+        1 => [v[0], v[0], v[0]],
+        2 => [v[0], v[1], 0.0],
+        _ => [v[0], v[1], v[2]],
+    }
+}
+
+fn scene_from_attrs(e: &BytesStart<'_>) -> Scene {
+    Scene {
+        title: attr(e, "title"),
+        width: attr_f32(e, "width").unwrap_or(1080.0),
+        height: attr_f32(e, "height").unwrap_or(1080.0),
+        export_width: attr_f32(e, "exportWidth"),
+        export_height: attr_f32(e, "exportHeight"),
+        bg_color: attr(e, "bgcolor")
+            .and_then(|v| Color::from_hex(&v))
+            .unwrap_or(Color::rgba(0.0, 0.0, 0.0, 1.0)),
+        total_time_ms: attr_i64(e, "totalTime").unwrap_or(0),
+        fps: attr(e, "fps")
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(30.0),
+        am_version: attr(e, "amver").and_then(|v| v.trim().parse().ok()),
+        media: Vec::new(),
+        layers: Vec::new(),
+    }
+}
+
+fn media_from_attrs(e: &BytesStart<'_>) -> MediaRef {
+    MediaRef {
+        uri: attr(e, "uri").unwrap_or_default(),
+        filename: attr(e, "filename"),
+        title: attr(e, "title"),
+        mime: attr(e, "type"),
+        size: attr(e, "size").and_then(|v| v.trim().parse().ok()),
+        sig: attr(e, "sig"),
+    }
+}
+
+fn layer_from_attrs(e: &BytesStart<'_>, tag: &str) -> Layer {
+    let kind = match tag {
+        "text" => LayerKind::Text(TextContent {
+            content: String::new(),
+            font: attr(e, "font"),
+            size: Animated::Static(attr_f32(e, "size").unwrap_or(48.0)),
+            wrap_width: attr_f32(e, "wrapWidth"),
+            align: match attr(e, "align").as_deref() {
+                Some("center") => TextAlign::Center,
+                Some("right") => TextAlign::Right,
+                _ => TextAlign::Left,
+            },
+        }),
+        "group" => LayerKind::Group,
+        "brush" => LayerKind::Brush,
+        "solid" => LayerKind::Solid,
+        _ => LayerKind::Shape,
+    };
+
+    let fill = match attr(e, "fillType").as_deref() {
+        Some("media") => Fill::Media {
+            uri: attr(e, "fillImage").unwrap_or_default(),
+        },
+        _ => Fill::None,
+    };
+
+    Layer {
+        id: attr_i64(e, "id").unwrap_or(0) as u32,
+        label: attr(e, "label").unwrap_or_default(),
+        start_time: attr_i64(e, "startTime").unwrap_or(0),
+        end_time: attr_i64(e, "endTime").unwrap_or(0),
+        kind,
+        shape_ref: attr(e, "s"),
+        path: None,
+        transform: Transform::default(),
+        fill,
+        effects: Vec::new(),
+        children: Vec::new(),
+        hidden: attr(e, "hidden").map(|v| v == "true").unwrap_or(false),
+    }
+}
+
+fn gradient_from_attrs(e: &BytesStart<'_>) -> Gradient {
+    Gradient {
+        kind: match attr(e, "type").as_deref() {
+            Some("radial") => GradientKind::Radial,
+            Some("sweep") => GradientKind::Sweep,
+            _ => GradientKind::Linear,
+        },
+        start_color: attr(e, "startColor")
+            .and_then(|v| Color::from_hex(&v))
+            .unwrap_or_default(),
+        end_color: attr(e, "endColor")
+            .and_then(|v| Color::from_hex(&v))
+            .unwrap_or_default(),
+        start: attr(e, "start")
+            .map(|v| point2(&v, [0.0, 0.0]))
+            .unwrap_or([0.0, 0.0]),
+        end: attr(e, "end")
+            .map(|v| point2(&v, [1.0, 1.0]))
+            .unwrap_or([1.0, 1.0]),
+    }
+}
+
+/// The value type a `<property type="...">` declares.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PropType {
+    Float,
+    Int,
+    Point,
+    Vec3,
+    Color,
+    Bool,
+    Text,
+}
+
+fn ptype_of(t: &str) -> PropType {
+    match t {
+        "int" => PropType::Int,
+        "vec2" | "point" => PropType::Point,
+        "vec3" | "xyz" | "orient" | "quat" => PropType::Vec3,
+        "color" => PropType::Color,
+        "bool" => PropType::Bool,
+        "string" | "media" => PropType::Text,
+        _ => PropType::Float,
+    }
+}
+
+fn prop_from(t: PropType, raw: &str) -> PropValue {
+    match t {
+        PropType::Float => PropValue::Float(Animated::Static(raw.trim().parse().unwrap_or(0.0))),
+        PropType::Int => PropValue::Int(Animated::Static(raw.trim().parse().unwrap_or(0.0))),
+        PropType::Point => PropValue::Point(Animated::Static(point2(raw, [0.0, 0.0]))),
+        PropType::Vec3 => PropValue::Vec3(Animated::Static(point3(raw))),
+        PropType::Color => {
+            PropValue::Color(Animated::Static(Color::from_hex(raw).unwrap_or_default()))
+        }
+        PropType::Bool => PropValue::Bool(raw.trim() == "true"),
+        PropType::Text => PropValue::Text(raw.to_string()),
+    }
+}
+
+fn apply_transform_channel(layer: &mut Layer, name: &str, e: &BytesStart<'_>) {
+    let Some(raw) = attr(e, "value") else { return };
+    match name {
+        "location" => layer.transform.location = Animated::Static(point2(&raw, [0.0, 0.0])),
+        "scale" => layer.transform.scale = Animated::Static(point2(&raw, [1.0, 1.0])),
+        "anchor" => layer.transform.anchor = Animated::Static(point2(&raw, [0.0, 0.0])),
+        "rotation" => {
+            layer.transform.rotation = Animated::Static(raw.trim().parse().unwrap_or(0.0))
+        }
+        "opacity" => layer.transform.opacity = Animated::Static(raw.trim().parse().unwrap_or(1.0)),
+        "skew" => layer.transform.skew = Animated::Static(raw.trim().parse().unwrap_or(0.0)),
+        "z" => layer.transform.z = Animated::Static(raw.trim().parse().unwrap_or(0.0)),
+        _ => {}
+    }
+}
+
+struct RawKf {
+    time: f32,
+    value: String,
+    easing: Easing,
+}
+
+fn keyframe_from(e: &BytesStart<'_>) -> Option<RawKf> {
+    let time: f32 = attr(e, "t").and_then(|v| v.trim().parse().ok())?;
+    let value = attr(e, "v").unwrap_or_default();
+    let easing = attr(e, "e")
+        .map(|s| Easing::from_serialized(&s))
+        .unwrap_or(Easing::Linear);
+    Some(RawKf {
+        time,
+        value,
+        easing,
+    })
+}
+
+fn apply_keyframe(stack: &mut [Layer], sink: KfSink, k: RawKf) {
+    let Some(layer) = stack.last_mut() else {
+        return;
+    };
+    match sink {
+        KfSink::EffectProp => {
+            if let Some(eff) = layer.effects.last_mut() {
+                if let Some((_, prop)) = eff.properties.last_mut() {
+                    push_kf(prop, k);
+                }
+            }
+        }
+        KfSink::Transform(channel) => push_transform_kf(&mut layer.transform, channel, k),
+        KfSink::None => {}
+    }
+}
+
+fn push_kf(prop: &mut PropValue, k: RawKf) {
+    match prop {
+        PropValue::Float(a) | PropValue::Int(a) => {
+            let v = k.value.trim().parse::<f32>().unwrap_or(0.0);
+            keyframed(a).push(Keyframe::new(k.time, v).with_easing(k.easing));
+        }
+        PropValue::Point(a) => {
+            let v = point2(&k.value, [0.0, 0.0]);
+            keyframed(a).push(Keyframe::new(k.time, v).with_easing(k.easing));
+        }
+        PropValue::Vec3(a) => {
+            let v = point3(&k.value);
+            keyframed(a).push(Keyframe::new(k.time, v).with_easing(k.easing));
+        }
+        PropValue::Color(a) => {
+            let v = Color::from_hex(&k.value).unwrap_or_default();
+            keyframed(a).push(Keyframe::new(k.time, v).with_easing(k.easing));
+        }
+        _ => {}
+    }
+}
+
+fn push_transform_kf(t: &mut Transform, channel: &str, k: RawKf) {
+    match channel {
+        "location" => {
+            let v = point2(&k.value, [0.0, 0.0]);
+            keyframed(&mut t.location).push(Keyframe::new(k.time, v).with_easing(k.easing));
+        }
+        "scale" => {
+            let v = point2(&k.value, [1.0, 1.0]);
+            keyframed(&mut t.scale).push(Keyframe::new(k.time, v).with_easing(k.easing));
+        }
+        "anchor" => {
+            let v = point2(&k.value, [0.0, 0.0]);
+            keyframed(&mut t.anchor).push(Keyframe::new(k.time, v).with_easing(k.easing));
+        }
+        "rotation" => {
+            let v = k.value.trim().parse().unwrap_or(0.0);
+            keyframed(&mut t.rotation).push(Keyframe::new(k.time, v).with_easing(k.easing));
+        }
+        "opacity" => {
+            let v = k.value.trim().parse().unwrap_or(1.0);
+            keyframed(&mut t.opacity).push(Keyframe::new(k.time, v).with_easing(k.easing));
+        }
+        "skew" => {
+            let v = k.value.trim().parse().unwrap_or(0.0);
+            keyframed(&mut t.skew).push(Keyframe::new(k.time, v).with_easing(k.easing));
+        }
+        "z" => {
+            let v = k.value.trim().parse().unwrap_or(0.0);
+            keyframed(&mut t.z).push(Keyframe::new(k.time, v).with_easing(k.easing));
+        }
+        _ => {}
+    }
+}
+
+/// Converts a static channel into an empty keyframed one, ready to receive keys.
+fn keyframed<T>(a: &mut Animated<T>) -> &mut Vec<Keyframe<T>> {
+    if !matches!(a, Animated::Keyframed(_)) {
+        *a = Animated::Keyframed(Vec::new());
+    }
+    match a {
+        Animated::Keyframed(v) => v,
+        Animated::Static(_) => unreachable!(),
+    }
+}
+
+fn sort_all_keyframes(scene: &mut Scene) {
+    fn sort<T>(a: &mut Animated<T>) {
+        if let Animated::Keyframed(v) = a {
+            v.sort_by(|x, y| {
+                x.time
+                    .partial_cmp(&y.time)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+    }
+    fn sort_prop(p: &mut PropValue) {
+        match p {
+            PropValue::Float(a) | PropValue::Int(a) => sort(a),
+            PropValue::Point(a) => sort(a),
+            PropValue::Vec3(a) => sort(a),
+            PropValue::Color(a) => sort(a),
+            _ => {}
+        }
+    }
+    fn sort_transform(t: &mut Transform) {
+        sort(&mut t.location);
+        sort(&mut t.scale);
+        sort(&mut t.rotation);
+        sort(&mut t.anchor);
+        sort(&mut t.opacity);
+        sort(&mut t.skew);
+        sort(&mut t.z);
+    }
+    fn visit(l: &mut Layer) {
+        sort_transform(&mut l.transform);
+        for e in &mut l.effects {
+            for (_, p) in &mut e.properties {
+                sort_prop(p);
+            }
+        }
+        for c in &mut l.children {
+            visit(c);
+        }
+    }
+    for l in &mut scene.layers {
+        visit(l);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PRESET: &str = r##"<?xml version='1.0' encoding='UTF-8' ?>
+<scene title="t" width="1080" height="1080" exportWidth="1920" exportHeight="1080"
+       bgcolor="#FF000000" totalTime="6033" fps="30" amver="146" ffver="101">
+  <media uri="am-internal:///9969FE59A1E2.png" filename="9969FE59A1E2.PNG" title="Spin"
+         type="image/png" size="41569" sig="9969FE59A1E2"/>
+  <shape id="1" label="Spin" startTime="0" endTime="2033" fillType="media"
+         fillImage="am-internal:///9969FE59A1E2.png">
+    <transform>
+      <location value="540.000000,540.000000"/>
+      <scale value="1.566733,1.566733"/>
+    </transform>
+    <effect id="com.alightcreative.effects.shake2" locallyApplied="true">
+      <property name="alpha" type="float" value="0.800000"/>
+      <property name="angle" type="float">
+        <kf t="0.000000" v="0.000000"/>
+        <kf t="0.370820" v="57.799999"/>
+        <kf t="0.983768" v="0.000000" e="cubicBezier 0.5558544 0.0 1.0 1.0"/>
+      </property>
+    </effect>
+    <path d="M -540.0 -540.0L 540.0 -540.0L 540.0 540.0L -540.0 540.0Z"/>
+  </shape>
+  <text id="2" label="Count" startTime="2034" endTime="4033" fillType="color"
+        size="48.000000" font="googlefonts?name=Roboto&amp;weight=400" wrapWidth="632" align="center">
+    <transform>
+      <location value="540.000000,540.000000"/>
+    </transform>
+    <fillColor value="#FF7F7F7F"/>
+    <content>1000000</content>
+  </text>
+</scene>"##;
+
+    #[test]
+    fn parses_scene_header() {
+        let s = parse_scene(PRESET).unwrap();
+        assert_eq!(s.title.as_deref(), Some("t"));
+        assert_eq!(s.width, 1080.0);
+        assert_eq!(s.height, 1080.0);
+        assert_eq!(s.export_width, Some(1920.0));
+        assert_eq!(s.total_time_ms, 6033);
+        assert_eq!(s.fps, 30.0);
+        assert_eq!(s.am_version, Some(146));
+        assert_eq!(s.frame_count(), 181);
+    }
+
+    #[test]
+    fn parses_media_and_hash() {
+        let s = parse_scene(PRESET).unwrap();
+        assert_eq!(s.media.len(), 1);
+        assert_eq!(s.media[0].mime.as_deref(), Some("image/png"));
+        assert_eq!(s.media[0].size, Some(41569));
+        assert_eq!(s.media[0].content_hash(), Some("9969FE59A1E2"));
+    }
+
+    #[test]
+    fn parses_layers_with_windows() {
+        let s = parse_scene(PRESET).unwrap();
+        assert_eq!(s.layers.len(), 2);
+        assert_eq!(s.layers[0].id, 1);
+        assert_eq!(s.layers[0].start_time, 0);
+        assert_eq!(s.layers[0].end_time, 2033);
+        assert_eq!(s.layers[0].duration_ms(), 2033);
+    }
+
+    #[test]
+    fn parses_transform_channels() {
+        let s = parse_scene(PRESET).unwrap();
+        let t = s.layers[0].transform.sample(0.5);
+        assert!((t.location[0] - 540.0).abs() < 1e-3);
+        assert!((t.scale[0] - 1.566733).abs() < 1e-5);
+        assert_eq!(t.opacity, 1.0);
+    }
+
+    #[test]
+    fn parses_media_fill_and_path() {
+        let s = parse_scene(PRESET).unwrap();
+        assert!(matches!(s.layers[0].fill, Fill::Media { .. }));
+        assert!(s.layers[0]
+            .path
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("M -540.0"));
+    }
+
+    #[test]
+    fn parses_effect_properties_and_keyframes() {
+        let s = parse_scene(PRESET).unwrap();
+        let eff = s.layers[0]
+            .effect("com.alightcreative.effects.shake2")
+            .unwrap();
+        assert!(eff.locally_applied);
+        assert_eq!(eff.properties.len(), 2);
+
+        let alpha = eff.prop("alpha").unwrap();
+        assert!(!alpha.is_animated());
+        assert!((alpha.as_float_at(0.5) - 0.8).abs() < 1e-6);
+
+        let angle = eff.prop("angle").unwrap();
+        assert!(angle.is_animated());
+        assert!((angle.as_float_at(0.0) - 0.0).abs() < 1e-3);
+        assert!((angle.as_float_at(0.370820) - 57.8).abs() < 1e-2);
+    }
+
+    #[test]
+    fn keyframe_easing_survives_parsing() {
+        let s = parse_scene(PRESET).unwrap();
+        let eff = s.layers[0]
+            .effect("com.alightcreative.effects.shake2")
+            .unwrap();
+        match eff.prop("angle").unwrap() {
+            PropValue::Float(Animated::Keyframed(kfs)) => {
+                assert_eq!(kfs.len(), 3);
+                assert_eq!(kfs[0].easing, Easing::Linear);
+                assert!(matches!(kfs[2].easing, Easing::CubicBezier { .. }));
+            }
+            other => panic!("expected keyframed float, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_text_layer_content_and_style() {
+        let s = parse_scene(PRESET).unwrap();
+        match &s.layers[1].kind {
+            LayerKind::Text(t) => {
+                assert_eq!(t.content, "1000000");
+                assert_eq!(t.align, TextAlign::Center);
+                assert_eq!(t.wrap_width, Some(632.0));
+                assert!(t.font.as_deref().unwrap_or("").contains("Roboto"));
+            }
+            other => panic!("expected text layer, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_fill_color() {
+        let s = parse_scene(PRESET).unwrap();
+        match &s.layers[1].fill {
+            Fill::Color(Animated::Static(c)) => {
+                assert!((c.r - 0x7f as f32 / 255.0).abs() < 1e-4);
+                assert!((c.a - 1.0).abs() < 1e-6);
+            }
+            other => panic!("expected color fill, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn keyframes_are_sorted_after_parsing() {
+        let xml = r##"<scene width="100" height="100" totalTime="1000" fps="30">
+  <shape id="1" label="x" startTime="0" endTime="1000" fillType="color">
+    <effect id="e" locallyApplied="true">
+      <property name="mag" type="float">
+        <kf t="0.8" v="80"/>
+        <kf t="0.2" v="20"/>
+        <kf t="0.5" v="50"/>
+      </property>
+    </effect>
+  </shape>
+</scene>"##;
+        let s = parse_scene(xml).unwrap();
+        match s.layers[0].effects[0].prop("mag").unwrap() {
+            PropValue::Float(Animated::Keyframed(kfs)) => {
+                let times: Vec<f32> = kfs.iter().map(|k| k.time).collect();
+                assert_eq!(times, vec![0.2, 0.5, 0.8]);
+            }
+            other => panic!("expected keyframed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nested_groups_are_nested() {
+        let xml = r##"<scene width="100" height="100" totalTime="1000" fps="30">
+  <group id="1" label="g" startTime="0" endTime="1000" fillType="color">
+    <shape id="2" label="a" startTime="0" endTime="1000" fillType="color"/>
+    <shape id="3" label="b" startTime="0" endTime="1000" fillType="color"/>
+  </group>
+</scene>"##;
+        let s = parse_scene(xml).unwrap();
+        assert_eq!(s.layers.len(), 1);
+        assert_eq!(s.layers[0].children.len(), 2);
+        assert_eq!(s.all_layers().len(), 3);
+    }
+
+    #[test]
+    fn gradient_layers_parse() {
+        let xml = r##"<scene width="100" height="100" totalTime="1000" fps="30">
+  <shape id="1" label="g" startTime="0" endTime="1000" fillType="gradient">
+    <gradient type="linear" startColor="#FF17467A" endColor="#FF00FFB5"
+              start="0.0,0.0" end="1.0,1.0"/>
+  </shape>
+</scene>"##;
+        let s = parse_scene(xml).unwrap();
+        match &s.layers[0].fill {
+            Fill::Gradient(g) => {
+                assert_eq!(g.kind, GradientKind::Linear);
+                assert!((g.end[0] - 1.0).abs() < 1e-6);
+            }
+            other => panic!("expected gradient, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_effects_and_elements_are_kept_not_fatal() {
+        let xml = r##"<scene width="100" height="100" totalTime="1000" fps="30">
+  <shape id="1" label="x" startTime="0" endTime="1000" fillType="color">
+    <effect id="com.example.brand.new" locallyApplied="false">
+      <property name="thing" type="float" value="3.0"/>
+    </effect>
+    <futureElement foo="bar"/>
+  </shape>
+</scene>"##;
+        let s = parse_scene(xml).unwrap();
+        assert_eq!(s.layers[0].effects[0].id, "com.example.brand.new");
+        assert!(!s.layers[0].effects[0].locally_applied);
+        assert!((s.layers[0].effects[0].float_at("thing", 0.0).unwrap() - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn missing_scene_is_an_error() {
+        assert!(matches!(
+            parse_scene("<html></html>"),
+            Err(ImportError::NotAScene)
+        ));
+    }
+
+    #[test]
+    fn transform_channels_can_be_keyframed() {
+        let xml = r##"<scene width="100" height="100" totalTime="1000" fps="30">
+  <shape id="1" label="x" startTime="0" endTime="1000" fillType="color">
+    <transform>
+      <location>
+        <kf t="0.0" v="0,0"/>
+        <kf t="1.0" v="100,200"/>
+      </location>
+    </transform>
+  </shape>
+</scene>"##;
+        let s = parse_scene(xml).unwrap();
+        let t = s.layers[0].transform.sample(0.5);
+        assert!((t.location[0] - 50.0).abs() < 1e-3);
+        assert!((t.location[1] - 100.0).abs() < 1e-3);
+    }
+}

@@ -1,0 +1,86 @@
+<?xml version='1.0' encoding='UTF-8' ?>
+<!--
+  A synthetic scene written for this project's test suite.
+
+  It is not exported by any app: it exercises the format features this crate
+  claims to support, so `am-cli inspect` and the GPUI player can be checked
+  against known values. Every number here was chosen by hand.
+-->
+<scene title="synthetic-check" width="1080" height="1080" exportWidth="1920" exportHeight="1080"
+       bgcolor="#FF12121A" totalTime="3000" fps="30" modifiedTime="1700000000000"
+       amver="106" ffver="101" am="am-studio/0.1" amplatform="android">
+
+  <media uri="am-internal:///AAAABBBBCCCCDDDDEEEEFFFF0000111122223333.png"
+         filename="AAAABBBBCCCCDDDDEEEEFFFF0000111122223333.PNG"
+         title="placeholder still" type="image/png" size="2048"
+         sig="AAAABBBBCCCCDDDDEEEEFFFF0000111122223333"/>
+
+  <!-- Layer 1: a colour rectangle that slides and fades, ease-in-out. -->
+  <shape id="1" label="slider" startTime="0" endTime="3000" fillType="color" s=".rect">
+    <transform>
+      <location>
+        <kf t="0.000000" v="300.000000,540.000000" e="cubicBezier 0.42 0.0 0.58 1.0"/>
+        <kf t="1.000000" v="780.000000,540.000000"/>
+      </location>
+      <scale value="0.800000,0.400000"/>
+      <opacity>
+        <kf t="0.000000" v="0.000000"/>
+        <kf t="0.500000" v="1.000000"/>
+        <kf t="1.000000" v="0.250000"/>
+      </opacity>
+    </transform>
+    <fillColor value="#FFD9A6B5"/>
+    <path d="M -200.0 -120.0L 200.0 -120.0L 200.0 120.0L -200.0 120.0L -200.0 -120.0Z"/>
+    <effect id="com.alightcreative.effects.shake2" locallyApplied="true">
+      <property name="mag" type="float">
+        <kf t="0.000000" v="0.000000"/>
+        <kf t="0.500000" v="80.000000" e="cubicBezier 0.5558544 0.0 1.0 1.0"/>
+        <kf t="1.000000" v="0.000000"/>
+      </property>
+      <property name="freq" type="float" value="2.500000"/>
+      <property name="angle" type="float" value="45.000000"/>
+      <property name="slack" type="float" value="0.250000"/>
+    </effect>
+  </shape>
+
+  <!-- Layer 2: a gradient band with a group child, to prove nesting works. -->
+  <group id="2" label="band" startTime="500" endTime="2500" fillType="gradient">
+    <transform>
+      <location value="540.000000,200.000000"/>
+      <rotation value="-8.000000"/>
+    </transform>
+    <gradient type="linear" startColor="#FF7895B5" endColor="#FFB8A6C9"
+              start="0.000000,0.000000" end="1.000000,1.000000"/>
+    <shape id="3" label="band-child" startTime="0" endTime="2000" fillType="color">
+      <transform>
+        <location value="0.000000,0.000000"/>
+      </transform>
+      <fillColor value="#FF34465F"/>
+      <path d="M -540.0 -40.0L 540.0 -40.0L 540.0 40.0L -540.0 40.0Z"/>
+    </shape>
+  </group>
+
+  <!-- Layer 3: text with a step easing, to exercise non-bezier curves. -->
+  <text id="4" label="caption" startTime="1000" endTime="3000" fillType="color"
+        size="64.000000" font="googlefonts?name=Shippori+Mincho&amp;weight=400"
+        wrapWidth="900" align="center">
+    <transform>
+      <location value="540.000000,900.000000"/>
+      <opacity>
+        <kf t="0.000000" v="0.000000" e="step 0.25 0.5"/>
+        <kf t="1.000000" v="1.000000"/>
+      </opacity>
+    </transform>
+    <fillColor value="#FFF0EAE5"/>
+    <content>synthetic check</content>
+  </text>
+
+  <!-- Layer 4: a media layer that will report as missing when packaged. -->
+  <shape id="5" label="still" startTime="0" endTime="3000" fillType="media"
+         fillImage="am-internal:///AAAABBBBCCCCDDDDEEEEFFFF0000111122223333.png">
+    <transform>
+      <location value="900.000000,880.000000"/>
+      <scale value="0.300000,0.300000"/>
+    </transform>
+  </shape>
+</scene>

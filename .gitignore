@@ -1,0 +1,14 @@
+# Rust
+/target
+**/*.rs.bk
+*.pdb
+
+# Editor / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+
+# Local scratch
+*.log
+/tmp

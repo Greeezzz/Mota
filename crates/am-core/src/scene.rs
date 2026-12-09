@@ -1,0 +1,509 @@
+//! The scene document model, shaped after Alight Motion's `<scene>` XML.
+//!
+//! A scene holds media references, layers (shape / text / group / brush /
+//! solid / nested scene) and each layer carries a transform, fill and a stack
+//! of effects. Everything numeric that can animate is stored as
+//! [`Animated`](crate::keyframe::Animated).
+
+use crate::keyframe::{Animated, Color};
+
+/// A media entry declared in `<media>`. The `uri` is usually
+/// `am-internal:///<sha1>` and the actual bytes live in the project package.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaRef {
+    pub uri: String,
+    pub filename: Option<String>,
+    pub title: Option<String>,
+    pub mime: Option<String>,
+    pub size: Option<u64>,
+    /// SHA-1 of the file content, used by the app as a cache key.
+    pub sig: Option<String>,
+}
+
+impl MediaRef {
+    /// The `am-internal:///HASH.ext` form reduces to its content hash.
+    pub fn content_hash(&self) -> Option<&str> {
+        self.sig.as_deref().or_else(|| {
+            self.uri
+                .strip_prefix("am-internal:///")
+                .map(|s| s.split('.').next().unwrap_or(s))
+        })
+    }
+}
+
+/// How a layer paints its interior.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Fill {
+    #[default]
+    None,
+    Color(Animated<Color>),
+    Gradient(Gradient),
+    Media {
+        uri: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gradient {
+    pub kind: GradientKind,
+    pub start_color: Color,
+    pub end_color: Color,
+    /// Normalized coordinates inside the layer's box.
+    pub start: [f32; 2],
+    pub end: [f32; 2],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GradientKind {
+    #[default]
+    Linear,
+    Radial,
+    Sweep,
+}
+
+/// An animated transform channel set. Units match the XML: `location` and
+/// `anchor` in scene pixels, `scale` as a multiplier, `rotation` in degrees,
+/// `opacity` in 0..=1.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Transform {
+    pub location: Animated<[f32; 2]>,
+    pub scale: Animated<[f32; 2]>,
+    pub rotation: Animated<f32>,
+    pub anchor: Animated<[f32; 2]>,
+    pub opacity: Animated<f32>,
+    pub skew: Animated<f32>,
+    pub z: Animated<f32>,
+}
+
+impl Default for Transform {
+    /// The identity transform: scale 1, opacity 1, everything else zero.
+    fn default() -> Self {
+        Self {
+            location: Animated::Static([0.0, 0.0]),
+            scale: Animated::Static([1.0, 1.0]),
+            rotation: Animated::Static(0.0),
+            anchor: Animated::Static([0.0, 0.0]),
+            opacity: Animated::Static(1.0),
+            skew: Animated::Static(0.0),
+            z: Animated::Static(0.0),
+        }
+    }
+}
+
+impl Transform {
+    /// Resolved transform at a normalized layer-local time.
+    pub fn sample(&self, t: f32) -> TransformSample {
+        TransformSample {
+            location: self.location.sample(t),
+            scale: self.scale.sample(t),
+            rotation: self.rotation.sample(t),
+            anchor: self.anchor.sample(t),
+            opacity: self.opacity.sample(t),
+            skew: self.skew.sample(t),
+            z: self.z.sample(t),
+        }
+    }
+}
+
+/// A transform flattened to concrete numbers at one instant.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TransformSample {
+    pub location: [f32; 2],
+    pub scale: [f32; 2],
+    pub rotation: f32,
+    pub anchor: [f32; 2],
+    pub opacity: f32,
+    pub skew: f32,
+    pub z: f32,
+}
+
+impl Default for TransformSample {
+    fn default() -> Self {
+        Self {
+            location: [0.0, 0.0],
+            scale: [1.0, 1.0],
+            rotation: 0.0,
+            anchor: [0.0, 0.0],
+            opacity: 1.0,
+            skew: 0.0,
+            z: 0.0,
+        }
+    }
+}
+
+/// One `<property>` inside an `<effect>`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PropValue {
+    Float(Animated<f32>),
+    Int(Animated<f32>),
+    Point(Animated<[f32; 2]>),
+    Vec3(Animated<[f32; 3]>),
+    Color(Animated<Color>),
+    Bool(bool),
+    Text(String),
+    Media(String),
+}
+
+impl PropValue {
+    pub fn as_float_at(&self, t: f32) -> f32 {
+        match self {
+            PropValue::Float(a) | PropValue::Int(a) => a.sample(t),
+            PropValue::Bool(b) => {
+                if *b {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            _ => 0.0,
+        }
+    }
+
+    pub fn as_point_at(&self, t: f32) -> [f32; 2] {
+        match self {
+            PropValue::Point(a) => a.sample(t),
+            PropValue::Vec3(a) => {
+                let v = a.sample(t);
+                [v[0], v[1]]
+            }
+            PropValue::Float(a) => [a.sample(t), a.sample(t)],
+            _ => [0.0, 0.0],
+        }
+    }
+
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            PropValue::Float(_) => "float",
+            PropValue::Int(_) => "int",
+            PropValue::Point(_) => "point",
+            PropValue::Vec3(_) => "vec3",
+            PropValue::Color(_) => "color",
+            PropValue::Bool(_) => "bool",
+            PropValue::Text(_) => "string",
+            PropValue::Media(_) => "media",
+        }
+    }
+
+    pub fn is_animated(&self) -> bool {
+        match self {
+            PropValue::Float(a) | PropValue::Int(a) => a.is_animated(),
+            PropValue::Point(a) => a.is_animated(),
+            PropValue::Vec3(a) => a.is_animated(),
+            PropValue::Color(a) => a.is_animated(),
+            _ => false,
+        }
+    }
+}
+
+/// An effect instance on a layer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Effect {
+    pub id: String,
+    /// `locallyApplied="true"` means the effect acts on the layer's own
+    /// content; `false` means it acts on the composited stack below it.
+    pub locally_applied: bool,
+    pub properties: Vec<(String, PropValue)>,
+}
+
+impl Effect {
+    pub fn prop(&self, name: &str) -> Option<&PropValue> {
+        self.properties
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v)
+    }
+
+    pub fn float_at(&self, name: &str, t: f32) -> Option<f32> {
+        self.prop(name).map(|p| p.as_float_at(t))
+    }
+
+    pub fn point_at(&self, name: &str, t: f32) -> Option<[f32; 2]> {
+        self.prop(name).map(|p| p.as_point_at(t))
+    }
+}
+
+/// What kind of content a layer draws.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum LayerKind {
+    /// A vector shape. `shape` is the short reference from `s=".star"`; when
+    /// absent the layer uses its explicit `path`.
+    #[default]
+    Shape,
+    Text(TextContent),
+    Group,
+    Brush,
+    Solid,
+    /// A nested scene embedded via `<embedScene>`.
+    Nested(Box<Scene>),
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TextContent {
+    pub content: String,
+    pub font: Option<String>,
+    pub size: Animated<f32>,
+    pub wrap_width: Option<f32>,
+    pub align: TextAlign,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+/// One `<shape>`, `<text>`, `<group>`, `<brush>` or `<solid>` element.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Layer {
+    pub id: u32,
+    pub label: String,
+    /// Milliseconds from the scene start.
+    pub start_time: i64,
+    pub end_time: i64,
+    pub kind: LayerKind,
+    /// Short shape reference such as `".star"`; also carries a blend-mode
+    /// integer for non-shape layers, which is why it stays a string.
+    pub shape_ref: Option<String>,
+    pub path: Option<String>,
+    pub transform: Transform,
+    pub fill: Fill,
+    pub effects: Vec<Effect>,
+    pub children: Vec<Layer>,
+    pub hidden: bool,
+}
+
+impl Layer {
+    pub fn duration_ms(&self) -> i64 {
+        (self.end_time - self.start_time).max(0)
+    }
+
+    /// Layer-local normalized time for an absolute scene time in milliseconds.
+    ///
+    /// Keyframe `t` values are normalized to the layer's own window, so this is
+    /// the conversion every sample goes through. Returns `None` when the layer
+    /// is not visible at that instant.
+    pub fn local_time(&self, scene_ms: f64) -> Option<f32> {
+        if scene_ms < self.start_time as f64 || scene_ms > self.end_time as f64 {
+            return None;
+        }
+        let dur = self.duration_ms() as f64;
+        if dur <= 0.0 {
+            return Some(0.0);
+        }
+        Some(((scene_ms - self.start_time as f64) / dur) as f32)
+    }
+
+    /// Walks this layer and all descendants.
+    pub fn walk<'a>(&'a self, f: &mut impl FnMut(&'a Layer)) {
+        f(self);
+        for c in &self.children {
+            c.walk(f);
+        }
+    }
+
+    pub fn effect(&self, id: &str) -> Option<&Effect> {
+        self.effects.iter().find(|e| e.id == id)
+    }
+}
+
+/// A whole project: one `<scene>` element.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Scene {
+    pub title: Option<String>,
+    pub width: f32,
+    pub height: f32,
+    pub export_width: Option<f32>,
+    pub export_height: Option<f32>,
+    pub bg_color: Color,
+    /// Total duration in milliseconds (the XML `totalTime` attribute).
+    pub total_time_ms: i64,
+    pub fps: f32,
+    /// Format version, e.g. 146 / 166 / 106. Presets from 5.x use 106-108.
+    pub am_version: Option<u32>,
+    pub media: Vec<MediaRef>,
+    pub layers: Vec<Layer>,
+}
+
+impl Default for Scene {
+    fn default() -> Self {
+        Self {
+            title: None,
+            width: 1080.0,
+            height: 1080.0,
+            export_width: None,
+            export_height: None,
+            bg_color: Color::rgba(0.0, 0.0, 0.0, 1.0),
+            total_time_ms: 0,
+            fps: 30.0,
+            am_version: None,
+            media: Vec::new(),
+            layers: Vec::new(),
+        }
+    }
+}
+
+impl Scene {
+    pub fn duration_ms(&self) -> i64 {
+        self.total_time_ms
+    }
+
+    pub fn duration_secs(&self) -> f64 {
+        self.total_time_ms as f64 / 1000.0
+    }
+
+    pub fn frame_count(&self) -> i64 {
+        (self.duration_secs() * self.fps as f64).round() as i64
+    }
+
+    /// Every layer in the scene, depth first.
+    pub fn all_layers(&self) -> Vec<&Layer> {
+        let mut out = Vec::new();
+        for l in &self.layers {
+            l.walk(&mut |x| out.push(x));
+        }
+        out
+    }
+
+    /// Layers visible at an absolute time in milliseconds.
+    pub fn layers_at(&self, scene_ms: f64) -> Vec<&Layer> {
+        self.all_layers()
+            .into_iter()
+            .filter(|l| l.local_time(scene_ms).is_some())
+            .collect()
+    }
+
+    /// Distinct effect ids used in this scene, with how often they appear.
+    pub fn effect_usage(&self) -> Vec<(String, usize)> {
+        let mut counts: Vec<(String, usize)> = Vec::new();
+        for layer in self.all_layers() {
+            for e in &layer.effects {
+                match counts.iter_mut().find(|(id, _)| *id == e.id) {
+                    Some((_, n)) => *n += 1,
+                    None => counts.push((e.id.clone(), 1)),
+                }
+            }
+        }
+        counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        counts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keyframe::Keyframe;
+
+    fn layer(start: i64, end: i64) -> Layer {
+        Layer {
+            id: 1,
+            label: "l".into(),
+            start_time: start,
+            end_time: end,
+            kind: LayerKind::Shape,
+            shape_ref: None,
+            path: None,
+            transform: Transform::default(),
+            fill: Fill::None,
+            effects: Vec::new(),
+            children: Vec::new(),
+            hidden: false,
+        }
+    }
+
+    #[test]
+    fn local_time_is_normalized_to_the_layer_window() {
+        let l = layer(2000, 4000);
+        assert_eq!(l.local_time(1500.0), None);
+        assert_eq!(l.local_time(2000.0), Some(0.0));
+        assert_eq!(l.local_time(3000.0), Some(0.5));
+        assert_eq!(l.local_time(4000.0), Some(1.0));
+        assert_eq!(l.local_time(4001.0), None);
+    }
+
+    #[test]
+    fn zero_length_layer_samples_at_zero() {
+        let l = layer(1000, 1000);
+        assert_eq!(l.local_time(1000.0), Some(0.0));
+    }
+
+    #[test]
+    fn default_transform_is_identity() {
+        let t = Transform::default().sample(0.5);
+        assert_eq!(t.scale, [1.0, 1.0]);
+        assert_eq!(t.opacity, 1.0);
+        assert_eq!(t.rotation, 0.0);
+    }
+
+    #[test]
+    fn scene_reports_frames_from_duration() {
+        let mut s = Scene::default();
+        s.total_time_ms = 6033;
+        s.fps = 30.0;
+        assert!((s.duration_secs() - 6.033).abs() < 1e-9);
+        assert_eq!(s.frame_count(), 181);
+    }
+
+    #[test]
+    fn layers_at_filters_by_window() {
+        let mut s = Scene::default();
+        s.layers = vec![layer(0, 1000), layer(2001, 4000)];
+        assert_eq!(s.layers_at(500.0).len(), 1);
+        assert_eq!(s.layers_at(3000.0).len(), 1);
+        // 1500ms falls in the gap between the two layers.
+        assert_eq!(s.layers_at(1500.0).len(), 0);
+        // Windows are inclusive on both ends, like the app's timeline.
+        assert_eq!(s.layers_at(0.0).len(), 1);
+        assert_eq!(s.layers_at(1000.0).len(), 1);
+        assert_eq!(s.layers_at(1001.0).len(), 0);
+        assert_eq!(s.layers_at(2001.0).len(), 1);
+        assert_eq!(s.layers_at(4000.0).len(), 1);
+        assert_eq!(s.layers_at(4001.0).len(), 0);
+    }
+
+    #[test]
+    fn nested_layers_are_walked() {
+        let mut parent = layer(0, 1000);
+        parent.children = vec![layer(0, 1000), layer(0, 1000)];
+        let mut s = Scene::default();
+        s.layers = vec![parent];
+        assert_eq!(s.all_layers().len(), 3);
+    }
+
+    #[test]
+    fn effect_usage_counts_and_sorts() {
+        let mut l = layer(0, 1000);
+        let e = |id: &str| Effect {
+            id: id.to_string(),
+            locally_applied: true,
+            properties: vec![(
+                "mag".into(),
+                PropValue::Float(Animated::Keyframed(vec![
+                    Keyframe::new(0.0, 0.0),
+                    Keyframe::new(1.0, 100.0),
+                ])),
+            )],
+        };
+        l.effects = vec![e("a"), e("b"), e("a")];
+        let mut s = Scene::default();
+        s.layers = vec![l];
+        assert_eq!(
+            s.effect_usage(),
+            vec![("a".to_string(), 2), ("b".to_string(), 1)]
+        );
+    }
+
+    #[test]
+    fn media_hash_extraction() {
+        let m = MediaRef {
+            uri: "am-internal:///9969FE59A1E2.png".into(),
+            filename: None,
+            title: None,
+            mime: None,
+            size: None,
+            sig: None,
+        };
+        assert_eq!(m.content_hash(), Some("9969FE59A1E2"));
+    }
+}

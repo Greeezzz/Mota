@@ -1,0 +1,149 @@
+# Alight Motion format notes
+
+Everything here was read off a shipped APK (`com.alightcreative.motion`
+5.0.273.1028425, versionCode 1028425) and its own asset files. It documents
+**structure**, not code: no shader source, no decompiled app logic beyond the
+public shape of the data.
+
+## Where the data lives
+
+| Path in the APK | What it is |
+| --- | --- |
+| `assets/effects/*.xml` | 315 effect definitions (params, defaults, shader or script) |
+| `assets/effects/presets/*.xml` | 13 real project files, the best test corpus |
+| `assets/shapes/*.xml` | 20 shape generators, each with a JS `getPath()` |
+| `assets/shaders/*.frag` | 26 shared shaders (gradients, masks, texture blits) |
+| `assets/hometab/beta_anim.xml` | a full sample project with gradients and text |
+| `assets/<16 hex chars>` | 34 `.IAP` blobs — compressed bundles, not scene data |
+
+Effect census: 269 carry a `<shader>`, 38 carry a JS `<script>`, 20 have neither
+(pure transform effects). 2862 parameters in total.
+
+The JS effects only ever call three host functions:
+`AM.simplexNoise` (29 uses), `AM.log` (11), `AM.triangle` (10). Their `env`
+object exposes `velocity`, `duration`, `time`, `frame`, `fps`, `scaleVelocity`,
+`angularVelocity`, `editMode`, `selected`, `inTime`, `absTime`.
+
+## Scene document
+
+```xml
+<scene title width height exportWidth exportHeight bgcolor
+       totalTime fps modifiedTime amver ffver am amplatform>
+```
+
+* `totalTime` — **milliseconds**.
+* `fps` — a **string**, so `29.97` round-trips.
+* `bgcolor` — `#AARRGGBB`.
+* `amver` — 146/147 for 3.6.x files, 166/106/107/108 for newer. When writing,
+  use 106, or 107/108 for preset-type scenes and multi-keyframe speed maps.
+* `ffver` — future-format version; newer readers skip unknown elements.
+
+## Layers
+
+`<shape>`, `<text>`, `<group>`, `<brush>`, `<solid>`, `<image>`, `<embedScene>`.
+
+Common attributes: `id`, `label` (preset codes ride along in the label, e.g.
+`"Transition In: Fast; t:start, c:ASFIT"`), `startTime`, `endTime`,
+`fillType` (`color` / `media` / `gradient`), `fillImage`, `s`.
+
+`s` is overloaded: for shapes it is a short shape id (`.star`, `.rect`,
+`.plus`); for other layer types the same attribute can carry a blend-mode
+integer. Disambiguate by layer type.
+
+### Transform
+
+```xml
+<transform>
+  <location value="540,540"/>
+  <scale value="1.5,1.5"/>
+  <rotation value="0"/>
+  <anchor value="0,0"/>
+  <opacity value="1"/>
+  <skew value="0"/>
+  <z value="0"/>
+</transform>
+```
+
+Any of these can instead carry `<kf t v e>` children.
+
+## Keyframes and time
+
+```xml
+<property name="mag" type="float">
+  <kf t="0.000000" v="0.000000"/>
+  <kf t="0.983500" v="500.000000" e="cubicBezier 0.6618358 0.0 0.62198067 0.16363639"/>
+</property>
+```
+
+* `t` is **normalized to the layer's own `[startTime, endTime]` window**, not to
+  the scene. Two layers starting at different times both use `t=0` for their own
+  first frame.
+* `t` may be outside 0..1. Real presets ship `t="-0.090741"` and `t="1.008206"`.
+* Keyframes may be out of order in the file; sort after reading.
+* The easing on a keyframe governs the segment **starting** at that keyframe.
+* A property with `<kf>` children ignores its `value=` attribute.
+
+## Easing strings
+
+The `e=` attribute is a space-separated program:
+
+| Form | Parameters |
+| --- | --- |
+| `linear` | — |
+| `cubicBezier x1 y1 x2 y2` | Newton-Raphson solve of x(t)=target, 8 iterations mid-range, 24 near the ends |
+| `step len smoothing` | holds, then smoothsteps the last `smoothing*len` |
+| `bounce firstStep bounciness` | decaying parabolic bounces |
+| `elastic step attack decay magnitude` | cosine with decaying amplitude |
+| `elasticStep step magnitude` | elastic inside each step |
+| `cyclic step sharpness skew decay reserved` | cosine/saw blend |
+| `random freq mag seed attenuation warp tilt` | simplex-noise driven |
+| `reverse <inner>` | `1 - inner(t)` |
+| `local <inner>` | imported-file marker, strip it |
+
+`cubicBezier` short-circuits to the identity when `x1==y1 && x2==y2`, and
+extrapolates negative times with the initial slope.
+
+## Media
+
+```xml
+<media uri="am-internal:///9969FE59...png" filename="9969FE59...PNG"
+       title="Spin to Right; c:SSR" type="image/png" size="41569" sig="9969FE59..."/>
+```
+
+`sig` is the SHA-1 of the content and doubles as the cache key. In a project
+package the bytes sit in the zip next to the scene XML and are matched by that
+hash — so relinking works even if the sharing person renamed the file.
+
+## Effect definitions
+
+```xml
+<effect id="com.alightcreative.effects.shake2" name="@am:string/effect_shake_name"
+        category="transform" tags="transform,auto,shake,propAdjust,parenting,camera"
+        auto-transform="true" thumb="thumb/shake.webp">
+  <params>
+    <spinner id="mag" min="0" max="2000" step="1" default="50" label="@am:string/effect_param_mag"/>
+    ...
+  </params>
+  <passes><pass target="downImg"/><pass/></passes>   <!-- multi-pass, 49 effects -->
+  <script lang="js">…</script>
+  <shader type="fragment" precision="high" group="0">…</shader>
+</effect>
+```
+
+Parameter element types, by frequency: `spinner` 1279, `texture` 384,
+`slider` 285, `switch` 232, `color` 220, `point` 194, `selector` 188, `xyz` 40,
+`orient` 24, `float` 3. Texture `srcType` is `content`, `comp` or `buffer`
+(buffers take a `downsample` factor).
+
+`locallyApplied` on an instance decides whether the effect acts on the layer's
+own content or on the composite stack beneath it — presets use both, and
+`locallyApplied="false"` is common for transitions.
+
+## Share links
+
+`alightcreative.com/am/share/u/<uid>/p/<uuid>` renders a public page, but it only
+exposes the thumbnail (Firebase Storage, public). The package itself is not
+reachable from the page — every guessed path (`package.zip`, `?dl=1`,
+`/download`) returns the same HTML — and the "Import Package" button is just a
+deep link into the app. So a desktop tool has to ask for the downloaded package,
+not the link.
