@@ -27,6 +27,12 @@ pub enum ColorKind {
     Invert,
     /// `rgbsep`: `a`: strength, angle, centre channel (0=R,1=G,2=B), mode.
     RgbSep,
+    /// `vignette`: `a`: scale, roundness, feather, strength; `b.x`: tint;
+    /// `color.rgb`: overlay colour; `color.w`: punch-out switch.
+    Vignette,
+    /// `pixelate`: `a`: size, stretch, vignette, angle; `b`: offset x/y,
+    /// threshold, saturation; `color.w`: screen-space switch.
+    Pixelate,
 }
 
 impl ColorKind {
@@ -36,7 +42,87 @@ impl ColorKind {
             ColorKind::Posterize => 1,
             ColorKind::Invert => 2,
             ColorKind::RgbSep => 3,
+            ColorKind::Vignette => 4,
+            ColorKind::Pixelate => 5,
         }
+    }
+}
+
+/// Where the layer sits on the canvas, in 0..1 UV.
+///
+/// Effects that fade or tile around the layer need this: the original calls it
+/// `acLayerNorm` and derives it from the layer's own bounds. Using the bounding
+/// box of the drawn polygon is not identical for a rotated or sheared layer —
+/// the original keeps the box in layer space and maps each sample through
+/// `acLayerToScreen`. Approximation, stated rather than hidden: for an upright
+/// layer the two agree exactly, and for a rotated one the falloff is measured
+/// against the axis-aligned box instead of the rotated one.
+#[derive(Clone, Copy, Debug)]
+pub struct LayerBox {
+    pub center: [f32; 2],
+    pub size: [f32; 2],
+}
+
+impl Default for LayerBox {
+    fn default() -> Self {
+        Self {
+            center: [0.5, 0.5],
+            size: [1.0, 1.0],
+        }
+    }
+}
+
+/// Everything a single-pass effect may need, laid out once so that adding an
+/// effect never means changing the bind-group layout.
+#[derive(Clone, Copy, Debug)]
+pub struct ColorParams {
+    pub a: [f32; 4],
+    pub b: [f32; 4],
+    /// rgb is a colour the effect blends in; `w` is a boolean switch, because
+    /// no effect here needs more than one toggle and `a` and `b` are full.
+    pub color: [f32; 4],
+    pub layer_center: [f32; 2],
+    pub layer_size: [f32; 2],
+}
+
+/// The derived version would leave `layer_size` at zero, and every effect that
+/// divides by it would come out NaN — so the default is a full-frame box.
+impl Default for ColorParams {
+    fn default() -> Self {
+        let layer = LayerBox::default();
+        Self {
+            a: [0.0; 4],
+            b: [0.0; 4],
+            color: [0.0; 4],
+            layer_center: layer.center,
+            layer_size: layer.size,
+        }
+    }
+}
+
+impl ColorParams {
+    pub fn new(a: [f32; 4]) -> Self {
+        Self {
+            a,
+            ..Default::default()
+        }
+    }
+
+    pub fn with_b(mut self, b: [f32; 4]) -> Self {
+        self.b = b;
+        self
+    }
+
+    pub fn with_color(mut self, color: [f32; 4]) -> Self {
+        self.color = color;
+        self
+    }
+
+    pub fn with_layer(mut self, layer: LayerBox) -> Self {
+        self.layer_center = layer.center;
+        // Clamped so a degenerate box cannot divide by zero in the shader.
+        self.layer_size = [layer.size[0].max(1.0e-6), layer.size[1].max(1.0e-6)];
+        self
     }
 }
 
@@ -46,6 +132,10 @@ struct Params {
     kind: u32,
     _pad: [u32; 3],
     a: [f32; 4],
+    b: [f32; 4],
+    color: [f32; 4],
+    layer_center: [f32; 2],
+    layer_size: [f32; 2],
 }
 
 const WGSL: &str = r#"
@@ -55,6 +145,10 @@ struct Params {
     _pad1: u32,
     _pad2: u32,
     a: vec4<f32>,
+    b: vec4<f32>,
+    color: vec4<f32>,
+    layer_center: vec2<f32>,
+    layer_size: vec2<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Params;
@@ -99,6 +193,25 @@ fn yuv2rgb(y: vec3<f32>) -> vec3<f32> {
 }
 
 const LUMINANCE: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
+
+// GLSL `v * mat2(c, -s, s, c)` is column-major, so it comes out as the usual
+// counter-clockwise turn. Spelled out rather than transposed by hand.
+fn rotate(v: vec2<f32>, rad: f32) -> vec2<f32> {
+    let c = cos(rad);
+    let s = sin(rad);
+    return vec2<f32>(v.x * c - v.y * s, v.x * s + v.y * c);
+}
+
+// WGSL has no floating-point modulo; GLSL `mod` is x - y*floor(x/y).
+fn fmod2(v: vec2<f32>, y: vec2<f32>) -> vec2<f32> {
+    return v - y * floor(v / y);
+}
+
+/// Screen UV to layer-normalised UV — the original's `acLayerNorm`.
+fn layer_norm(uv: vec2<f32>) -> vec2<f32> {
+    let origin = u.layer_center - u.layer_size * 0.5;
+    return (uv - origin) / u.layer_size;
+}
 
 @fragment
 fn fs_main(v: VOut) -> @location(0) vec4<f32> {
@@ -163,6 +276,73 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
             let k = (low.a + mid.a + high.a) / 3.0;
             return vec4<f32>(c * k, k);
         }
+        case 4u: {
+            // Superellipse distance from the layer centre; `roundness` picks
+            // how square the shape is.
+            var st = layer_norm(v.uv) - vec2<f32>(0.5, 0.5);
+            st = st * 2.0;
+            st = st / (u.a.x + u.a.z / 4.0);
+
+            let n = u.a.y + 1.0;
+            let d = pow(abs(st.x), n) + pow(abs(st.y), n);
+            let p = smoothstep(1.0 - u.a.z, 1.0, d);
+
+            // The original darkens by squaring; squaring premultiplied colour is
+            // what it does too, so this is a transcription rather than a choice.
+            var dark = vec4<f32>(mid.rgb * mid.rgb, mid.a);
+            dark = vec4<f32>(mix(dark.rgb, u.color.rgb * mid.a, u.b.x), dark.a);
+
+            if (u.color.w > 0.5) {
+                return mix(mid, vec4<f32>(0.0, 0.0, 0.0, 0.0), p * u.a.w);
+            }
+            return mix(mid, dark, p * u.a.w);
+        }
+        case 5u: {
+            var size_vec = vec2<f32>(u.a.x, u.a.x);
+            if (u.a.y > 0.0) {
+                size_vec.x *= 1.0 + (u.a.y / 5.0);
+            } else if (u.a.y < 0.0) {
+                size_vec.y *= 1.0 - (u.a.y / 5.0);
+            }
+
+            // `size` is in pixels, so turn it into UV by dividing by the frame.
+            let pixel_size = size_vec / vec2<f32>(textureDimensions(t_input));
+            let rad = u.a.w * 0.0174533;
+
+            var st = v.uv;
+            if (u.color.w <= 0.5) {
+                st -= u.layer_center;
+            }
+            st = rotate(st, rad);
+            st -= u.b.xy / 1000.0;
+
+            // Snap to the centre of the cell this pixel falls in, working in
+            // rotated space so the grid can be angled.
+            var pos_in_pixel = fmod2(st, pixel_size);
+            pos_in_pixel -= pixel_size / 2.0;
+            pos_in_pixel = rotate(pos_in_pixel, -rad);
+            pos_in_pixel += pixel_size / 2.0;
+
+            let pixel_center = v.uv - pos_in_pixel + pixel_size / 2.0;
+            let dist_center = smoothstep(
+                0.0,
+                1.0,
+                length((pos_in_pixel / pixel_size) - vec2<f32>(0.5, 0.5)),
+            );
+
+            var c = textureSampleLevel(t_input, samp, pixel_center, 0.0);
+            let tclamp = step(u.b.z, c.a);
+            if (c.a > 0.0 && u.b.w > 0.0) {
+                c = c / (c.a / max(c.a, u.b.w));
+            }
+            c = c * tclamp;
+
+            // The optional per-cell vignette: cubes the colour towards the cell
+            // edge, the original's way of faking a gap between blocks.
+            let cubed = min(c.rgb * c.rgb * c.rgb, vec3<f32>(0.9, 0.9, 0.9));
+            let fade = step(1.5, u.a.x) * u.a.z * dist_center;
+            return mix(c, vec4<f32>(cubed, c.a * c.a * c.a), fade);
+        }
         default: {
             return mid;
         }
@@ -170,9 +350,9 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// Runs `kind` over `input`. `a` carries the effect's scalars, meaning depends
-/// on the variant (see [`ColorKind`]).
-pub fn apply_color(gpu: &Gpu, input: &Texture, kind: ColorKind, a: [f32; 4]) -> Texture {
+/// Runs `kind` over `input`. `params` carries the effect's scalars, plus the
+/// layer box for the effects that measure from it.
+pub fn apply_color(gpu: &Gpu, input: &Texture, kind: ColorKind, params: ColorParams) -> Texture {
     let out = gpu.texture(input.width, input.height);
 
     // ponytail: pipeline rebuilt per call. Effect chains are short and this
@@ -238,10 +418,14 @@ pub fn apply_color(gpu: &Gpu, input: &Texture, kind: ColorKind, a: [f32; 4]) -> 
         ..Default::default()
     });
 
-    let params = Params {
+    let uniform = Params {
         kind: kind.code(),
         _pad: [0; 3],
-        a,
+        a: params.a,
+        b: params.b,
+        color: params.color,
+        layer_center: params.layer_center,
+        layer_size: params.layer_size,
     };
     let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("color_effect params"),
@@ -250,7 +434,7 @@ pub fn apply_color(gpu: &Gpu, input: &Texture, kind: ColorKind, a: [f32; 4]) -> 
         mapped_at_creation: false,
     });
     gpu.queue
-        .write_buffer(&buffer, 0, bytemuck::bytes_of(&params));
+        .write_buffer(&buffer, 0, bytemuck::bytes_of(&uniform));
 
     let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("color_effect bind group"),
@@ -304,12 +488,8 @@ pub fn apply_color(gpu: &Gpu, input: &Texture, kind: ColorKind, a: [f32; 4]) -> 
 mod tests {
     use super::*;
     use crate::frame::Frame;
-    use std::sync::OnceLock;
 
-    fn gpu() -> &'static Gpu {
-        static GPU: OnceLock<Gpu> = OnceLock::new();
-        GPU.get_or_init(|| Gpu::new().expect("no GPU adapter available"))
-    }
+    use crate::gpu::test_gpu as gpu;
 
     #[test]
     fn shader_parses() {
@@ -335,7 +515,12 @@ mod tests {
         let gpu = gpu();
         let src = Frame::filled(16, 16, [255, 255, 255, 255]);
         let input = gpu.upload(&src);
-        let out = gpu.read(&apply_color(gpu, &input, ColorKind::Invert, [1.0; 4]));
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::Invert,
+            ColorParams::new([1.0; 4]),
+        ));
         assert_eq!(out.get(8, 8), [0, 0, 0, 255]);
     }
 
@@ -349,7 +534,7 @@ mod tests {
             gpu,
             &input,
             ColorKind::Invert,
-            [0.0, 1.0, 0.0, 0.0],
+            ColorParams::new([0.0, 1.0, 0.0, 0.0]),
         ));
         // Red off, green on, blue off. Green was 0, opaque, so it becomes 255.
         assert_eq!(out.get(8, 8), [255, 255, 255, 255]);
@@ -367,7 +552,7 @@ mod tests {
             gpu,
             &input,
             ColorKind::Posterize,
-            [4.0, 0.0, 0.0, 0.0],
+            ColorParams::new([4.0, 0.0, 0.0, 0.0]),
         ));
 
         let levels: std::collections::BTreeSet<u8> = (0..256).map(|x| out.get(x, 0)[0]).collect();
@@ -390,7 +575,12 @@ mod tests {
         let input = gpu.upload(&src);
 
         let mean = |a: [f32; 4]| -> f32 {
-            let out = gpu.read(&apply_color(gpu, &input, ColorKind::BrightnessContrast, a));
+            let out = gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::BrightnessContrast,
+                ColorParams::new(a),
+            ));
             let pixels = out.data.as_chunks::<4>().0;
             pixels.iter().map(|p| p[0] as f32).sum::<f32>() / pixels.len() as f32
         };
@@ -421,13 +611,13 @@ mod tests {
             gpu,
             &input,
             ColorKind::BrightnessContrast,
-            [0.0, 0.0, 0.0, 0.0],
+            ColorParams::new([0.0, 0.0, 0.0, 0.0]),
         ));
         let punchy = gpu.read(&apply_color(
             gpu,
             &input,
             ColorKind::BrightnessContrast,
-            [0.0, 1.0, 0.0, 0.0],
+            ColorParams::new([0.0, 1.0, 0.0, 0.0]),
         ));
 
         assert!(
@@ -461,7 +651,7 @@ mod tests {
             ColorKind::RgbSep,
             // strength is a fraction of the frame, so 0.15 is ~2.4 px at this
             // width — the app's own default, and roughly how it is used.
-            [0.15, 0.0, 1.0, 2.0], // angle 0, centre green, "light" mode
+            ColorParams::new([0.15, 0.0, 1.0, 2.0]), // angle 0, centre green, "light" mode
         ));
 
         // Past the bar's right edge there must now be red, and still no green.
@@ -475,5 +665,108 @@ mod tests {
 
         // Far from the bar nothing should reach.
         assert_eq!(out.get(90, 16)[0], 0, "the smear must stay local");
+    }
+
+    /// A flat mid-grey canvas darkened only at the edges: the centre must keep
+    /// its value and the corner must fall away. Flat input is the honest test —
+    /// on white, squaring is a no-op and the gradient would not show.
+    #[test]
+    fn vignette_darkens_the_edges_not_the_middle() {
+        let gpu = gpu();
+        let n = 96u32;
+        let src = Frame::filled(n, n, [128, 128, 128, 255]);
+        let input = gpu.upload(&src);
+
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::Vignette,
+            ColorParams::new([0.95, 1.5, 0.5, 0.8])
+                .with_b([0.2, 0.0, 0.0, 0.0])
+                .with_color([0.0, 0.0, 0.0, 0.0]),
+        ));
+
+        let middle = out.get(n / 2, n / 2)[0];
+        let corner = out.get(1, 1)[0];
+        let edge = out.get(n / 2, 1)[0];
+
+        assert!(
+            middle.abs_diff(128) <= 2,
+            "centre should be untouched, got {middle}"
+        );
+        assert!(
+            edge < middle,
+            "the top edge should darken: {edge} vs {middle}"
+        );
+        assert!(
+            corner < edge,
+            "the corner should be darkest: {corner} vs {edge}"
+        );
+        assert_eq!(
+            out.get(1, 1)[3],
+            255,
+            "a darkening vignette must keep the layer opaque"
+        );
+    }
+
+    /// Punch-out clears the edges instead of darkening them, so the corner's
+    /// alpha goes to zero rather than its colour.
+    #[test]
+    fn vignette_punchout_clears_the_edges() {
+        let gpu = gpu();
+        let n = 96u32;
+        let src = Frame::filled(n, n, [128, 128, 128, 255]);
+        let input = gpu.upload(&src);
+
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::Vignette,
+            ColorParams::new([0.95, 1.5, 0.5, 1.0])
+                .with_b([0.0, 0.0, 0.0, 0.0])
+                .with_color([0.0, 0.0, 0.0, 1.0]), // punchout on
+        ));
+
+        assert_eq!(out.get(n / 2, n / 2)[3], 255, "centre stays solid");
+        assert_eq!(out.get(1, 1)[3], 0, "corner is punched out");
+    }
+
+    /// Pixelate must turn a smooth ramp into a handful of flat bands, and must
+    /// keep them in order — a blocky version of the ramp, not noise.
+    #[test]
+    fn pixelate_quantises_the_image_into_blocks() {
+        let gpu = gpu();
+        let n = 128u32;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = (x * 255 / (n - 1)) as u8;
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::Pixelate,
+            ColorParams::new([20.0, 0.0, 0.0, 0.0])
+                .with_b([0.0, 0.0, 0.0, 0.0])
+                .with_color([0.0, 0.0, 0.0, 0.0]),
+        ));
+
+        let row: Vec<u8> = (0..n).map(|x| out.get(x, 64)[0]).collect();
+        let bands: std::collections::BTreeSet<u8> = row.iter().copied().collect();
+        assert!(
+            bands.len() <= 10,
+            "128 px of ramp in 20 px blocks should give <10 bands, got {}",
+            bands.len()
+        );
+        assert!(bands.len() >= 3, "and should not collapse to one block");
+        assert!(
+            row.windows(2).all(|w| w[0] <= w[1]),
+            "quantising a ramp must not reorder it"
+        );
+        assert_eq!(out.get(0, 0)[3], 255, "alpha survives pixelation");
     }
 }

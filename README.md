@@ -46,17 +46,26 @@ Two kinds of effect are supported, and they take different paths:
   are scripts in the original, not shaders: they move, turn or scale the layer
   before it is drawn. Transcribed into `am-core::transform_effects`.
 - **Pixel effects** — `gaussian blur`, `brightness-contrast-2`, `posterize`,
-  `invert`, `rgbsep`. These are direct transcriptions of the GLSL in the app's
-  own effect definitions, so a slider value means the same thing here: a blur
-  strength of `0.6` gives the same radius, `posterize` band boundaries land in
-  the same place, and `rgbsep` splits the same channel by the same distance.
-  All four colour effects share one pipeline — they differ only in the fragment
-  maths selected by a `kind` uniform — so the next one costs a shader `case`
-  plus an enum variant.
+  `invert`, `rgbsep`, `vignette`, `pixelate`. These are direct transcriptions of
+  the GLSL in the app's own effect definitions, so a slider value means the same
+  thing here: a blur strength of `0.6` gives the same radius, `posterize` band
+  boundaries land in the same place, and `rgbsep` splits the same channel by the
+  same distance. All six single-pass effects share one pipeline — they differ
+  only in the fragment maths selected by a `kind` uniform — so the next one costs
+  a shader `case` plus an enum variant.
 
   Most of these are built for **premultiplied** colour (`invert` computes
-  `alpha - channel`, brightness/contrast scales by `alpha`), which is exactly
-  what this pipeline stores, so nothing is converted at the boundary.
+  `alpha - channel`, brightness/contrast scales by `alpha`, `vignette` squares
+  the premultiplied rgb), which is exactly what this pipeline stores, so nothing
+  is converted at the boundary.
+
+  `vignette` and `pixelate` measure from the layer's centre, so they also need to
+  know where the layer sits on the canvas. The renderer passes the drawn
+  polygon's bounding box as `layer_center` / `layer_size`. That is exact for an
+  upright layer and an approximation for a rotated one — the original keeps the
+  box in layer space and maps each sample through `acLayerToScreen`. Stated
+  rather than hidden: for a diagonal layer the falloff is measured against the
+  axis-aligned box.
 
 Two implementation notes worth knowing:
 

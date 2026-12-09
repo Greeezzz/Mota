@@ -377,14 +377,10 @@ fn copy(gpu: &Gpu, from: &Texture, to: &Texture) {
 mod tests {
     use super::*;
     use crate::frame::Frame;
-    use std::sync::OnceLock;
 
     /// One device for the whole test binary: creating several Vulkan instances
     /// concurrently is racy, and the passes are independent anyway.
-    fn gpu() -> &'static Gpu {
-        static GPU: OnceLock<Gpu> = OnceLock::new();
-        GPU.get_or_init(|| Gpu::new().expect("no GPU adapter available"))
-    }
+    use crate::gpu::test_gpu as gpu;
 
     #[test]
     fn shader_parses() {

@@ -63,6 +63,16 @@ pub struct Texture {
     pub height: u32,
 }
 
+/// One device for the whole test binary. Creating several Vulkan instances
+/// concurrently is racy — one of them loses and reports no adapter — and the
+/// effects are independent anyway.
+#[cfg(test)]
+pub(crate) fn test_gpu() -> &'static Gpu {
+    use std::sync::OnceLock;
+    static GPU: OnceLock<Gpu> = OnceLock::new();
+    GPU.get_or_init(|| Gpu::new().expect("no GPU adapter available"))
+}
+
 impl Gpu {
     /// Opens a device. Returns `None` when the machine has no usable adapter,
     /// so callers can fall back to drawing without effects.

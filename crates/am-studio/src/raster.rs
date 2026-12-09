@@ -8,7 +8,7 @@
 
 use am_core::scene::{Fill, Layer, LayerKind, Scene};
 use am_core::Color;
-use am_render::{classify, EffectKind, Frame, Gpu, PixelEffect};
+use am_render::{classify, EffectKind, Frame, Gpu, LayerBox, PixelEffect};
 
 use crate::path;
 
@@ -158,10 +158,32 @@ fn draw_one(
             // before it is stacked: a blur must not smear what is underneath.
             let mut layer_frame = Frame::new(ctx.canvas_w, ctx.canvas_h);
             fill_polygon(&mut layer_frame, &points, color, alpha);
-            let effected = am_render::apply_chain(gpu, gpu.upload(&layer_frame), &chain);
+            let bounds = layer_box(&points, ctx.canvas_w, ctx.canvas_h);
+            let effected = am_render::apply_chain(gpu, gpu.upload(&layer_frame), &chain, bounds);
             composite(canvas, &gpu.read(&effected));
         }
         _ => fill_polygon(canvas, &points, color, alpha),
+    }
+}
+
+/// The drawn polygon's bounding box in 0..1 UV. Effects that measure from the
+/// layer's centre — vignette, pixelate — need to know where the layer is.
+fn layer_box(points: &[[f32; 2]], canvas_w: u32, canvas_h: u32) -> LayerBox {
+    let mut min = [f32::INFINITY; 2];
+    let mut max = [f32::NEG_INFINITY; 2];
+    for p in points {
+        for i in 0..2 {
+            min[i] = min[i].min(p[i]);
+            max[i] = max[i].max(p[i]);
+        }
+    }
+    if !min[0].is_finite() || !max[0].is_finite() {
+        return LayerBox::default();
+    }
+    let (w, h) = (canvas_w.max(1) as f32, canvas_h.max(1) as f32);
+    LayerBox {
+        center: [(min[0] + max[0]) * 0.5 / w, (min[1] + max[1]) * 0.5 / h],
+        size: [(max[0] - min[0]) / w, (max[1] - min[1]) / h],
     }
 }
 
@@ -255,6 +277,37 @@ fn pixel_effects(layer: &Layer, t: f32) -> Vec<PixelEffect> {
                     center_channel: float("centerChannel", 1.0).clamp(0.0, 2.0) as u32,
                     mode: float("mode", 2.0).clamp(0.0, 3.0) as u32,
                 },
+                EffectKind::Vignette => {
+                    let overlay = effect
+                        .prop("overlaycolor")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(0.0, 0.0, 0.0, 1.0));
+                    PixelEffect::Vignette {
+                        scale: float("scale", 0.95),
+                        roundness: float("roundness", 1.5),
+                        feather: float("feather", 0.5),
+                        strength: float("strength", 0.8),
+                        tint: float("tint", 0.2),
+                        overlay: [overlay.r, overlay.g, overlay.b],
+                        punchout: float("punchout", 0.0) > 0.5,
+                    }
+                }
+                EffectKind::Pixelate => {
+                    let offset = effect
+                        .prop("offset")
+                        .map(|p| p.as_point_at(t))
+                        .unwrap_or([0.0, 0.0]);
+                    PixelEffect::Pixelate {
+                        size: float("size", 20.0),
+                        stretch: float("stretch", 0.0),
+                        vignette: float("vignette", 0.0),
+                        angle: float("angle", 0.0),
+                        offset,
+                        threshold: float("threshold", 0.0),
+                        saturation: float("saturation", 0.0),
+                        screen_space: float("screenSpace", 0.0) > 0.5,
+                    }
+                }
                 EffectKind::Unsupported => return None,
             })
         })
@@ -589,6 +642,41 @@ mod tests {
             frame.get(2, 2),
             [0, 0, 0, 255],
             "the backdrop must not be inverted with the layer"
+        );
+    }
+
+    /// A full-frame layer with `vignette` on it must be dark in the corners and
+    /// untouched in the middle. This exercises the layer box: with the box
+    /// wrong, the falloff lands in the wrong place or the maths goes to NaN.
+    #[test]
+    fn vignette_needs_and_gets_the_layer_box() {
+        let scene = parse_scene(
+            r##"<?xml version='1.0' encoding='UTF-8' ?>
+<scene title="vignette" width="200" height="200" totalTime="1000" fps="30">
+  <shape id="1" label="bg" startTime="0" endTime="1000" fillType="color">
+    <transform><location value="100.000000,100.000000"/></transform>
+    <fillColor value="#FF808080"/>
+    <path d="M -100.0 -100.0L 100.0 -100.0L 100.0 100.0L -100.0 100.0L -100.0 -100.0Z"/>
+    <effect id="com.alightcreative.effects.vignette" locallyApplied="true">
+      <property name="strength" type="float" value="1.0"/>
+    </effect>
+  </shape>
+</scene>"##,
+        )
+        .expect("parses");
+
+        let gpu = Gpu::new().expect("no GPU adapter available");
+        let frame = render(&scene, 100.0, Some(&gpu));
+
+        let middle = frame.get(100, 100)[0];
+        let corner = frame.get(1, 1)[0];
+        assert!(
+            middle.abs_diff(128) <= 2,
+            "centre should survive the vignette, got {middle}"
+        );
+        assert!(
+            corner < middle - 20,
+            "corner should be noticeably darker: {corner} vs {middle}"
         );
     }
 

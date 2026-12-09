@@ -171,6 +171,15 @@ impl PropValue {
         }
     }
 
+    /// The colour a property holds, or opaque black when it holds none — the
+    /// default the effect definitions themselves use for their colour params.
+    pub fn as_color_at(&self, t: f32) -> Color {
+        match self {
+            PropValue::Color(a) => a.sample(t),
+            _ => Color::rgba(0.0, 0.0, 0.0, 1.0),
+        }
+    }
+
     pub fn type_name(&self) -> &'static str {
         match self {
             PropValue::Float(_) => "float",
