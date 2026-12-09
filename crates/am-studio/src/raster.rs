@@ -630,6 +630,14 @@ mod tests {
         parse_scene(include_str!("../../../testdata/synthetic-preset.xml")).expect("parses")
     }
 
+    /// One device for the whole test binary. Several tests draw through the GPU,
+    /// and creating that many Vulkan instances at once is racy: one of them
+    /// loses and reports no adapter. `am-render`'s tests hit this too.
+    fn gpu() -> &'static Gpu {
+        static GPU: std::sync::OnceLock<Gpu> = std::sync::OnceLock::new();
+        GPU.get_or_init(|| Gpu::new().expect("no GPU adapter available"))
+    }
+
     #[test]
     fn renders_something_opaque() {
         let scene = scene();
@@ -753,8 +761,7 @@ mod tests {
         )
         .expect("parses");
 
-        let gpu = Gpu::new().expect("no GPU adapter available");
-        let frame = render_with(&scene, 100.0, Some(&gpu), None);
+        let frame = render_with(&scene, 100.0, Some(gpu()), None);
 
         let centre = frame.get(100, 100);
         assert!(
@@ -788,8 +795,7 @@ mod tests {
         )
         .expect("parses");
 
-        let gpu = Gpu::new().expect("no GPU adapter available");
-        let frame = render_with(&scene, 100.0, Some(&gpu), None);
+        let frame = render_with(&scene, 100.0, Some(gpu()), None);
 
         let middle = frame.get(100, 100)[0];
         let corner = frame.get(1, 1)[0];
@@ -922,8 +928,7 @@ mod tests {
         )
         .expect("parses");
 
-        let gpu = Gpu::new().expect("no GPU adapter available");
-        let frame = render_with(&scene, 100.0, Some(&gpu), None);
+        let frame = render_with(&scene, 100.0, Some(gpu()), None);
 
         // 0x80 is 0.502. Posterising to 2 steps snaps it to 0.475 (121), then
         // +0.5 brightness lifts it to 0.975 (249). Either effect alone gives a
