@@ -18,6 +18,9 @@ am-studio/
 
 ## Status
 
+Where this is headed — the gaps, their real sizes, and the order to close them —
+is in [`docs/ROADMAP.md`](docs/ROADMAP.md).
+
 | Part | State |
 | --- | --- |
 | Easing curves (8 kinds, bit-compatible formulas) | done, tested |
@@ -27,8 +30,8 @@ am-studio/
 | Effect parameter catalogue (315 effects, 2862 params) | generated |
 | Headless CLI | done |
 | Group/nested transforms | done, tested |
-| GPU effect renderer (wgpu) | gaussian blur, tested |
-| Transform effects (shake2, swing2, oscillate3, scaleassist) | done, tested |
+| GPU effect renderer (wgpu) | 7 of 257 shader effects, tested |
+| Transform effects (shake2, swing2, oscillate3, scaleassist) | 4 of 25, tested |
 | Remaining effects | not started |
 | Media decoding (image/video) | not started |
 | Export | not started |

@@ -1,0 +1,153 @@
+# Roadmap
+
+Where this project is, what is missing, and the order to close the gaps in.
+
+The numbers here come from `data/effects.json`, which is a parameter census of
+the 315 effect definitions shipped in the app — not estimates. Re-run
+`tools/extract_effects.py` if that catalogue ever needs refreshing.
+
+## Where things stand
+
+| Piece | State |
+|---|---|
+| Scene XML import | done — keyframed transforms, groups, text, media refs, effects |
+| `.alight` package import | done — unzips, matches `am-internal:///<sha1>` media |
+| Easing | done — the app's own 9 curves, including its bezier solver |
+| Timeline semantics | done — layer-local keyframe normalisation, ms/fps handling |
+| Player | done — GPUI window, play/pause, frame step |
+| Transform effects | 4 of 25 — `shake2`, `swing2`, `oscillate3`, `scaleassist` |
+| Pixel effects | 7 of 257 — `gaussianblur`, `brightness-contrast-2`, `posterize`, `invert`, `rgbsep`, `vignette`, `pixelate` |
+| Media decode | not started — image and video layers draw a placeholder tint |
+| Text | not started — draws as a box |
+| Export | not started |
+| Editor UI | not started — the window is a player, not an editor |
+
+88 tests, `cargo fmt --check` clean.
+
+## The effect catalogue, measured
+
+| Kind | Count |
+|---|---|
+| Single-pass shader | 210 |
+| Multi-pass shader | 47 |
+| Script (`AM.simplexNoise` etc.) | 38 |
+| No shader, no script (procedural/structure) | 20 |
+| **Total** | **315** |
+
+Of those, **106 declare more than one texture input** — 24 `blend-*` effects
+plus most distort/light effects take a second texture called `comp`, which is
+the composite of everything below the layer. **151** are single-input
+single-pass, which is exactly the shape the current pipeline already handles.
+
+### The gap that matters most
+
+The renderer draws one layer into its own buffer, runs the effect chain on it,
+and stacks the result. That works because every effect implemented so far is
+**layer-local**.
+
+`blend-overlay`, `blend-lighten`, `displacemap`, `glow` and their friends are
+not layer-local: `comp` is the backdrop, so the effect needs a second texture
+while still writing only its own layer. That is a change to the pass plumbing,
+not another shader `case`:
+
+- a second `texture_2d` binding, twenty-fourth texture is the canvas-so-far
+- the canvas must be readable while the layer is being composited, so the layer
+  needs its own buffer and a copy of the backdrop (or a ping-pong pair)
+- `com.alightcreative.effects.filter`-style stack effects (`locallyApplied="false"`)
+  act on the composite itself, i.e. a post-process over the whole canvas
+
+So the ordering below puts that plumbing **before** grinding through more
+effects. Adding twenty single-input effects first would mean moving all of them.
+
+## Milestones
+
+Each one ends with something that can be demonstrated, not just compiled.
+
+### M1 — Media decoding
+Image layers draw their file; video layers draw the frame at the current time.
+This is the difference between "plays the animation" and "plays the animation
+with the actual pictures in it", and it is the most visible gap.
+
+Acceptance: a real `.alight` with an image fill and a video fill renders both,
+and stepping the timeline advances the video frame.
+
+Notes: `image` is already a dependency (GPUI pulls it). Video needs a decoder —
+check whether `ffmpeg-next`/`rsmpeg` builds cleanly on this toolchain before
+committing to it; a spawned `ffmpeg` process is the fallback.
+
+### M2 — Backdrop effects
+The `comp` texture and the `locallyApplied="false"` path described above.
+Unlocks 24 `blend-*` and the distort family.
+
+Acceptance: `blend-overlay` over two layers produces the same result as
+compositing those two colours by hand.
+
+### M3 — Effect tiers
+Cheap wins first, ordered by (value × certainty) / cost.
+
+- **Tier A — one texture, scalar params (151 available).** `hueshift`,
+  `colortemperature`, `colorize`, `colortint`, `highlight-shadow`,
+  `gradientmap`, `dblur`, `zoomblur2`, `pixelate2`, `threshold`,
+  `dissolve`. These are the same shape as the seven already done.
+- **Tier B — one texture, but sampling in radius.** `swirl3`, `pinchbulge`,
+  `circularripple`, `chromatic-zoomblur`. Same pattern as `pixelate`: a
+  transformed lookup, just a different transform.
+- **Tier C — needs a second texture.** Only after M2.
+- **Script effects (38).** A small expression host for the handful actually used
+  in the wild (`vecmath`, `wiggle`, `motiontile`). Deliberately last: it is a
+  language runtime, and the payoff is 38 effects that are rarer than the
+  shader ones.
+
+### M4 — Text
+Shaping and layout, so a title preset looks like a title preset. GPUI has text
+primitives; the work is mapping the preset's font/size/alignment/kern settings
+onto them, in layer space, so the GPU effect path applies to text too.
+
+### M5 — Export
+Render a frame sequence off-screen with the same `am-render` path and hand it to
+an encoder. `am-render` was built headless for exactly this, so the exporter is
+a loop plus an encoder, not a second renderer.
+
+Acceptance: a 3-second preset exports to a playable file whose frames match the
+player at the same times.
+
+### M6 — Editor UI
+The window becomes an editor: layer list, timeline with keyframes, property
+panel, preview. This is where the *Light Cyber Brutalism* reference comes in —
+hard edges, chamfered corners, a high-contrast accent on a dark ground. Design
+tokens first (colour, type scale, spacing), then the shell, then panels.
+
+Not before M1: an editor that shows placeholder tints is not worth the chrome.
+
+## Known deviations and approximations
+
+Collected in one place so they are not discovered one at a time. Each is also
+commented at the code that causes it.
+
+1. **`shake2` phase.** The shipped script computes `absTimeSeconds` and never
+   uses it, so as written the effect cannot animate. This project multiplies by
+   elapsed time, matching the predecessor effects `shake` and `oscillate`. If a
+   preset is ever found whose shake lands at a different phase, look here first.
+2. **`swing2` / `oscillate3` phase.** Same story: `freq` is declared in Hz but
+   the phase is built from it alone. Treated as Hz, for the same reason.
+3. **Layer box for `vignette` / `pixelate`.** Both measure from the layer's
+   centre. This project passes the drawn polygon's axis-aligned bounding box;
+   the original keeps the box in layer space and maps each sample through
+   `acLayerToScreen`. Exact for an upright layer, an approximation once rotated.
+4. **`rgbsep` offset space.** The original offsets in layer-normalised space;
+   this project offsets in the layer buffer's space. Same thing for a layer that
+   fills the frame, slightly larger displacement for a small one.
+5. **Text, media, and placeholder fills** draw as flat tinted boxes rather than
+   nothing, so layout and timing can still be checked.
+
+## Non-goals
+
+- **Copying the original's shaders.** Effects here are rewritten in WGSL from
+  the published parameter definitions and observed behaviour. The GLSL in the
+  app's assets is read to understand what a slider means, never copied. This is
+  what keeps the output distributable.
+- **Resolving `alight.link` share URLs.** The share page exposes only a
+  thumbnail; the package is behind the app's authenticated API. The workflow
+  stays "download the package, open it here".
+- **Editing in a format the original app cannot read.** `.alight` round-trips
+  are the goal; a private format would strand users.
