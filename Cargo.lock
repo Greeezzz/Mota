@@ -117,6 +117,7 @@ dependencies = [
  "am-render",
  "gpui",
  "image",
+ "zip",
 ]
 
 [[package]]

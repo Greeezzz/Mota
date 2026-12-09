@@ -16,3 +16,6 @@ am-media = { workspace = true }
 am-render = { path = "../am-render" }
 gpui = "0.2.2"
 image = "0.25"
+
+[dev-dependencies]
+zip = { version = "2.2", default-features = false, features = ["deflate"] }

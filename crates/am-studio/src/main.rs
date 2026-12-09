@@ -47,6 +47,22 @@ struct Player {
     last_image: Option<Arc<RenderImage>>,
 }
 
+/// Hands the package's media bytes to a store, keyed by content hash, so the
+/// renderer can sample them. Split out of `load` so it can be tested without a
+/// window.
+fn media_store_for(pkg: &am_import::Package) -> MediaStore {
+    let mut media = MediaStore::new();
+    for reference in &pkg.scene.media {
+        let Some(hash) = reference.content_hash() else {
+            continue;
+        };
+        if let Some(bytes) = pkg.media.get(&hash.to_uppercase()) {
+            media.insert(hash, reference.mime.as_deref(), bytes.clone());
+        }
+    }
+    media
+}
+
 impl Player {
     fn new(source: Option<PathBuf>) -> Self {
         // A machine without a usable GPU adapter still plays the scene; it just
@@ -93,15 +109,7 @@ impl Player {
         } else {
             open_package(&path.to_string_lossy())
                 .map(|pkg| {
-                    let mut media = MediaStore::new();
-                    for reference in &pkg.scene.media {
-                        let Some(hash) = reference.content_hash() else {
-                            continue;
-                        };
-                        if let Some(bytes) = pkg.media.get(&hash.to_uppercase()) {
-                            media.insert(hash, reference.mime.as_deref(), bytes.clone());
-                        }
-                    }
+                    let media = media_store_for(&pkg);
                     Loaded {
                         scene: pkg.scene,
                         source: path.to_path_buf(),
@@ -339,4 +347,69 @@ fn main() {
         .unwrap();
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    const HASH: &str = "AAAABBBBCCCCDDDDEEEEFFFF00001111";
+
+    /// The whole load path, not just the pieces: a `.alight` on disk, its media
+    /// matched by hash, and a layer that then renders its picture instead of a
+    /// tint. A hash mismatch anywhere would show up here as a tint.
+    #[test]
+    fn a_package_resolves_its_media_for_rendering() {
+        // Two pixels: red then blue.
+        let rgba = vec![255u8, 0, 0, 255, 0, 0, 255, 255];
+        let buffer = image::RgbaImage::from_raw(2, 1, rgba).expect("buffer");
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(buffer)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("encode png");
+
+        let scene = format!(
+            r##"<scene title="pkg" width="200" height="100" totalTime="1000" fps="30">
+  <media uri="am-internal:///{HASH}.png" type="image/png" sig="{HASH}"/>
+  <shape id="1" label="pic" startTime="0" endTime="1000" fillType="media"
+         fillImage="am-internal:///{HASH}.png">
+    <transform><location value="100.000000,50.000000"/></transform>
+    <path d="M -100.0 -50.0L 100.0 -50.0L 100.0 50.0L -100.0 50.0L -100.0 -50.0Z"/>
+  </shape>
+</scene>"##
+        );
+
+        let mut zip_bytes = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_bytes));
+            let options: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default();
+            zip.start_file("project/scene.xml", options).unwrap();
+            zip.write_all(scene.as_bytes()).unwrap();
+            zip.start_file(format!("media/{HASH}.png"), options)
+                .unwrap();
+            zip.write_all(&png).unwrap();
+            zip.finish().unwrap();
+        }
+
+        let dir = std::env::temp_dir().join("am-studio-test-package");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("media-test.alight");
+        std::fs::write(&path, &zip_bytes).unwrap();
+
+        let pkg = open_package(&path.to_string_lossy()).expect("opens");
+        assert_eq!(pkg.scene.media.len(), 1);
+        assert!(pkg.missing.is_empty(), "media should have resolved");
+
+        let store = media_store_for(&pkg);
+        assert_eq!(store.len(), 1, "one media file reached the store");
+
+        let frame = crate::raster::render_with(&pkg.scene, 0.0, None, Some(&store));
+        // Sampled inside each half rather than beside the seam: bilinear
+        // filtering legitimately blurs one pixel either side of the boundary.
+        assert_eq!(frame.get(20, 50)[0..3], [255, 0, 0], "left half is red");
+        assert_eq!(frame.get(180, 50)[0..3], [0, 0, 255], "right half is blue");
+
+        let _ = std::fs::remove_file(&path);
+    }
 }
