@@ -29,6 +29,11 @@ struct Loaded {
     missing_media: usize,
     /// Decoded-on-demand pictures for the layers that reference media.
     media: MediaStore,
+    /// Fonts the scene asks for that this machine cannot supply. Reported at
+    /// load time because a preset never carries its fonts: without them the
+    /// text renders in whatever the system falls back to, which is a silent
+    /// wrong answer rather than a visible failure.
+    missing_fonts: Vec<String>,
 }
 
 struct Player {
@@ -50,6 +55,14 @@ struct Player {
 /// Hands the package's media bytes to a store, keyed by content hash, so the
 /// renderer can sample them. Split out of `load` so it can be tested without a
 /// window.
+/// The fonts this scene needs and this machine cannot supply. Kept next to the
+/// media check because the two fail the same way: the scene still renders, but
+/// with a stand-in, so the only honest move is to say so.
+fn missing_fonts_in(scene: &Scene, fonts: &am_text::FontStore) -> Vec<String> {
+    let specs = am_text::specs_in_scene(scene);
+    fonts.missing(specs.iter())
+}
+
 fn media_store_for(pkg: &am_import::Package) -> MediaStore {
     let mut media = MediaStore::new();
     for reference in &pkg.scene.media {
@@ -98,23 +111,35 @@ impl Player {
             std::fs::read_to_string(path)
                 .map_err(|e| e.to_string())
                 .and_then(|xml| parse_scene(&xml).map_err(|e| e.to_string()))
-                .map(|scene| Loaded {
-                    scene,
-                    source: path.to_path_buf(),
-                    // A bare XML has no package to take bytes from, so media
-                    // layers fall back to their placeholder tint.
-                    missing_media: 0,
-                    media: MediaStore::new(),
+                .map(|scene| {
+                    let missing_fonts = missing_fonts_in(
+                        &scene,
+                        &am_text::FontStore::with_cache(am_text::default_font_dir()),
+                    );
+                    Loaded {
+                        scene,
+                        source: path.to_path_buf(),
+                        // A bare XML has no package to take bytes from, so media
+                        // layers fall back to their placeholder tint.
+                        missing_media: 0,
+                        media: MediaStore::new(),
+                        missing_fonts,
+                    }
                 })
         } else {
             open_package(&path.to_string_lossy())
                 .map(|pkg| {
                     let media = media_store_for(&pkg);
+                    let missing_fonts = missing_fonts_in(
+                        &pkg.scene,
+                        &am_text::FontStore::with_cache(am_text::default_font_dir()),
+                    );
                     Loaded {
                         scene: pkg.scene,
                         source: path.to_path_buf(),
                         missing_media: pkg.missing.len(),
                         media,
+                        missing_fonts,
                     }
                 })
                 .map_err(|e| e.to_string())
@@ -122,6 +147,9 @@ impl Player {
 
         match result {
             Ok(loaded) => {
+                for font in &loaded.missing_fonts {
+                    println!("missing font: {font}  (am-cli fonts get \"{font}\")");
+                }
                 println!(
                     "loaded {}: {} layers, {:.2}s, {} fps, {} effect kinds",
                     path.display(),
@@ -310,11 +338,13 @@ impl Player {
             return "no scene loaded".to_string();
         };
         let visible = l.scene.layers_at(self.playhead_ms).len();
-        let missing = if l.missing_media > 0 {
-            format!("  ·  {} media missing", l.missing_media)
-        } else {
-            String::new()
-        };
+        let mut missing = String::new();
+        if l.missing_media > 0 {
+            missing.push_str(&format!("  ·  {} media missing", l.missing_media));
+        }
+        if !l.missing_fonts.is_empty() {
+            missing.push_str(&format!("  ·  {} font missing", l.missing_fonts.len()));
+        }
         format!(
             "{:.0} / {:.0} ms  ·  {:.0} fps  ·  {}/{} layers visible  ·  {} effect kinds  ·  {}{}",
             self.playhead_ms,

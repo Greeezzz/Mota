@@ -37,6 +37,11 @@ fn main() -> ExitCode {
             .get(1)
             .map(|p| cmd_package(p))
             .unwrap_or_else(|| Err("missing package path".into())),
+        "fonts" => match (args.get(1).map(|s| s.as_str()), args.get(2)) {
+            (Some("get"), Some(name)) => cmd_fonts_get(name),
+            (Some(path), None) => cmd_fonts_check(path),
+            _ => Err("usage: am-cli fonts <scene|package> | fonts get <family>".into()),
+        },
         _ => {
             usage();
             Err(format!("unknown command: {cmd}"))
@@ -59,7 +64,9 @@ fn usage() {
          am-cli inspect <file.xml>        structure, layers, effect usage\n\
          am-cli package <file.alight>     project package: scene + media coverage\n\
          am-cli sample  <file.xml> <ms>   resolved transform at a moment\n\
-         am-cli ease    \"<easing>\"       print curve values\n"
+         am-cli ease    \"<easing>\"       print curve values\n\
+         am-cli fonts   <scene|pkg>      which fonts the preset needs, and which are missing\n\
+         am-cli fonts   get \"<family>\"   download a Google font into the local cache\n"
     );
 }
 
@@ -244,4 +251,116 @@ fn cmd_package(path: &str) -> Result<(), String> {
     println!();
     print_scene(&pkg.scene);
     Ok(())
+}
+
+/// What a preset needs, and what this machine can actually supply. A preset
+/// never carries its fonts, so this is the difference between "renders" and
+/// "renders the text in the wrong face".
+fn cmd_fonts_check(path: &str) -> Result<(), String> {
+    let is_xml = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        == Some("xml");
+    let scene = if is_xml {
+        load(path)?
+    } else {
+        am_import::open_package(path)
+            .map_err(|e| e.to_string())?
+            .scene
+    };
+
+    let store = am_text::FontStore::with_cache(am_text::default_font_dir());
+    let specs = am_text::specs_in_scene(&scene);
+    println!("fonts  {path}");
+    println!("  cache   {}", am_text::default_font_dir().display());
+    if specs.is_empty() {
+        println!("  the scene has no text layers");
+        return Ok(());
+    }
+    for spec in &specs {
+        let what = if let Some(asset) = &spec.asset {
+            format!("embedded {asset}")
+        } else {
+            format!(
+                "{} {}{}",
+                spec.family,
+                spec.weight,
+                if spec.italic { " italic" } else { "" }
+            )
+        };
+        let state = if store.has(spec) { "ok" } else { "MISSING" };
+        println!("  {state:8} {what}");
+        if state == "MISSING" && spec.asset.is_none() {
+            println!(
+                "           get it with: am-cli fonts get \"{}\"",
+                spec.family
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Downloads one Google font into the cache the renderer reads.
+///
+/// `curl` rather than an HTTP crate: it is on every Windows 11 and macOS box,
+/// and this is the only place in the project that talks to the network. The
+/// web request itself is two steps — the CSS names the file, then the file has
+/// to be fetched — and the old User-Agent is what makes Google hand back
+/// TrueType instead of woff2, which nothing here can read.
+fn cmd_fonts_get(name: &str) -> Result<(), String> {
+    let spec = if name.contains("googlefonts") {
+        am_text::FontSpec::parse(name)
+    } else {
+        am_text::FontSpec::parse(&format!("googlefonts?name={}", name.replace(' ', "+")))
+    };
+
+    let dir = am_text::default_font_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+
+    let store = am_text::FontStore::with_cache(&dir);
+    if store.has(&spec) {
+        println!("{} {} is already available", spec.family, spec.weight);
+        return Ok(());
+    }
+
+    let css = curl(&["-sL", "-A", "Mozilla/4.0", &spec.css_url()])?;
+    let css = String::from_utf8_lossy(&css).to_string();
+    let url = am_text::ttf_url_from_css(&css, spec.weight).ok_or_else(|| {
+        format!(
+            "Google Fonts returned no TrueType file for \"{}\" at weight {}",
+            spec.family, spec.weight
+        )
+    })?;
+
+    let path = dir.join(spec.cache_name());
+    curl(&["-sL", "-o", &path.to_string_lossy(), &url])?;
+
+    let store = am_text::FontStore::with_cache(&dir);
+    if !store.has(&spec) {
+        return Err(format!(
+            "downloaded {}, but it still does not resolve as \"{}\"",
+            path.display(),
+            spec.family
+        ));
+    }
+    println!("saved {} from {url}", path.display());
+    println!(
+        "{} {} now resolves from the cache",
+        spec.family, spec.weight
+    );
+    Ok(())
+}
+
+fn curl(args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = std::process::Command::new("curl")
+        .args(args)
+        .output()
+        .map_err(|e| format!("curl: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "curl failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(out.stdout)
 }

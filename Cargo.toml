@@ -5,6 +5,7 @@ members = [
     "crates/am-import",
     "crates/am-media",
     "crates/am-render",
+    "crates/am-text",
     "crates/am-cli",
     "crates/am-studio",
 ]
@@ -18,6 +19,7 @@ license = "MIT"
 am-core = { path = "crates/am-core" }
 am-import = { path = "crates/am-import" }
 am-media = { path = "crates/am-media" }
+am-text = { path = "crates/am-text" }
 
 [profile.dev]
 opt-level = 1

@@ -12,3 +12,4 @@ path = "src/main.rs"
 [dependencies]
 am-core = { workspace = true }
 am-import = { workspace = true }
+am-text = { workspace = true }

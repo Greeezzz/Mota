@@ -74,6 +74,7 @@ version = "0.1.0"
 dependencies = [
  "am-core",
  "am-import",
+ "am-text",
 ]
 
 [[package]]
@@ -115,9 +116,18 @@ dependencies = [
  "am-import",
  "am-media",
  "am-render",
+ "am-text",
  "gpui",
  "image",
  "zip",
+]
+
+[[package]]
+name = "am-text"
+version = "0.1.0"
+dependencies = [
+ "am-core",
+ "fontdb 0.23.0",
 ]
 
 [[package]]

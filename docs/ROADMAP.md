@@ -19,11 +19,11 @@ the 315 effect definitions shipped in the app — not estimates. Re-run
 | Pixel effects | 43 of 257 — 7 earlier ones, 24 `blend-*`, 10 colour, 2 UV remaps |
 | Media decode | done — images in-process, video frames through ffmpeg |
 | Backdrop (`comp`) effects | done — 24 `blend-*`, plus `locallyApplied="false"` stack passes |
-| Text | not started — draws as a box |
+| Text | font resolution done; shaping, layout and raster not started — still draws as a box |
 | Export | not started |
 | Editor UI | not started — the window is a player, not an editor |
 
-113 tests, `cargo fmt --check` clean.
+125 tests, `cargo fmt --check` clean.
 
 ## The effect catalogue, measured
 
@@ -114,10 +114,29 @@ Cheap wins first, ordered by (value × certainty) / cost.
   language runtime, and the payoff is 38 effects that are rarer than the
   shader ones.
 
-### M4 — Text
-Shaping and layout, so a title preset looks like a title preset. GPUI has text
-primitives; the work is mapping the preset's font/size/alignment/kern settings
-onto them, in layer space, so the GPU effect path applies to text too.
+### M4 — Text — in progress
+
+Split into four steps, in dependency order. The first is done.
+
+1. **Font resolution — done.** A preset does not carry its fonts; it names one,
+   as `googlefonts?name=Shippori+Mincho&weight=400`, and expects it to be there.
+   `crates/am-text` resolves that in three places: bytes embedded in the
+   package, the local cache, then installed system fonts. Downloading is
+   deliberately outside the renderer — `am-cli fonts get "<family>"` writes into
+   the same cache — because a renderer that reaches the network on its own is a
+   renderer that hangs when the wifi does. A scene whose fonts are missing says
+   so at load time, the way missing media already does.
+2. **Shaping.** `rustybuzz` for real shaping: ligatures, kerning, scripts that
+   need reordering. Layout without shaping would look wrong on any non-Latin
+   text, and the presets aimed at this app are full of it.
+3. **Layout.** `wrapWidth`, alignment, line height, and the vertical baseline
+   the preset's `<location>` actually means.
+4. **Raster into the layer buffer.** Text has to become the *content* of a
+   layer, not an overlay drawn on top, or none of the effects already built —
+   blur, blend, threshold — will apply to it.
+
+Acceptance for the milestone: the synthetic preset's caption renders in
+Shippori Mincho at the right size, centred, and a blur on it smears the letters.
 
 ### M5 — Export
 Render a frame sequence off-screen with the same `am-render` path and hand it to

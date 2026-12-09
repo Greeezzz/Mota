@@ -37,6 +37,28 @@ is in [`docs/ROADMAP.md`](docs/ROADMAP.md).
 | Media decoding | images in-process, video frames through ffmpeg |
 | Export | not started |
 
+## Fonts
+
+Presets name their fonts rather than shipping them, e.g.
+`googlefonts?name=Shippori+Mincho&weight=400`. `crates/am-text` resolves that
+from, in order: bytes embedded in the package, the local font cache
+(`%LOCALAPPDATA%m-studioonts`, or `AM_FONT_DIR`), and the fonts installed on
+the system.
+
+Nothing downloads on its own. To fetch a missing font:
+
+```
+am-cli fonts get "Shippori Mincho"
+```
+
+and to see what a preset is missing:
+
+```
+am-cli fonts testdata/synthetic-preset.xml
+```
+
+The player prints the same list at load time.
+
 ## Rendering
 
 Each frame is composited on the CPU in premultiplied alpha, then handed to GPUI
