@@ -19,11 +19,11 @@ the 315 effect definitions shipped in the app — not estimates. Re-run
 | Pixel effects | 43 of 257 — 7 earlier ones, 24 `blend-*`, 10 colour, 2 UV remaps |
 | Media decode | done — images in-process, video frames through ffmpeg |
 | Backdrop (`comp`) effects | done — 24 `blend-*`, plus `locallyApplied="false"` stack passes |
-| Text | font resolution, shaping and glyph rasterising done; layout not started — still draws as a box in the player |
+| Text | font resolution, shaping, rasterising and layout done; the player does not draw it into a layer yet |
 | Export | not started |
 | Editor UI | not started — the window is a player, not an editor |
 
-125 tests, `cargo fmt --check` clean.
+146 tests, `cargo fmt --check` clean.
 
 ## The effect catalogue, measured
 
@@ -137,8 +137,14 @@ Split into four steps, in dependency order. Two are done.
    is named — 79 KB for Shippori Mincho against 3.7 MB for the real face — so
    every kanji was rasterising as a tofu box. The request now defaults to
    `subset=all`, and a test fails if the kanji shapes to `.notdef`.
-3. **Layout.** `wrapWidth`, alignment, line height, and the vertical baseline
-   the preset's `<location>` actually means.
+3. **Layout — done.** Wrapping, `align`, line height and forced `
+` breaks.
+   Wrapping is per-line re-shaping rather than summing word advances, because
+   kerning and ligatures do not survive cutting a string at arbitrary points;
+   that is O(n²) in paragraph length, which is the stated ceiling. CJK breaks
+   between characters since it has no spaces — without that a Japanese
+   paragraph is one unbreakable word. A word longer than the wrap is cut
+   mid-word rather than overflowing.
 4. **Raster into the layer buffer.** Text has to become the *content* of a
    layer, not an overlay drawn on top, or none of the effects already built —
    blur, blend, threshold — will apply to it.

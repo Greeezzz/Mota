@@ -14,7 +14,10 @@
 
 pub mod shape;
 
-pub use shape::{rasterize, shape as shape_text, PlacedGlyph, Shaped, TextMask};
+pub use shape::{
+    layout, rasterize, rasterize_block, shape as shape_text, LaidOut, PlacedGlyph, Shaped,
+    TextLine, TextMask,
+};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -377,6 +380,211 @@ mod tests {
             }
         }
         panic!("no usable system font");
+    }
+
+    // -------------------------------------------------------------- layout
+
+    use am_core::scene::TextAlign;
+
+    #[test]
+    fn without_a_wrap_width_everything_is_one_line() {
+        let font = a_font();
+        let block = layout(&font, "one line only", 32.0, None, TextAlign::Left).expect("layouts");
+        assert_eq!(block.lines.len(), 1);
+        assert!(block.width > 0.0);
+        assert!((block.height - block.line_height).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_wrap_width_breaks_into_lines_that_fit() {
+        let font = a_font();
+        let block = layout(
+            &font,
+            "the quick brown fox jumps over the lazy dog",
+            32.0,
+            Some(200.0),
+            TextAlign::Left,
+        )
+        .expect("layouts");
+        assert!(block.lines.len() > 1, "should have wrapped");
+        for line in &block.lines {
+            assert!(
+                line.shaped.width <= 200.5,
+                "line is {} wide, over the 200 limit",
+                line.shaped.width
+            );
+        }
+        assert!(
+            (block.width - 200.0).abs() < 0.01,
+            "block takes the wrap width"
+        );
+    }
+
+    #[test]
+    fn wrapping_happens_at_spaces_not_inside_words() {
+        let font = a_font();
+        let block = layout(
+            &font,
+            "alpha beta gamma delta",
+            24.0,
+            Some(120.0),
+            TextAlign::Left,
+        )
+        .expect("layouts");
+        let texts = block.line_texts();
+        assert!(texts.len() > 1, "should have wrapped: {texts:?}");
+        for piece in &texts {
+            assert!(
+                !piece.starts_with(' ') && !piece.ends_with(' '),
+                "a line kept its space: {piece:?}"
+            );
+            assert!(
+                "alpha beta gamma delta".contains(piece.as_str()),
+                "line {piece:?} is not a slice of the source"
+            );
+        }
+    }
+
+    #[test]
+    fn a_word_longer_than_the_wrap_still_wraps() {
+        let font = a_font();
+        let block = layout(
+            &font,
+            "supercalifragilisticexpialidocious",
+            32.0,
+            Some(60.0),
+            TextAlign::Left,
+        )
+        .expect("layouts");
+        assert!(block.lines.len() > 1, "an unbreakable word must still wrap");
+        for line in &block.lines {
+            assert!(line.shaped.width <= 62.0, "line over the limit");
+        }
+    }
+
+    #[test]
+    fn centred_lines_leave_equal_margins() {
+        let font = a_font();
+        let block = layout(&font, "sharp\nwide", 32.0, None, TextAlign::Center);
+        // "sharp\nwide" is one line (no newline handling yet), so use two runs
+        // of different widths instead.
+        let _ = block;
+        let wide = layout(&font, "wwwww", 32.0, None, TextAlign::Center).unwrap();
+        let narrow = layout(&font, "i", 32.0, None, TextAlign::Center).unwrap();
+        // A single line is its own block, so centring puts it at x = 0. Check
+        // the geometry on a wrapped block instead.
+        let block = layout(
+            &font,
+            "wwwww i",
+            32.0,
+            Some((wide.lines[0].shaped.width + narrow.lines[0].shaped.width) * 0.75),
+            TextAlign::Center,
+        )
+        .expect("layouts");
+        assert!(
+            block.lines.len() > 1,
+            "need two lines to talk about margins"
+        );
+        for line in &block.lines {
+            let left = line.x;
+            let right = block.width - line.x - line.shaped.width;
+            assert!(
+                (left - right).abs() < 1.0,
+                "centred line has {left:.1} on the left and {right:.1} on the right"
+            );
+        }
+    }
+
+    #[test]
+    fn right_aligned_lines_end_at_the_same_edge() {
+        let font = a_font();
+        let block = layout(&font, "wwwww i", 32.0, Some(120.0), TextAlign::Right).expect("layouts");
+        assert!(block.lines.len() > 1);
+        for line in &block.lines {
+            let right = line.x + line.shaped.width;
+            assert!(
+                (right - block.width).abs() < 1.0,
+                "line ends at {right:.1}, block is {:.1}",
+                block.width
+            );
+        }
+    }
+
+    #[test]
+    fn cjk_wraps_without_spaces() {
+        let spec = FontSpec::parse("googlefonts?name=Shippori+Mincho&weight=400");
+        let Some(bytes) = FontStore::with_cache(default_font_dir()).resolve(&spec) else {
+            return;
+        };
+        // No spaces anywhere: only per-character breaking can wrap this.
+        let text = "吾輩は猫である名前はまだ無いどこで生れたかとんと見当がつかぬ";
+        let block = layout(&bytes, text, 32.0, Some(200.0), TextAlign::Left).expect("layouts");
+        assert!(
+            block.lines.len() > 1,
+            "CJK must wrap between characters, got one line"
+        );
+        for line in &block.lines {
+            assert!(line.shaped.width <= 202.0, "line over the limit");
+        }
+        let texts = block.line_texts();
+        let rejoined: String = texts.concat();
+        assert_eq!(rejoined, text, "wrapping lost or duplicated characters");
+    }
+
+    #[test]
+    fn a_wrapped_block_rasterises_into_one_mask() {
+        let font = a_font();
+        let text = "alpha beta gamma delta epsilon";
+        let block = layout(&font, text, 28.0, Some(120.0), TextAlign::Left).unwrap();
+        assert!(block.lines.len() > 2);
+        let mask = rasterize_block(&font, &block, 2).expect("rasterises");
+        assert!(mask.ink_pixels() > 200);
+
+        // Ink must appear in more than one band: if the lines were all drawn on
+        // top of each other this would fail.
+        let bands = (0..block.lines.len())
+            .filter(|i| {
+                let top = 2 + (i * block.line_height as usize);
+                let bottom = (top + block.line_height as usize).min(mask.height as usize);
+                (top..bottom).any(|y| (0..mask.width).any(|x| mask.at(x, y as u32) > 0))
+            })
+            .count();
+        assert_eq!(bands, block.lines.len(), "every line should have ink");
+    }
+
+    #[test]
+    fn a_newline_forces_a_break() {
+        let font = a_font();
+        let block = layout(&font, "one\ntwo\nthree", 24.0, None, TextAlign::Left).expect("layouts");
+        assert_eq!(block.lines.len(), 3);
+        assert_eq!(block.line_texts(), vec!["one", "two", "three"]);
+    }
+
+    #[test]
+    fn a_newline_wraps_each_paragraph_on_its_own() {
+        let font = a_font();
+        let block = layout(
+            &font,
+            "alpha beta gamma\nshort",
+            24.0,
+            Some(90.0),
+            TextAlign::Left,
+        )
+        .expect("layouts");
+        let texts = block.line_texts();
+        assert!(
+            texts.len() > 2,
+            "the first paragraph should wrap: {texts:?}"
+        );
+        assert_eq!(texts.last().map(|s| s.as_str()), Some("short"));
+    }
+
+    #[test]
+    fn layout_declines_empty_input() {
+        let font = a_font();
+        assert!(layout(&font, "", 20.0, None, TextAlign::Left).is_none());
+        assert!(layout(&font, "   ", 20.0, None, TextAlign::Left).is_none());
+        assert!(layout(&font, "x", 0.0, None, TextAlign::Left).is_none());
     }
 
     #[test]

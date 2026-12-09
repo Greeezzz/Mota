@@ -16,6 +16,9 @@ pub struct PlacedGlyph {
     pub id: u16,
     pub x: f32,
     pub y: f32,
+    /// Byte offset into the source string that produced this glyph, as
+    /// rustybuzz reports it. Used to recover where a wrapped line broke.
+    pub cluster: usize,
 }
 
 /// A shaped line of text.
@@ -76,6 +79,7 @@ pub fn shape(bytes: &[u8], text: &str, size_px: f32) -> Option<Shaped> {
             id: info.glyph_id as u16,
             x,
             y,
+            cluster: info.cluster as usize,
         });
         pen += pos.x_advance as f32 * scale;
     }
@@ -99,6 +103,251 @@ pub fn shape(bytes: &[u8], text: &str, size_px: f32) -> Option<Shaped> {
         descent,
         baseline: ascent,
     })
+}
+
+// ------------------------------------------------------------------ layout
+
+/// One line of laid-out text, already offset inside the block.
+#[derive(Clone, Debug)]
+pub struct TextLine {
+    pub shaped: Shaped,
+    /// Where this line starts inside the block, in pixels from the left edge.
+    pub x: f32,
+    /// The source text of this line, already trimmed. Kept because each line is
+    /// shaped as its own run — which is what keeps kerning and ligatures intact
+    /// — so the glyphs' cluster indices are relative to this slice, not to the
+    /// paragraph.
+    pub text: String,
+}
+
+/// A wrapped, aligned block of text.
+#[derive(Clone, Debug)]
+pub struct LaidOut {
+    pub lines: Vec<TextLine>,
+    /// The block's width. Equal to the wrap width when one was given, so
+    /// centring has a frame of reference even for a single short line.
+    pub width: f32,
+    pub height: f32,
+    /// Baseline-to-baseline distance.
+    pub line_height: f32,
+}
+
+impl LaidOut {
+    pub fn is_empty(&self) -> bool {
+        self.lines.iter().all(|l| l.shaped.is_empty())
+    }
+
+    /// The block's lines as plain text, which is what the CLI prints and what
+    /// a test asserts against when the question is "did it wrap where I meant".
+    pub fn line_texts(&self) -> Vec<String> {
+        self.lines.iter().map(|l| l.text.clone()).collect()
+    }
+}
+
+/// Characters that may be broken between without a space. CJK text has no
+/// spaces, so without this a paragraph of Japanese is one unbreakable word.
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32,
+        0x3040..=0x30FF      // hiragana, katakana
+        | 0x3400..=0x4DBF    // CJK extension A
+        | 0x4E00..=0x9FFF    // CJK unified ideographs
+        | 0xF900..=0xFAFF    // compatibility ideographs
+        | 0xFF00..=0xFF60    // fullwidth forms
+        | 0xAC00..=0xD7AF    // hangul syllables
+        | 0x0E00..=0x0E7F    // thai
+    )
+}
+
+/// `true` at index `i` when a line may *start* at `i`.
+fn break_ok(chars: &[char], i: usize) -> bool {
+    if i == 0 || i >= chars.len() {
+        return false;
+    }
+    if chars[i - 1] == ' ' || chars[i] == ' ' {
+        // A break at a space is fine, but not before it — a line should not
+        // begin with the space that ended the previous one.
+        return chars[i - 1] == ' ' && chars[i] != ' ';
+    }
+    is_cjk(chars[i]) || is_cjk(chars[i - 1])
+}
+
+/// Shapes `text` into lines no wider than `wrap`, then aligns them.
+///
+/// Wrapping re-shapes each candidate line instead of summing per-word advances,
+/// because kerning and ligatures do not survive cutting a string at arbitrary
+/// points. That is O(n²) in the length of the paragraph; the ceiling is a
+/// paragraph measured in thousands of characters, noted rather than fixed
+/// because no text layer in this format is that long.
+pub fn layout(
+    bytes: &[u8],
+    text: &str,
+    size_px: f32,
+    wrap: Option<f32>,
+    align: am_core::scene::TextAlign,
+) -> Option<LaidOut> {
+    use am_core::scene::TextAlign;
+
+    if text.is_empty() || !size_px.is_finite() || size_px <= 0.0 {
+        return None;
+    }
+    let limit = wrap.filter(|w| w.is_finite() && *w > 0.0);
+    let mut pieces: Vec<String> = Vec::new();
+
+    // A literal newline is a forced break and takes priority over wrapping, so
+    // each paragraph is wrapped on its own.
+    for paragraph in text.split('\n') {
+        let chars: Vec<char> = paragraph.chars().collect();
+        let mut start = 0usize;
+        while start < chars.len() {
+            // Skip spaces a break left behind.
+            while start < chars.len() && chars[start] == ' ' {
+                start += 1;
+            }
+            if start >= chars.len() {
+                break;
+            }
+            let mut end = chars.len();
+            if let Some(limit) = limit {
+                // Find the furthest break point that still fits.
+                let mut best: Option<usize> = None;
+                let mut hard: Option<usize> = None;
+                for cand in (start + 1)..=chars.len() {
+                    let slice: String = chars[start..cand].iter().collect();
+                    let Some(measured) = shape(bytes, slice.trim_end(), size_px) else {
+                        continue;
+                    };
+                    if measured.width <= limit {
+                        if cand == chars.len() {
+                            best = Some(cand);
+                            break;
+                        }
+                        if break_ok(&chars, cand) {
+                            best = Some(cand);
+                        }
+                    } else {
+                        // Past the limit: the last good break point wins;
+                        // failing that, cut mid-word so long unbreakable runs
+                        // still wrap.
+                        hard = Some(cand.saturating_sub(1));
+                        break;
+                    }
+                }
+                end = best.or(hard).unwrap_or(start + 1).max(start + 1);
+            }
+
+            let slice: String = chars[start..end.min(chars.len())].iter().collect();
+            let trimmed = slice.trim_end();
+            if !trimmed.is_empty() {
+                pieces.push(trimmed.to_string());
+            }
+            start = end.max(start + 1);
+        }
+    }
+
+    if pieces.is_empty() {
+        return None;
+    }
+
+    let mut lines: Vec<(String, Shaped)> = Vec::with_capacity(pieces.len());
+    for piece in pieces {
+        let shaped = shape(bytes, &piece, size_px)?;
+        lines.push((piece, shaped));
+    }
+
+    let line_height = lines
+        .first()
+        .map(|(_, l)| l.height())
+        .filter(|h| *h > 0.0)
+        .unwrap_or(size_px);
+
+    let widest = lines.iter().map(|(_, l)| l.width).fold(0.0f32, f32::max);
+    let width = limit.unwrap_or(widest).max(widest);
+
+    let lines = lines
+        .into_iter()
+        .map(|(text, shaped)| {
+            let x = match align {
+                TextAlign::Left => 0.0,
+                TextAlign::Center => (width - shaped.width) * 0.5,
+                TextAlign::Right => width - shaped.width,
+            };
+            TextLine { shaped, x, text }
+        })
+        .collect::<Vec<_>>();
+
+    Some(LaidOut {
+        height: line_height * lines.len() as f32,
+        line_height,
+        width,
+        lines,
+    })
+}
+
+/// Rasterises a whole block: every line at its own offset, sharing one mask.
+pub fn rasterize_block(bytes: &[u8], block: &LaidOut, pad: u32) -> Option<TextMask> {
+    let width = (block.width.ceil() as u32).max(1) + pad * 2;
+    let height = (block.height.ceil() as u32).max(1) + pad * 2;
+    let mut acc = vec![0.0f32; (width as usize) * (height as usize)];
+
+    for (index, line) in block.lines.iter().enumerate() {
+        let baseline = pad as f32 + index as f32 * block.line_height + line.shaped.baseline;
+        draw_line(
+            &mut acc,
+            width,
+            height,
+            bytes,
+            &line.shaped,
+            pad as f32 + line.x,
+            baseline,
+        );
+    }
+
+    let coverage = acc
+        .into_iter()
+        .map(|c| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
+        .collect();
+    Some(TextMask {
+        width,
+        height,
+        coverage,
+    })
+}
+
+/// Draws one shaped line into an accumulated coverage buffer.
+fn draw_line(
+    acc: &mut [f32],
+    width: u32,
+    height: u32,
+    bytes: &[u8],
+    shaped: &Shaped,
+    left: f32,
+    baseline: f32,
+) {
+    let Some(face) = OutlineFace::parse(bytes, 0).ok() else {
+        return;
+    };
+    let upem = face.units_per_em() as f32;
+    if upem <= 0.0 {
+        return;
+    }
+    let scale = shaped.ascent / face.ascender().max(1) as f32;
+
+    for glyph in &shaped.glyphs {
+        let mut polys: Vec<Vec<(f32, f32)>> = Vec::new();
+        let mut builder = PathBuilder {
+            polys: &mut polys,
+            current: Vec::new(),
+            map: |x: f32, y: f32| (left + glyph.x + x * scale, baseline - (glyph.y + y * scale)),
+        };
+        if face
+            .outline_glyph(ttf_parser::GlyphId(glyph.id), &mut builder)
+            .is_none()
+        {
+            continue;
+        }
+        builder.flush();
+        fill_nonzero_polys(acc, width, height, &polys);
+    }
 }
 
 /// An 8-bit coverage mask. One byte per pixel, 0 = nothing, 255 = solid, so it
@@ -142,59 +391,22 @@ impl TextMask {
     }
 }
 
-/// Rasterises a shaped line into a coverage mask.
+/// Rasterises a single shaped line into a coverage mask.
 ///
-/// `pad` leaves that many empty pixels around the text box, which is what keeps
-/// antialiasing at the edges from being clipped and gives the caller room for
-/// effects that sample outside the glyph.
+/// A one-line special case of [`rasterize_block`], kept because most callers
+/// have a line and not a block.
 pub fn rasterize(bytes: &[u8], shaped: &Shaped, pad: u32) -> Option<TextMask> {
-    let face = OutlineFace::parse(bytes, 0).ok()?;
-    let upem = face.units_per_em() as f32;
-    if upem <= 0.0 {
-        return None;
-    }
-    let scale = shaped.ascent / face.ascender().max(1) as f32;
-
-    let width = (shaped.width.ceil() as u32).max(1) + pad * 2;
-    let height = (shaped.height().ceil() as u32).max(1) + pad * 2;
-    let mut acc = vec![0.0f32; (width as usize) * (height as usize)];
-
-    // Both offsets: `pad` keeps the ink off the edge, `baseline` is where the
-    // font's own baseline lands.
-    let left = pad as f32;
-    let baseline = shaped.baseline + pad as f32;
-    // Font units are y-up; the mask is y-down, so the transform flips it.
-    let to_mask = |x: f32, y: f32| (left + x, baseline - y);
-
-    for glyph in &shaped.glyphs {
-        let mut polys: Vec<Vec<(f32, f32)>> = Vec::new();
-        let mut builder = PathBuilder {
-            polys: &mut polys,
-            current: Vec::new(),
-            map: |x: f32, y: f32| {
-                let (mx, my) = to_mask(glyph.x + x * scale, glyph.y + y * scale);
-                (mx, my)
-            },
-        };
-        if face
-            .outline_glyph(ttf_parser::GlyphId(glyph.id), &mut builder)
-            .is_none()
-        {
-            continue;
-        }
-        builder.flush();
-        fill_nonzero_polys(&mut acc, width, height, &polys);
-    }
-
-    let coverage = acc
-        .into_iter()
-        .map(|c| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
-        .collect();
-    Some(TextMask {
-        width,
-        height,
-        coverage,
-    })
+    let block = LaidOut {
+        lines: vec![TextLine {
+            shaped: shaped.clone(),
+            x: 0.0,
+            text: String::new(),
+        }],
+        width: shaped.width,
+        height: shaped.height(),
+        line_height: shaped.height().max(1.0),
+    };
+    rasterize_block(bytes, &block, pad)
 }
 
 /// Flattens quadratic and cubic segments into short lines as it goes, so the

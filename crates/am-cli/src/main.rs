@@ -39,7 +39,14 @@ fn main() -> ExitCode {
             .unwrap_or_else(|| Err("missing package path".into())),
         "text" => args
             .get(1)
-            .map(|t| cmd_text(t, args.get(2).and_then(|v| v.parse().ok()).unwrap_or(64.0)))
+            .map(|t| {
+                cmd_text(
+                    t,
+                    args.get(2).and_then(|v| v.parse().ok()).unwrap_or(64.0),
+                    args.get(3).and_then(|v| v.parse().ok()),
+                    args.get(4).map(|s| s.as_str()).unwrap_or("left"),
+                )
+            })
             .unwrap_or_else(|| Err("missing text".into())),
         "fonts" => match (args.get(1).map(|s| s.as_str()), args.get(2)) {
             (Some("get"), Some(name)) => cmd_fonts_get(name),
@@ -371,7 +378,7 @@ fn cmd_fonts_get(name: &str) -> Result<(), String> {
 /// This exists because "the tests pass" and "the glyphs look like letters" are
 /// different claims, and the second one is the one that matters. Rendering to a
 /// terminal is the cheapest way to actually look at the output.
-fn cmd_text(text: &str, size: f32) -> Result<(), String> {
+fn cmd_text(text: &str, size: f32, wrap: Option<f32>, align: &str) -> Result<(), String> {
     let store = am_text::FontStore::with_cache(am_text::default_font_dir());
     let mut tried = Vec::new();
     let mut font = None;
@@ -385,16 +392,22 @@ fn cmd_text(text: &str, size: f32) -> Result<(), String> {
     }
     let font = font.ok_or_else(|| format!("no font available, tried: {tried:?}"))?;
 
-    let shaped =
-        am_text::shape_text(&font, text, size).ok_or_else(|| "could not shape".to_string())?;
+    let align = match align {
+        "center" | "centre" => am_core::scene::TextAlign::Center,
+        "right" => am_core::scene::TextAlign::Right,
+        _ => am_core::scene::TextAlign::Left,
+    };
+    let block = am_text::layout(&font, text, size, wrap, align)
+        .ok_or_else(|| "could not lay out".to_string())?;
     let mask =
-        am_text::rasterize(&font, &shaped, 2).ok_or_else(|| "could not raster".to_string())?;
+        am_text::rasterize_block(&font, &block, 2).ok_or_else(|| "could not raster".to_string())?;
 
     println!(
-        "{text:?}  {size}px  →  {:.1}x{:.1}px, {} glyphs, {} ink px",
-        shaped.width,
-        shaped.height(),
-        shaped.glyphs.len(),
+        "{text:?}  {size}px{}  →  {:.1}x{:.1}px, {} lines, {} ink px",
+        wrap.map(|w| format!(" wrap {w} ")).unwrap_or_default(),
+        block.width,
+        block.height,
+        block.lines.len(),
         mask.ink_pixels()
     );
     // Two columns of mask per terminal column, so the aspect ratio is not
