@@ -28,7 +28,8 @@ am-studio/
 | Headless CLI | done |
 | Group/nested transforms | done, tested |
 | GPU effect renderer (wgpu) | gaussian blur, tested |
-| Other 314 effects | not started |
+| Transform effects (shake2, swing2, oscillate3, scaleassist) | done, tested |
+| Remaining effects | not started |
 | Media decoding (image/video) | not started |
 | Export | not started |
 
@@ -39,10 +40,15 @@ as one image. Layers that carry a supported effect are rasterised on their own,
 pushed through the GPU, and stacked on top — so a layer-local blur never smears
 what is underneath it.
 
-Supported today: **gaussian blur**, the first of the 315 catalogue entries. Its
-four passes and its incremental-gaussian kernel are a direct port of the shader
-in the app's own `gaussianblur.xml`, so a strength of `0.6` gives the same radius
-here as it does there. Everything else currently shows its layer unblurred.
+Two kinds of effect are supported, and they take different paths:
+
+- **Transform effects** — `shake2`, `swing2`, `oscillate3`, `scaleassist`. These
+  are scripts in the original, not shaders: they move, turn or scale the layer
+  before it is drawn. Transcribed into `am-core::transform_effects`.
+- **Pixel effects** — `gaussian blur` so far. Its four passes and its
+  incremental-gaussian kernel are a direct port of the shader in the app's own
+  `gaussianblur.xml`, so a strength of `0.6` gives the same radius here as it
+  does there. Everything else currently shows its layer unblurred.
 
 Two implementation notes worth knowing:
 

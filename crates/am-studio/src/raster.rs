@@ -41,6 +41,7 @@ pub fn render(scene: &Scene, playhead_ms: f64, gpu: Option<&Gpu>) -> Frame {
         canvas_h: h,
         scale,
         scene_center,
+        fps: scene.fps as f64,
     };
 
     draw_layers(
@@ -63,6 +64,7 @@ struct Ctx {
     canvas_h: u32,
     scale: f32,
     scene_center: [f32; 2],
+    fps: f64,
 }
 
 /// Walks the layer tree, carrying the parent's transform and opacity down.
@@ -83,22 +85,24 @@ fn draw_layers(
     parent_opacity: f32,
 ) {
     for layer in layers {
-        let matrix = parent.mul(Mat::from_transform(
-            &layer
-                .transform
-                .sample(layer.local_time(playhead_ms).unwrap_or(0.0)),
-        ));
+        let local = layer.local_time(playhead_ms);
+        let t = local.unwrap_or(0.0);
 
-        if !layer.hidden {
-            if let Some(t) = layer.local_time(playhead_ms) {
-                draw_one(canvas, layer, ctx, matrix, t, parent_opacity, gpu);
-            }
+        // Transform effects act on the layer's own transform before it is drawn,
+        // so they have to be applied here rather than as a pixel pass.
+        let mut xf = layer.transform.sample(t);
+        let env = am_core::Env::new(t as f64, layer_duration_secs(layer), ctx.fps);
+        am_core::apply_transform_effects(&layer.effects, &mut xf, &env, t);
+
+        let matrix = parent.mul(Mat::from_transform(&xf));
+
+        if local.is_some() && !layer.hidden {
+            draw_one(canvas, layer, ctx, matrix, &xf, t, parent_opacity, gpu);
         }
 
         // Children are drawn even when the group has no shape of its own.
         if !layer.children.is_empty() {
-            let t = layer.local_time(playhead_ms).unwrap_or(0.0);
-            let opacity = parent_opacity * layer.transform.sample(t).opacity;
+            let opacity = parent_opacity * xf.opacity;
             draw_layers(
                 canvas,
                 &layer.children,
@@ -119,6 +123,7 @@ fn draw_one(
     layer: &Layer,
     ctx: &Ctx,
     matrix: Mat,
+    xf: &am_core::TransformSample,
     t: f32,
     parent_opacity: f32,
     gpu: Option<&Gpu>,
@@ -129,7 +134,7 @@ fn draw_one(
     let Some(color) = fill_color(layer, t) else {
         return;
     };
-    let alpha = (color.a * parent_opacity * layer.transform.sample(t).opacity).clamp(0.0, 1.0);
+    let alpha = (color.a * parent_opacity * xf.opacity).clamp(0.0, 1.0);
     if alpha <= 0.002 {
         return;
     }
@@ -158,6 +163,10 @@ fn draw_one(
         }
         _ => fill_polygon(canvas, &points, color, alpha),
     }
+}
+
+fn layer_duration_secs(layer: &Layer) -> f64 {
+    ((layer.end_time - layer.start_time).max(0) as f64) / 1000.0
 }
 
 /// A 2D affine transform, stored as the first two rows of a 3x3 matrix:
@@ -443,6 +452,66 @@ mod tests {
         assert_eq!(frame.get(8, 8), [255, 0, 0, 255]);
         assert_eq!(frame.get(1, 1), [0, 0, 0, 0]);
         assert_eq!(frame.get(14, 14), [0, 0, 0, 0]);
+    }
+
+    const SHAKY: &str = r##"<?xml version='1.0' encoding='UTF-8' ?>
+<scene title="shake" width="200" height="200" totalTime="1000" fps="30">
+  <shape id="1" label="box" startTime="0" endTime="1000" fillType="color">
+    <transform><location value="100.000000,100.000000"/></transform>
+    <fillColor value="#FFFFFFFF"/>
+    <path d="M -20.0 -20.0L 20.0 -20.0L 20.0 20.0L -20.0 20.0L -20.0 -20.0Z"/>
+    <effect id="com.alightcreative.effects.shake2" locallyApplied="true">
+      <property name="mag" type="float" value="60.000000"/>
+      <property name="freq" type="float" value="3.000000"/>
+    </effect>
+  </shape>
+</scene>"##;
+
+    /// Centre of mass of the bright pixels, so a test can say *how far* the
+    /// layer moved rather than only that the bytes differ.
+    fn centroid(frame: &Frame) -> Option<(f32, f32)> {
+        let (mut sx, mut sy, mut n) = (0f64, 0f64, 0u64);
+        for y in 0..frame.height {
+            for x in 0..frame.width {
+                if frame.get(x, y)[0] > 128 {
+                    sx += x as f64;
+                    sy += y as f64;
+                    n += 1;
+                }
+            }
+        }
+        (n > 0).then(|| ((sx / n as f64) as f32, (sy / n as f64) as f32))
+    }
+
+    #[test]
+    fn transform_effects_change_the_frame_over_time() {
+        let scene = parse_scene(SHAKY).expect("parses");
+        let a = render(&scene, 100.0, None);
+        let b = render(&scene, 450.0, None);
+
+        let (ax, ay) = centroid(&a).expect("layer visible at t=100");
+        let (bx, by) = centroid(&b).expect("layer visible at t=450");
+        let moved = ((ax - bx).powi(2) + (ay - by).powi(2)).sqrt();
+
+        assert!(
+            moved > 4.0,
+            "shake2 should visibly move the layer: {moved:.2}px"
+        );
+    }
+
+    #[test]
+    fn a_scene_without_effects_is_stable_over_time() {
+        let scene = parse_scene(&SHAKY.replace(
+            r##"<effect id="com.alightcreative.effects.shake2" locallyApplied="true">
+      <property name="mag" type="float" value="60.000000"/>
+      <property name="freq" type="float" value="3.000000"/>
+    </effect>"##,
+            "",
+        ))
+        .expect("parses");
+        let a = render(&scene, 100.0, None);
+        let b = render(&scene, 450.0, None);
+        assert_eq!(a.data, b.data, "a static layer must not drift");
     }
 
     #[test]

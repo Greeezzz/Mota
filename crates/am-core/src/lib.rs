@@ -18,6 +18,7 @@
 pub mod easing;
 pub mod keyframe;
 pub mod scene;
+pub mod transform_effects;
 
 pub use easing::Easing;
 pub use keyframe::{Animated, Color, Keyframe};
@@ -25,3 +26,4 @@ pub use scene::{
     Effect, Fill, Gradient, GradientKind, Layer, LayerKind, MediaRef, PropValue, Scene, TextAlign,
     TextContent, Transform, TransformSample,
 };
+pub use transform_effects::{apply as apply_transform_effects, is_transform_effect, Env};
