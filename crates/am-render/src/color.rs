@@ -39,6 +39,25 @@ pub enum ColorKind {
     Blend,
     /// `blend-color-multiply`, which does not fit the shared `top`/`bot` shape.
     BlendMultiply,
+    /// `a.x`: degrees. `hueshift`.
+    HueShift,
+    /// `a`: temperature in thousands of kelvin, strength. `colortemperature`.
+    ColorTemperature,
+    /// `a`: hue degrees, amount. `colorize` and `colortint`, which are the
+    /// same shader under two names.
+    ColorTint,
+    /// `a`: exposure, gamma, offset. `exposure`.
+    Exposure,
+    /// `a`: vibrance, saturation. `vibrance-saturation`.
+    VibranceSaturation,
+    /// `a`: red, green, blue gamma. `rgb-gamma`.
+    RgbGamma,
+    /// `a`: highlights, shadows. `highlight-shadow`.
+    HighlightShadow,
+    /// `a`: threshold, feather, mode; `color.w`: invert. `threshold`.
+    Threshold,
+    /// `a`: strength, radius. `sharpen`.
+    Sharpen,
 }
 
 impl ColorKind {
@@ -52,6 +71,15 @@ impl ColorKind {
             ColorKind::Pixelate => 5,
             ColorKind::Blend => 6,
             ColorKind::BlendMultiply => 7,
+            ColorKind::HueShift => 8,
+            ColorKind::ColorTemperature => 9,
+            ColorKind::ColorTint => 10,
+            ColorKind::Exposure => 11,
+            ColorKind::VibranceSaturation => 12,
+            ColorKind::RgbGamma => 13,
+            ColorKind::HighlightShadow => 14,
+            ColorKind::Threshold => 15,
+            ColorKind::Sharpen => 16,
         }
     }
 }
@@ -480,6 +508,138 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
             let comp = textureSampleLevel(t_comp, samp, v.uv, 0.0);
             let backgrnd = (vec4<f32>(1.0) * (1.0 - comp.a)) + comp * comp.a;
             return mid * backgrnd;
+        }
+        case 8u: {
+            // hueshift — rotates the chroma plane of YUV
+            var yuv = rgb2yuv(mid.rgb);
+            let rad = u.a.x * 0.0174533;
+            let c = cos(rad);
+            let s = sin(rad);
+            let y2 = yuv.y * c + yuv.z * s;
+            let z2 = -yuv.y * s + yuv.z * c;
+            yuv.y = y2;
+            yuv.z = z2;
+            return vec4<f32>(yuv2rgb(yuv), mid.a);
+        }
+        case 9u: {
+            // colortemperature — Planckian-ish curve, two coefficient sets
+            let t = u.a.x * 1000.0;
+            let tc = clamp(t, 1000.0, 40000.0);
+            var c0: vec3<f32>;
+            var c1: vec3<f32>;
+            var c2: vec3<f32>;
+            if (t <= 6500.0) {
+                c0 = vec3<f32>(0.0, -2902.1955373783176, -8257.7997278925690);
+                c1 = vec3<f32>(0.0, 1669.5803561666639, 2575.2827530017594);
+                c2 = vec3<f32>(1.0, 1.3302673723350029, 1.8993753891711275);
+            } else {
+                c0 = vec3<f32>(1745.0425298314172, 1216.6168361476490, -8257.7997278925690);
+                c1 = vec3<f32>(-2666.3474220535695, -2173.1012343082230, 2575.2827530017594);
+                c2 = vec3<f32>(0.55995389139931482, 0.70381203140554553, 1.8993753891711275);
+            }
+            let curve = clamp(c0 / (vec3<f32>(tc) + c1) + c2, vec3<f32>(0.0), vec3<f32>(1.0));
+            // smoothstep(1000, 0, t) with the edges in that order
+            let f = clamp((1000.0 - t) / 1000.0, 0.0, 1.0);
+            let white = mix(curve, vec3<f32>(1.0), f * f * (3.0 - 2.0 * f));
+            return vec4<f32>(mix(mid.rgb, mid.rgb * white, u.a.y), mid.a);
+        }
+        case 10u: {
+            // colorize / colortint — the two are the same shader; the hue disc
+            // supplies the angle in x and the amount in y
+            let tinted = rgb2yuv(hsv2rgb(vec3<f32>(u.a.x / 360.0, 1.0, 0.5)));
+            var yuv = rgb2yuv(mid.rgb);
+            let k = u.a.y * mid.a;
+            yuv.y = mix(yuv.y, tinted.y, k);
+            yuv.z = mix(yuv.z, tinted.z, k);
+            return vec4<f32>(yuv2rgb(yuv), mid.a);
+        }
+        case 11u: {
+            // exposure. The original lets `pow` see a negative base when
+            // `offset` pushes a premultiplied channel below zero, which is
+            // undefined in both GLSL and WGSL; clamping here is the only
+            // difference, and it only affects an input that had no defined
+            // answer to begin with.
+            var c = mid.rgb + vec3<f32>(u.a.z) * mid.a;
+            c = pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / u.a.y));
+            c = c * pow(2.0, u.a.x);
+            return vec4<f32>(c, mid.a);
+        }
+        case 12u: {
+            // vibrance-saturation
+            var yuv = rgb2yuv(mid.rgb);
+            let orig_sat = min(1.0, length(yuv.yz) * 2.5);
+            let sat_uv = yuv.yz * u.a.x;
+            yuv.y = mix(sat_uv.x, yuv.y, orig_sat);
+            yuv.z = mix(sat_uv.y, yuv.z, orig_sat);
+            let k = u.a.y + 1.0;
+            yuv.y = yuv.y * k;
+            yuv.z = yuv.z * k;
+            return vec4<f32>(yuv2rgb(yuv), mid.a);
+        }
+        case 13u: {
+            // rgb-gamma — one exponent per channel
+            let g = vec3<f32>(1.0 / u.a.x, 1.0 / u.a.y, 1.0 / u.a.z);
+            return vec4<f32>(pow(max(mid.rgb, vec3<f32>(0.0)), g), mid.a);
+        }
+        case 14u: {
+            // highlight-shadow
+            let lum = dot(mid.rgb, LUMINANCE);
+            let cs = clamp(u.a.y, 1.0, 2.0);
+            let shadow = clamp(
+                (pow(lum, 1.0 / cs) + (-0.76) * pow(lum, 2.0 / cs)) - lum,
+                0.0, 1.0,
+            );
+            let ch = 2.0 - u.a.x;
+            let highlight = clamp(
+                (1.0 - (pow(1.0 - lum, 1.0 / ch) + (-0.8) * pow(1.0 - lum, 2.0 / ch))) - lum,
+                -1.0, 0.0,
+            );
+            // The original divides by the luminance to scale the colour, which
+            // is 0/0 on a black pixel; there the answer is simply black.
+            var result = mid.rgb;
+            if (lum > 0.000001) {
+                result = ((lum + shadow + highlight) / lum) * mid.rgb;
+            }
+            let contrasted = ((lum - 0.5) * 1.5) + 0.5;
+            let white_interp = contrasted * contrasted * contrasted;
+            let white_target = clamp(u.a.x, 1.0, 2.0) - 1.0;
+            result = mix(result, vec3<f32>(1.0), white_interp * white_target);
+            let inv = 1.0 - contrasted;
+            let black_interp = inv * inv * inv;
+            let black_target = 1.0 - clamp(u.a.y, 0.0, 1.0);
+            result = mix(result, vec3<f32>(0.0), black_interp * black_target);
+            return vec4<f32>(result, mid.a);
+        }
+        case 15u: {
+            // threshold
+            let lum = dot(mid.rgb, LUMINANCE);
+            let f = max(min(u.a.y / 4.0, abs(0.5 - u.a.x)), 0.00196);
+            let t = ((u.a.x - 0.5) * (1.003 + f * 2.0)) + 0.5;
+            var p = smoothstep(t - f, t + f, lum);
+            if (u.color.w > 0.5) {
+                p = 1.0 - p;
+            }
+            let mode = u32(round(u.a.z));
+            var c: vec3<f32>;
+            if (mode == 1u) {
+                c = mid.rgb * p;
+            } else if (mode == 2u) {
+                c = vec3<f32>(1.0) - ((vec3<f32>(1.0) - mid.rgb) * (1.0 - p));
+            } else {
+                c = vec3<f32>(p);
+            }
+            return vec4<f32>(c, mid.a);
+        }
+        case 16u: {
+            // sharpen — 4-neighbour unsharp kernel
+            let px = u.a.y / vec2<f32>(textureDimensions(t_input));
+            let w = textureSampleLevel(t_input, samp, v.uv - vec2<f32>(px.x, 0.0), 0.0);
+            let e = textureSampleLevel(t_input, samp, v.uv + vec2<f32>(px.x, 0.0), 0.0);
+            let n = textureSampleLevel(t_input, samp, v.uv + vec2<f32>(0.0, px.y), 0.0);
+            let so = textureSampleLevel(t_input, samp, v.uv - vec2<f32>(0.0, px.y), 0.0);
+            let side = -u.a.x;
+            let centre = 1.0 + u.a.x * 4.0;
+            return n * side + so * side + e * side + w * side + mid * centre;
         }
         default: {
             return mid;

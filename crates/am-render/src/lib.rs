@@ -119,6 +119,15 @@ pub enum EffectKind {
     Pixelate,
     Blend(Blend),
     BlendMultiply,
+    HueShift,
+    ColorTemperature,
+    ColorTint,
+    Exposure,
+    VibranceSaturation,
+    RgbGamma,
+    HighlightShadow,
+    Threshold,
+    Sharpen,
     /// Recognised id, but no renderer yet. The layer is drawn unaltered so the
     /// preview stays usable instead of showing nothing.
     Unsupported,
@@ -139,6 +148,16 @@ pub fn classify(effect_id: &str) -> EffectKind {
         "com.alightcreative.effects.rgbsep" => EffectKind::RgbSep,
         "com.alightcreative.effects.vignette" => EffectKind::Vignette,
         "com.alightcreative.effects.pixelate" => EffectKind::Pixelate,
+        "com.alightcreative.effects.hueshift" => EffectKind::HueShift,
+        "com.alightcreative.effects.colortemperature" => EffectKind::ColorTemperature,
+        "com.alightcreative.effects.colorize" => EffectKind::ColorTint,
+        "com.alightcreative.effects.colortint" => EffectKind::ColorTint,
+        "com.alightcreative.effects.exposure" => EffectKind::Exposure,
+        "com.alightcreative.effects.vibrance-saturation" => EffectKind::VibranceSaturation,
+        "com.alightcreative.effects.rgb-gamma" => EffectKind::RgbGamma,
+        "com.alightcreative.effects.highlight-shadow" => EffectKind::HighlightShadow,
+        "com.alightcreative.effects.threshold" => EffectKind::Threshold,
+        "com.alightcreative.effects.sharpen" => EffectKind::Sharpen,
         _ => EffectKind::Unsupported,
     }
 }
@@ -192,6 +211,46 @@ pub enum PixelEffect {
         mode: Blend,
     },
     BlendMultiply,
+    HueShift {
+        hue: f32,
+    },
+    ColorTemperature {
+        /// Kelvin, already multiplied by the thousand the original scales by.
+        temperature: f32,
+        strength: f32,
+    },
+    ColorTint {
+        hue: f32,
+        amount: f32,
+    },
+    Exposure {
+        exposure: f32,
+        gamma: f32,
+        offset: f32,
+    },
+    VibranceSaturation {
+        vibrance: f32,
+        saturation: f32,
+    },
+    RgbGamma {
+        red: f32,
+        green: f32,
+        blue: f32,
+    },
+    HighlightShadow {
+        highlights: f32,
+        shadows: f32,
+    },
+    Threshold {
+        threshold: f32,
+        feather: f32,
+        mode: u32,
+        invert: bool,
+    },
+    Sharpen {
+        strength: f32,
+        radius: f32,
+    },
 }
 
 /// True when the effect needs to read the composite underneath the layer. The
@@ -307,6 +366,92 @@ pub fn apply_one(
             input,
             ColorKind::BlendMultiply,
             ColorParams::new([0.0; 4]),
+            comp,
+        ),
+        PixelEffect::HueShift { hue } => apply_color(
+            gpu,
+            input,
+            ColorKind::HueShift,
+            ColorParams::new([hue, 0.0, 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::ColorTemperature {
+            temperature,
+            strength,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::ColorTemperature,
+            ColorParams::new([temperature / 1000.0, strength, 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::ColorTint { hue, amount } => apply_color(
+            gpu,
+            input,
+            ColorKind::ColorTint,
+            ColorParams::new([hue, amount, 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::Exposure {
+            exposure,
+            gamma,
+            offset,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Exposure,
+            ColorParams::new([exposure, gamma, offset, 0.0]),
+            comp,
+        ),
+        PixelEffect::VibranceSaturation {
+            vibrance,
+            saturation,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::VibranceSaturation,
+            ColorParams::new([vibrance, saturation, 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::RgbGamma { red, green, blue } => apply_color(
+            gpu,
+            input,
+            ColorKind::RgbGamma,
+            ColorParams::new([red, green, blue, 0.0]),
+            comp,
+        ),
+        PixelEffect::HighlightShadow {
+            highlights,
+            shadows,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::HighlightShadow,
+            ColorParams::new([highlights, shadows, 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::Threshold {
+            threshold,
+            feather,
+            mode,
+            invert,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Threshold,
+            ColorParams::new([threshold, feather, mode as f32, 0.0]).with_color([
+                0.0,
+                0.0,
+                0.0,
+                flag(invert),
+            ]),
+            comp,
+        ),
+        PixelEffect::Sharpen { strength, radius } => apply_color(
+            gpu,
+            input,
+            ColorKind::Sharpen,
+            ColorParams::new([strength, radius, 0.0, 0.0]),
             comp,
         ),
     }

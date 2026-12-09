@@ -453,6 +453,53 @@ fn pixel_effects(layer: &Layer, t: f32, local: bool) -> Vec<PixelEffect> {
                 }
                 EffectKind::Blend(mode) => PixelEffect::Blend { mode },
                 EffectKind::BlendMultiply => PixelEffect::BlendMultiply,
+                EffectKind::HueShift => PixelEffect::HueShift {
+                    hue: float("hue", 0.0),
+                },
+                EffectKind::ColorTemperature => PixelEffect::ColorTemperature {
+                    // The parameter is in thousands of kelvin, the shader
+                    // multiplies by a thousand itself.
+                    temperature: float("temperature", 6.5) * 1000.0,
+                    strength: float("strength", 1.0),
+                },
+                EffectKind::ColorTint => {
+                    let tint = effect
+                        .prop("tint")
+                        .map(|p| p.as_point_at(t))
+                        .unwrap_or([0.0, 0.0]);
+                    PixelEffect::ColorTint {
+                        hue: tint[0],
+                        amount: tint[1],
+                    }
+                }
+                EffectKind::Exposure => PixelEffect::Exposure {
+                    exposure: float("exposure", 0.0),
+                    gamma: float("gamma", 1.0),
+                    offset: float("offset", 0.0),
+                },
+                EffectKind::VibranceSaturation => PixelEffect::VibranceSaturation {
+                    vibrance: float("vib", 1.0),
+                    saturation: float("saturation", 0.0),
+                },
+                EffectKind::RgbGamma => PixelEffect::RgbGamma {
+                    red: float("redGamma", 1.0),
+                    green: float("greenGamma", 1.0),
+                    blue: float("blueGamma", 1.0),
+                },
+                EffectKind::HighlightShadow => PixelEffect::HighlightShadow {
+                    highlights: float("highlights", 1.0),
+                    shadows: float("shadows", 1.0),
+                },
+                EffectKind::Threshold => PixelEffect::Threshold {
+                    threshold: float("threshold", 0.4),
+                    feather: float("feather", 0.0),
+                    mode: float("blendMode", 0.0).clamp(0.0, 2.0) as u32,
+                    invert: float("invert", 0.0) > 0.5,
+                },
+                EffectKind::Sharpen => PixelEffect::Sharpen {
+                    strength: float("strength", 1.0),
+                    radius: float("radius", 1.0),
+                },
                 EffectKind::Unsupported => return None,
             })
         })
@@ -727,6 +774,123 @@ mod tests {
             }
         }
         (n > 0).then(|| ((sx / n as f64) as f32, (sy / n as f64) as f32))
+    }
+
+    // ------------------------------------------------------- colour effects
+
+    /// A full-frame layer of `fill` carrying one effect, rendered once.
+    /// Returns the centre pixel, which the effect has had all to itself.
+    fn one_effect(id: &str, props: &str, fill: &str) -> [u8; 4] {
+        let xml = format!(
+            r##"<scene title="fx" width="200" height="200" totalTime="1000" fps="30">
+  <shape id="1" label="a" startTime="0" endTime="1000" fillType="color">
+    <transform><location value="100.000000,100.000000"/></transform>
+    <fillColor value="{fill}"/>
+    <path d="M -100.0 -100.0L 100.0 -100.0L 100.0 100.0L -100.0 100.0L -100.0 -100.0Z"/>
+    <effect id="com.alightcreative.effects.{id}" locallyApplied="true">{props}</effect>
+  </shape>
+</scene>"##
+        );
+        let scene = parse_scene(&xml).expect("parses");
+        render_with(&scene, 100.0, Some(gpu()), None).get(100, 100)
+    }
+
+    fn prop(name: &str, value: &str) -> String {
+        format!(r#"<property name="{name}" type="float" value="{value}"/>"#)
+    }
+
+    /// 180 degrees around the chroma plane takes red to its complement. In YUV
+    /// that is `(u, v)` negated, which lands on a teal — not the green that
+    /// naive hue arithmetic would predict, because the U/V axes are not evenly
+    /// spaced in hue.
+    #[test]
+    fn hue_shift_half_a_turn_complements_red() {
+        let out = one_effect("hueshift", &prop("hue", "180.0"), "#FFFF0000");
+        assert_eq!(out[0], 0, "red must be gone, got {out:?}");
+        assert!(
+            (out[1] as i32 - out[2] as i32).abs() <= 2,
+            "complement of red has equal green and blue, got {out:?}"
+        );
+        assert!(out[1] > 120, "and it should be bright, got {out:?}");
+    }
+
+    /// A gamma of 2 is a square root: mid grey 128 lifts to about 181.
+    #[test]
+    fn rgb_gamma_moves_the_midtones() {
+        let out = one_effect(
+            "rgb-gamma",
+            &format!(
+                "{}{}{}",
+                prop("redGamma", "2.0"),
+                prop("greenGamma", "2.0"),
+                prop("blueGamma", "2.0")
+            ),
+            "#FF808080",
+        );
+        assert!(
+            (out[0] as i32 - 181).abs() <= 2,
+            "sqrt(128/255)*255 is 181, got {}",
+            out[0]
+        );
+    }
+
+    /// One stop of exposure doubles the linear-ish value.
+    #[test]
+    fn exposure_doubles_at_one_stop() {
+        let out = one_effect("exposure", &prop("exposure", "0.5"), "#FF808080");
+        assert!(
+            (out[0] as i32 - 181).abs() <= 2,
+            "128 * 2^0.5 is 181, got {}",
+            out[0]
+        );
+        let blown = one_effect("exposure", &prop("exposure", "2.0"), "#FF808080");
+        assert_eq!(blown[0], 255, "two stops from mid grey clips to white");
+    }
+
+    /// Mode 0 replaces the picture with the mask: above the threshold is white,
+    /// below it is black.
+    #[test]
+    fn threshold_splits_at_the_midpoint() {
+        let white = one_effect("threshold", &prop("threshold", "0.5"), "#FFC8C8C8");
+        let black = one_effect("threshold", &prop("threshold", "0.5"), "#FF646464");
+        assert_eq!(&white[0..3], &[255, 255, 255]);
+        assert_eq!(&black[0..3], &[0, 0, 0]);
+    }
+
+    /// The tests below are the ones that catch a mis-wired uniform: each of
+    /// these effects is an identity at its declared defaults, so anything other
+    /// than an unchanged pixel means a slot is being filled from the wrong
+    /// parameter.
+    #[test]
+    fn these_effects_are_identity_at_their_defaults() {
+        let cases: [(&str, String); 3] = [
+            (
+                "highlight-shadow",
+                format!("{}{}", prop("highlights", "1.0"), prop("shadows", "1.0")),
+            ),
+            ("colortemperature", prop("strength", "0.0")),
+            (
+                "vibrance-saturation",
+                format!("{}{}", prop("vib", "1.0"), prop("saturation", "0.0")),
+            ),
+        ];
+        for (id, props) in cases {
+            let out = one_effect(id, &props, "#FFB46450");
+            assert_eq!(
+                &out[0..3],
+                &[180, 100, 80],
+                "{id} should not touch the picture at its defaults, got {out:?}"
+            );
+        }
+    }
+
+    /// Sharpening with zero strength has no side weight to apply, so the centre
+    /// weight is 1 and the picture must come back byte-identical. This is also
+    /// the test that would catch the neighbour taps being read out of bounds.
+    #[test]
+    fn sharpen_at_zero_strength_is_a_passthrough() {
+        let out = one_effect("sharpen", &prop("strength", "0.0"), "#FFB46450");
+        assert_eq!(&out[0..3], &[180, 100, 80]);
     }
 
     // ---------------------------------------------------------------- backdrop
