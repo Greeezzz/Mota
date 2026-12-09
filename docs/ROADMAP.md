@@ -16,14 +16,14 @@ the 315 effect definitions shipped in the app — not estimates. Re-run
 | Timeline semantics | done — layer-local keyframe normalisation, ms/fps handling |
 | Player | done — GPUI window, play/pause, frame step |
 | Transform effects | 4 of 25 — `shake2`, `swing2`, `oscillate3`, `scaleassist` |
-| Pixel effects | 31 of 257 — 7 layer-local plus all 24 `blend-*` |
+| Pixel effects | 43 of 257 — 7 earlier ones, 24 `blend-*`, 10 colour, 2 UV remaps |
 | Media decode | done — images in-process, video frames through ffmpeg |
 | Backdrop (`comp`) effects | done — 24 `blend-*`, plus `locallyApplied="false"` stack passes |
 | Text | not started — draws as a box |
 | Export | not started |
 | Editor UI | not started — the window is a player, not an editor |
 
-103 tests, `cargo fmt --check` clean.
+113 tests, `cargo fmt --check` clean.
 
 ## The effect catalogue, measured
 
@@ -100,10 +100,11 @@ effect on a corner square turns the canvas centre from 128 to 127.
 ### M3 — Effect tiers
 Cheap wins first, ordered by (value × certainty) / cost.
 
-- **Tier A — one texture, scalar params (151 available).** `hueshift`,
-  `colortemperature`, `colorize`, `colortint`, `highlight-shadow`,
-  `gradientmap`, `dblur`, `zoomblur2`, `pixelate2`, `threshold`,
-  `dissolve`. These are the same shape as the seven already done.
+- **Tier A — one texture, scalar params (151 available).** Done so far:
+  `hueshift`, `colortemperature`, `colorize`, `colortint`, `exposure`,
+  `vibrance-saturation`, `rgb-gamma`, `highlight-shadow`, `threshold`,
+  `sharpen`, `kaleidoscope`, `offset`. Remaining easy ones: `gradientmap`,
+  `dblur`, `zoomblur2`, `pixelate2`, `dissolve`, `palette-map`.
 - **Tier B — one texture, but sampling in radius.** `swirl3`, `pinchbulge`,
   `circularripple`, `chromatic-zoomblur`. Same pattern as `pixelate`: a
   transformed lookup, just a different transform.
@@ -149,10 +150,14 @@ commented at the code that causes it.
    centre. This project passes the drawn polygon's axis-aligned bounding box;
    the original keeps the box in layer space and maps each sample through
    `acLayerToScreen`. Exact for an upright layer, an approximation once rotated.
-4. **`rgbsep` offset space.** The original offsets in layer-normalised space;
+4. **`acLayerToScreen` is a box here.** `kaleidoscope` and `offset` map
+   layer space back to the screen, which the original does with a full matrix.
+   This project uses the axis-aligned layer box, so both are exact for an
+   upright layer and approximate once rotated — the same trade as point 3.
+5. **`rgbsep` offset space.** The original offsets in layer-normalised space;
    this project offsets in the layer buffer's space. Same thing for a layer that
    fills the frame, slightly larger displacement for a small one.
-5. **Text, media, and placeholder fills** draw as flat tinted boxes rather than
+6. **Text, media, and placeholder fills** draw as flat tinted boxes rather than
    nothing, so layout and timing can still be checked.
 
 ## Non-goals

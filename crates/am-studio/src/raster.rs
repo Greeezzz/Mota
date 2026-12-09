@@ -500,6 +500,29 @@ fn pixel_effects(layer: &Layer, t: f32, local: bool) -> Vec<PixelEffect> {
                     strength: float("strength", 1.0),
                     radius: float("radius", 1.0),
                 },
+                EffectKind::Kaleidoscope => {
+                    let center = effect
+                        .prop("centerPoint")
+                        .map(|p| p.as_point_at(t))
+                        .unwrap_or([0.0, 0.0]);
+                    PixelEffect::Kaleidoscope {
+                        segments: float("rcount", 6.0),
+                        center,
+                        offset_angle: float("offsetAngle", 0.0),
+                        mirror: float("mirror", 1.0) > 0.5,
+                    }
+                }
+                EffectKind::Offset => {
+                    let offset = effect
+                        .prop("offset")
+                        .map(|p| p.as_point_at(t))
+                        .unwrap_or([0.0, 0.0]);
+                    PixelEffect::Offset {
+                        offset,
+                        feather: float("feather", 0.0),
+                        mask: float("mask", 0.0) > 0.5,
+                    }
+                }
                 EffectKind::Unsupported => return None,
             })
         })
@@ -891,6 +914,104 @@ mod tests {
     fn sharpen_at_zero_strength_is_a_passthrough() {
         let out = one_effect("sharpen", &prop("strength", "0.0"), "#FFB46450");
         assert_eq!(&out[0..3], &[180, 100, 80]);
+    }
+
+    // ------------------------------------------------------ UV-remap effects
+
+    /// Left half red, right half blue: a picture whose seam can be located, so
+    /// a remap test can say *where* the seam ended up instead of only that the
+    /// bytes changed.
+    fn two_tone() -> Frame {
+        let mut f = Frame::new(200, 200);
+        for y in 0..200 {
+            for x in 0..200 {
+                f.set(
+                    x,
+                    y,
+                    if x < 100 {
+                        [255, 0, 0, 255]
+                    } else {
+                        [0, 0, 255, 255]
+                    },
+                );
+            }
+        }
+        f
+    }
+
+    fn through(effect: PixelEffect) -> Frame {
+        let g = gpu();
+        let box_ = LayerBox {
+            center: [0.5, 0.5],
+            size: [1.0, 1.0],
+        };
+        let out = am_render::apply_chain(g, g.upload(&two_tone()), &[effect], box_, None);
+        g.read(&out)
+    }
+
+    fn near(a: [u8; 4], b: [u8; 4]) -> bool {
+        a[0..3]
+            .iter()
+            .zip(&b[0..3])
+            .all(|(x, y)| (*x as i32 - *y as i32).abs() <= 2)
+    }
+
+    /// One segment means the whole circle is a single mirror image of itself,
+    /// so folding the angle and unfolding it must give the picture back. This is
+    /// the check that the angle fold is a bijection and not a half-turn.
+    #[test]
+    fn kaleidoscope_with_one_segment_replays_the_picture() {
+        let out = through(PixelEffect::Kaleidoscope {
+            segments: 1.0,
+            center: [0.0, 0.0],
+            offset_angle: 0.0,
+            mirror: false,
+        });
+        let src = two_tone();
+        for (x, y) in [(50, 100), (150, 100), (30, 40), (170, 160)] {
+            assert!(
+                near(out.get(x, y), src.get(x, y)),
+                "at ({x},{y}) expected {:?}, got {:?}",
+                src.get(x, y),
+                out.get(x, y)
+            );
+        }
+    }
+
+    /// Scrolling by half the layer with wrap-around moves the seam to the other
+    /// side, which a passthrough or a clamped shift cannot fake.
+    #[test]
+    fn offset_wraps_the_picture_around() {
+        let out = through(PixelEffect::Offset {
+            offset: [500.0, 0.0],
+            feather: 0.0,
+            mask: false,
+        });
+        assert_eq!(
+            &out.get(50, 100)[0..3],
+            &[0, 0, 255],
+            "left half is now blue"
+        );
+        assert_eq!(
+            &out.get(150, 100)[0..3],
+            &[255, 0, 0],
+            "right half is now red"
+        );
+    }
+
+    /// A zero offset has nothing to blend over, so the picture comes back
+    /// untouched. Catches the mask and feather terms stealing coverage.
+    #[test]
+    fn offset_by_nothing_is_a_passthrough() {
+        let out = through(PixelEffect::Offset {
+            offset: [0.0, 0.0],
+            feather: 0.0,
+            mask: false,
+        });
+        let src = two_tone();
+        for (x, y) in [(50, 100), (150, 100), (10, 190)] {
+            assert!(near(out.get(x, y), src.get(x, y)), "at ({x},{y})");
+        }
     }
 
     // ---------------------------------------------------------------- backdrop

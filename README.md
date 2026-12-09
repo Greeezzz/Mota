@@ -50,7 +50,9 @@ Two kinds of effect are supported, and they take different paths:
   are scripts in the original, not shaders: they move, turn or scale the layer
   before it is drawn. Transcribed into `am-core::transform_effects`.
 - **Pixel effects** — `gaussian blur`, `brightness-contrast-2`, `posterize`,
-  `invert`, `rgbsep`, `vignette`, `pixelate`. These are direct transcriptions of
+  `invert`, `rgbsep`, `vignette`, `pixelate`, `hueshift`, `colortemperature`,
+  `colorize`, `colortint`, `exposure`, `vibrance-saturation`, `rgb-gamma`,
+  `highlight-shadow`, `threshold`, `sharpen`, `kaleidoscope`, `offset`. These are direct transcriptions of
   the GLSL in the app's own effect definitions, so a slider value means the same
   thing here: a blur strength of `0.6` gives the same radius, `posterize` band
   boundaries land in the same place, and `rgbsep` splits the same channel by the

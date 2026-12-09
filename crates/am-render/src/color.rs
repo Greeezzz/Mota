@@ -58,6 +58,11 @@ pub enum ColorKind {
     Threshold,
     /// `a`: strength, radius. `sharpen`.
     Sharpen,
+    /// `a`: segment count, offset angle; `b.xy`: centre point;
+    /// `color.x`: mirror. `kaleidoscope`.
+    Kaleidoscope,
+    /// `a`: offset x/y, feather; `color.x`: mask by alpha. `offset`.
+    Offset,
 }
 
 impl ColorKind {
@@ -80,6 +85,8 @@ impl ColorKind {
             ColorKind::HighlightShadow => 14,
             ColorKind::Threshold => 15,
             ColorKind::Sharpen => 16,
+            ColorKind::Kaleidoscope => 17,
+            ColorKind::Offset => 18,
         }
     }
 }
@@ -246,10 +253,24 @@ fn fmod2(v: vec2<f32>, y: vec2<f32>) -> vec2<f32> {
     return v - y * floor(v / y);
 }
 
+/// The scalar form. Both match GLSL's `mod`, which is the floor-based one and
+/// therefore positive for a negative argument — WGSL's `%` truncates instead.
+fn fmod1(v: f32, y: f32) -> f32 {
+    return v - y * floor(v / y);
+}
+
 /// Screen UV to layer-normalised UV — the original's `acLayerNorm`.
 fn layer_norm(uv: vec2<f32>) -> vec2<f32> {
     let origin = u.layer_center - u.layer_size * 0.5;
     return (uv - origin) / u.layer_size;
+}
+
+/// The inverse of `layer_norm`, standing in for the original's
+/// `acLayerToScreen`. That is a full matrix there, so this is exact for an
+/// upright layer and an approximation once it is rotated — the same trade the
+/// layer box already makes for `vignette` and `pixelate`.
+fn layer_to_screen(p: vec2<f32>) -> vec2<f32> {
+    return p * u.layer_size + (u.layer_center - u.layer_size * 0.5);
 }
 
 // The usual branchless rgb<->hsv from the original's blend shaders, kept as it
@@ -640,6 +661,59 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
             let side = -u.a.x;
             let centre = 1.0 + u.a.x * 4.0;
             return n * side + so * side + e * side + w * side + mid * centre;
+        }
+        case 17u: {
+            // kaleidoscope — fold the angle into one segment and read back out
+            let seg = 360.0 / max(u.a.x, 1.0);
+            let rad = seg * 0.0174533;
+            let offset_rad = u.a.y * 0.0174533;
+            let origin = vec2<f32>(u.b.x, -u.b.y) / 1000.0 + vec2<f32>(0.5);
+            let aspect = u.layer_size.x / max(u.layer_size.y, 0.000001);
+
+            var pos = layer_norm(v.uv) - origin;
+            pos.x = pos.x * aspect;
+            let r = length(pos);
+            let ang = atan2(pos.y, pos.x);
+
+            var sample_angle = fmod1(ang, rad);
+            if (u.color.x > 0.5) {
+                sample_angle = abs(sample_angle - rad / 2.0);
+            }
+            sample_angle = sample_angle + offset_rad;
+
+            var sc = vec2<f32>(r * cos(sample_angle), r * sin(sample_angle));
+            sc.x = sc.x / aspect;
+            sc = sc + origin;
+            return textureSampleLevel(t_input, samp, layer_to_screen(sc), 0.0);
+        }
+        case 18u: {
+            // offset — scroll the picture with wrap-around and an optional edge
+            // feather
+            let off = vec2<f32>(u.a.x, u.a.y);
+            let sc = fmod2(layer_norm(v.uv) + (off * vec2<f32>(-1.0, 1.0)) / 1000.0, vec2<f32>(1.0));
+            let f = u.a.z;
+
+            var feather_amt = vec2<f32>(1.0);
+            if (f >= 0.0001) {
+                let fd = (vec2<f32>(0.5) - abs(fmod2(off / 1000.0, vec2<f32>(1.0)) - vec2<f32>(0.5)))
+                    * 2.0 * f;
+                feather_amt = smoothstep(vec2<f32>(0.0), fd, min(sc, vec2<f32>(1.0) - sc));
+            }
+
+            let tex = textureSampleLevel(t_input, samp, v.uv, 0.0);
+            var mask_factor: f32;
+            if (u.color.x > 0.5) {
+                mask_factor = tex.a;
+            } else {
+                let ln = layer_norm(v.uv);
+                let m = step(vec2<f32>(0.0), ln) - step(vec2<f32>(1.0), ln);
+                mask_factor = m.x * m.y;
+            }
+
+            let over = tex * (1.0 - (feather_amt.x * feather_amt.y));
+            let under = textureSampleLevel(t_input, samp, layer_to_screen(sc), 0.0)
+                * mask_factor * (1.0 - over.a);
+            return over + under;
         }
         default: {
             return mid;

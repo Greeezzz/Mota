@@ -128,6 +128,8 @@ pub enum EffectKind {
     HighlightShadow,
     Threshold,
     Sharpen,
+    Kaleidoscope,
+    Offset,
     /// Recognised id, but no renderer yet. The layer is drawn unaltered so the
     /// preview stays usable instead of showing nothing.
     Unsupported,
@@ -158,6 +160,8 @@ pub fn classify(effect_id: &str) -> EffectKind {
         "com.alightcreative.effects.highlight-shadow" => EffectKind::HighlightShadow,
         "com.alightcreative.effects.threshold" => EffectKind::Threshold,
         "com.alightcreative.effects.sharpen" => EffectKind::Sharpen,
+        "com.alightcreative.effects.kaleidoscope" => EffectKind::Kaleidoscope,
+        "com.alightcreative.effects.offset" => EffectKind::Offset,
         _ => EffectKind::Unsupported,
     }
 }
@@ -250,6 +254,19 @@ pub enum PixelEffect {
     Sharpen {
         strength: f32,
         radius: f32,
+    },
+    Kaleidoscope {
+        segments: f32,
+        /// In the original's -1000..1000 layer coordinates.
+        center: [f32; 2],
+        offset_angle: f32,
+        mirror: bool,
+    },
+    Offset {
+        /// In the original's -1000..1000 layer coordinates.
+        offset: [f32; 2],
+        feather: f32,
+        mask: bool,
     },
 }
 
@@ -452,6 +469,34 @@ pub fn apply_one(
             input,
             ColorKind::Sharpen,
             ColorParams::new([strength, radius, 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::Kaleidoscope {
+            segments,
+            center,
+            offset_angle,
+            mirror,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Kaleidoscope,
+            ColorParams::new([segments, offset_angle, 0.0, 0.0])
+                .with_b([center[0], center[1], 0.0, 0.0])
+                .with_color([flag(mirror), 0.0, 0.0, 0.0])
+                .with_layer(layer),
+            comp,
+        ),
+        PixelEffect::Offset {
+            offset,
+            feather,
+            mask,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Offset,
+            ColorParams::new([offset[0], offset[1], feather, 0.0])
+                .with_color([flag(mask), 0.0, 0.0, 0.0])
+                .with_layer(layer),
             comp,
         ),
     }
