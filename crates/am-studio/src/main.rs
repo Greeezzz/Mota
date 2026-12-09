@@ -16,6 +16,7 @@ use std::time::Instant;
 
 use am_core::scene::Scene;
 use am_import::{open_package, parse_scene};
+use am_media::MediaStore;
 use am_render::{Frame, Gpu};
 use gpui::{
     div, img, prelude::*, px, rgb, size, App, Application, Bounds, Context, KeyDownEvent,
@@ -26,6 +27,8 @@ struct Loaded {
     scene: Scene,
     source: PathBuf,
     missing_media: usize,
+    /// Decoded-on-demand pictures for the layers that reference media.
+    media: MediaStore,
 }
 
 struct Player {
@@ -82,14 +85,29 @@ impl Player {
                 .map(|scene| Loaded {
                     scene,
                     source: path.to_path_buf(),
+                    // A bare XML has no package to take bytes from, so media
+                    // layers fall back to their placeholder tint.
                     missing_media: 0,
+                    media: MediaStore::new(),
                 })
         } else {
             open_package(&path.to_string_lossy())
-                .map(|pkg| Loaded {
-                    scene: pkg.scene,
-                    source: path.to_path_buf(),
-                    missing_media: pkg.missing.len(),
+                .map(|pkg| {
+                    let mut media = MediaStore::new();
+                    for reference in &pkg.scene.media {
+                        let Some(hash) = reference.content_hash() else {
+                            continue;
+                        };
+                        if let Some(bytes) = pkg.media.get(&hash.to_uppercase()) {
+                            media.insert(hash, reference.mime.as_deref(), bytes.clone());
+                        }
+                    }
+                    Loaded {
+                        scene: pkg.scene,
+                        source: path.to_path_buf(),
+                        missing_media: pkg.missing.len(),
+                        media,
+                    }
                 })
                 .map_err(|e| e.to_string())
         };
@@ -187,10 +205,11 @@ impl Render for Player {
         }
 
         let picture = self.loaded.as_ref().map(|l| {
-            to_render_image(&raster::render(
+            to_render_image(&raster::render_with(
                 &l.scene,
                 self.playhead_ms,
                 self.gpu.as_ref(),
+                Some(&l.media),
             ))
         });
         self.last_image = picture.clone();

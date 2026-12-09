@@ -90,6 +90,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "am-media"
+version = "0.1.0"
+dependencies = [
+ "image",
+]
+
+[[package]]
 name = "am-render"
 version = "0.1.0"
 dependencies = [
@@ -106,6 +113,7 @@ version = "0.1.0"
 dependencies = [
  "am-core",
  "am-import",
+ "am-media",
  "am-render",
  "gpui",
  "image",

@@ -17,7 +17,7 @@ the 315 effect definitions shipped in the app — not estimates. Re-run
 | Player | done — GPUI window, play/pause, frame step |
 | Transform effects | 4 of 25 — `shake2`, `swing2`, `oscillate3`, `scaleassist` |
 | Pixel effects | 7 of 257 — `gaussianblur`, `brightness-contrast-2`, `posterize`, `invert`, `rgbsep`, `vignette`, `pixelate` |
-| Media decode | not started — image and video layers draw a placeholder tint |
+| Media decode | done — images in-process, video frames through ffmpeg |
 | Text | not started — draws as a box |
 | Export | not started |
 | Editor UI | not started — the window is a player, not an editor |
@@ -63,17 +63,20 @@ effects. Adding twenty single-input effects first would mean moving all of them.
 
 Each one ends with something that can be demonstrated, not just compiled.
 
-### M1 — Media decoding
+### M1 — Media decoding — done
+
 Image layers draw their file; video layers draw the frame at the current time.
-This is the difference between "plays the animation" and "plays the animation
-with the actual pictures in it", and it is the most visible gap.
+`crates/am-media` owns this: images decode in-process with `image`, video is
+handed to a spawned `ffmpeg` one frame at a time.
 
-Acceptance: a real `.alight` with an image fill and a video fill renders both,
-and stepping the timeline advances the video frame.
+The ceiling, stated plainly: each new video timestamp costs an ffmpeg
+start-up (~100 ms in the test run), so a video layer is frame-accurate when
+scrubbing and stepping, but not real-time at 30 fps. Replacing it with a
+streaming decoder later does not change `MediaStore`'s API — `video_frame`
+takes a time and returns a picture either way.
 
-Notes: `image` is already a dependency (GPUI pulls it). Video needs a decoder —
-check whether `ffmpeg-next`/`rsmpeg` builds cleanly on this toolchain before
-committing to it; a spawned `ffmpeg` process is the fallback.
+Known limits: audio is ignored, and `ffmpeg` must be on `PATH` or named by
+`AM_FFMPEG`.
 
 ### M2 — Backdrop effects
 The `comp` texture and the `locallyApplied="false"` path described above.

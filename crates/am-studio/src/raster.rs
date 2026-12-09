@@ -8,6 +8,7 @@
 
 use am_core::scene::{Fill, Layer, LayerKind, Scene};
 use am_core::Color;
+use am_media::{Image, MediaStore};
 use am_render::{classify, EffectKind, Frame, Gpu, LayerBox, PixelEffect};
 
 use crate::path;
@@ -26,8 +27,14 @@ pub fn preview_size(scene: &Scene) -> (u32, u32) {
     )
 }
 
-/// Draws the whole scene at `playhead_ms` into an image.
-pub fn render(scene: &Scene, playhead_ms: f64, gpu: Option<&Gpu>) -> Frame {
+/// Draws the whole scene at `playhead_ms`, sampling pictures from `media` for
+/// layers whose fill is a `<media>` reference.
+pub fn render_with(
+    scene: &Scene,
+    playhead_ms: f64,
+    gpu: Option<&Gpu>,
+    media: Option<&MediaStore>,
+) -> Frame {
     let (w, h) = preview_size(scene);
     let mut canvas = Frame::new(w, h);
 
@@ -51,6 +58,7 @@ pub fn render(scene: &Scene, playhead_ms: f64, gpu: Option<&Gpu>) -> Frame {
         scene,
         playhead_ms,
         gpu,
+        media,
         Mat::IDENTITY,
         1.0,
     );
@@ -81,6 +89,7 @@ fn draw_layers(
     scene: &Scene,
     playhead_ms: f64,
     gpu: Option<&Gpu>,
+    media: Option<&MediaStore>,
     parent: Mat,
     parent_opacity: f32,
 ) {
@@ -97,7 +106,21 @@ fn draw_layers(
         let matrix = parent.mul(Mat::from_transform(&xf));
 
         if local.is_some() && !layer.hidden {
-            draw_one(canvas, layer, ctx, matrix, &xf, t, parent_opacity, gpu);
+            // Video starts at the layer's own start, like the original: a layer
+            // that begins halfway through the scene plays from its first frame.
+            let time_s = ((playhead_ms - layer.start_time as f64) / 1000.0).max(0.0);
+            draw_one(
+                canvas,
+                layer,
+                ctx,
+                matrix,
+                &xf,
+                t,
+                time_s,
+                parent_opacity,
+                gpu,
+                media,
+            );
         }
 
         // Children are drawn even when the group has no shape of its own.
@@ -110,6 +133,7 @@ fn draw_layers(
                 scene,
                 playhead_ms,
                 gpu,
+                media,
                 matrix,
                 opacity,
             );
@@ -118,6 +142,7 @@ fn draw_layers(
     let _ = scene;
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_one(
     canvas: &mut Frame,
     layer: &Layer,
@@ -125,17 +150,35 @@ fn draw_one(
     matrix: Mat,
     xf: &am_core::TransformSample,
     t: f32,
+    time_s: f64,
     parent_opacity: f32,
     gpu: Option<&Gpu>,
+    media: Option<&MediaStore>,
 ) {
     let Some(poly) = layer_polygon(layer, ctx) else {
         return;
     };
-    let Some(color) = fill_color(layer, t) else {
+
+    // A media layer paints its picture; everything else paints a colour. A
+    // media layer whose bytes never arrived keeps the placeholder tint, so the
+    // timing and layout can still be checked instead of the frame going blank.
+    let picture = media.and_then(|store| match &layer.fill {
+        Fill::Media { uri } => store.video_frame(uri, time_s).or_else(|| store.image(uri)),
+        _ => None,
+    });
+    let color = if picture.is_some() {
+        None
+    } else {
+        fill_color(layer, t)
+    };
+    let Some(opacity) = picture
+        .as_ref()
+        .map(|_| (parent_opacity * xf.opacity).clamp(0.0, 1.0))
+        .or_else(|| color.map(|c| (c.a * parent_opacity * xf.opacity).clamp(0.0, 1.0)))
+    else {
         return;
     };
-    let alpha = (color.a * parent_opacity * xf.opacity).clamp(0.0, 1.0);
-    if alpha <= 0.002 {
+    if opacity <= 0.002 {
         return;
     }
 
@@ -152,18 +195,76 @@ fn draw_one(
         .collect();
 
     let chain = pixel_effects(layer, t);
+    let draw = |frame: &mut Frame| match (&picture, color) {
+        (Some(image), _) => {
+            // The picture is mapped through the layer's own inverse transform,
+            // so rotation and scale carry the texture with them.
+            let bounds = bbox(&poly);
+            draw_image(frame, &points, bounds, matrix, image, opacity);
+        }
+        (None, Some(color)) => fill_polygon(frame, &points, color, opacity),
+        (None, None) => {}
+    };
+
     match gpu {
         Some(gpu) if !chain.is_empty() => {
             // Effects are layer-local, so they run on the layer's own pixels
             // before it is stacked: a blur must not smear what is underneath.
             let mut layer_frame = Frame::new(ctx.canvas_w, ctx.canvas_h);
-            fill_polygon(&mut layer_frame, &points, color, alpha);
+            draw(&mut layer_frame);
             let bounds = layer_box(&points, ctx.canvas_w, ctx.canvas_h);
             let effected = am_render::apply_chain(gpu, gpu.upload(&layer_frame), &chain, bounds);
             composite(canvas, &gpu.read(&effected));
         }
-        _ => fill_polygon(canvas, &points, color, alpha),
+        _ => draw(canvas),
     }
+}
+
+/// Axis-aligned bounds of a polygon in layer-local coordinates.
+fn bbox(points: &[[f32; 2]]) -> [f32; 4] {
+    let mut min = [f32::INFINITY; 2];
+    let mut max = [f32::NEG_INFINITY; 2];
+    for p in points {
+        for i in 0..2 {
+            min[i] = min[i].min(p[i]);
+            max[i] = max[i].max(p[i]);
+        }
+    }
+    if !min[0].is_finite() || !max[0].is_finite() {
+        return [0.0, 0.0, 0.0, 0.0];
+    }
+    [min[0], min[1], max[0], max[1]]
+}
+
+/// Textures the polygon with `image`.
+///
+/// Sampling runs backwards: for each covered pixel the screen position is taken
+/// through the inverse of the layer transform to layer-local coordinates, then
+/// normalised against the path's own bounding box. Doing it per pixel rather
+/// than interpolating UVs across a mesh means the rotation and scale come out
+/// exactly right, at the cost of one affine apply per pixel.
+fn draw_image(
+    frame: &mut Frame,
+    points: &[[f32; 2]],
+    bounds: [f32; 4],
+    matrix: Mat,
+    image: &Image,
+    alpha: f32,
+) {
+    let [x0, y0, x1, y1] = bounds;
+    let (w, h) = (x1 - x0, y1 - y0);
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let inverse = matrix.inverse();
+    fill_polygon_with(frame, points, |sx, sy| {
+        let local = inverse.apply([sx, sy]);
+        let mut px = image.sample((local[0] - x0) / w, (local[1] - y0) / h);
+        for c in &mut px {
+            *c *= alpha;
+        }
+        px
+    });
 }
 
 /// The drawn polygon's bounding box in 0..1 UV. Effects that measure from the
@@ -237,6 +338,20 @@ impl Mat {
     fn apply(&self, p: [f32; 2]) -> [f32; 2] {
         let [a, b, c, d, e, f] = self.0;
         [a * p[0] + c * p[1] + e, b * p[0] + d * p[1] + f]
+    }
+
+    /// The transform that undoes this one, so a screen position can be taken
+    /// back to layer-local coordinates for texture sampling.
+    fn inverse(&self) -> Mat {
+        let [a, b, c, d, e, f] = self.0;
+        let det = a * d - b * c;
+        // A collapsed layer (zero scale) has no inverse; drawing nothing is the
+        // right answer, and IDENTITY keeps the rest of the maths finite.
+        if det.abs() < 1.0e-9 {
+            return Mat::IDENTITY;
+        }
+        let (ia, ib, ic, id) = (d / det, -b / det, -c / det, a / det);
+        Mat([ia, ib, ic, id, -(ia * e + ic * f), -(ib * e + id * f)])
     }
 }
 
@@ -324,6 +439,15 @@ fn fill_all(frame: &mut Frame, color: Color) {
 /// Scanline fill with exact horizontal coverage, so vertical edges are smooth
 /// without supersampling the whole frame.
 fn fill_polygon(frame: &mut Frame, points: &[[f32; 2]], color: Color, alpha: f32) {
+    // Premultiplied source colour: colour carries the alpha, alpha stays as is.
+    let src = [color.r * alpha, color.g * alpha, color.b * alpha, alpha];
+    fill_polygon_with(frame, points, move |_, _| src);
+}
+
+/// Scanline fill with exact horizontal coverage, where each covered pixel's
+/// colour comes from `shade(screen_x, screen_y)` — pixel centres, in frame
+/// coordinates. A flat fill is the special case that ignores the arguments.
+fn fill_polygon_with(frame: &mut Frame, points: &[[f32; 2]], shade: impl Fn(f32, f32) -> [f32; 4]) {
     if points.len() < 3 {
         return;
     }
@@ -343,8 +467,6 @@ fn fill_polygon(frame: &mut Frame, points: &[[f32; 2]], color: Color, alpha: f32
         .ceil()
         .min(h as f32 - 1.0) as i32;
 
-    // Premultiplied source colour: colour carries the alpha, alpha stays as is.
-    let src = [color.r * alpha, color.g * alpha, color.b * alpha, alpha];
     let mut crossings = Vec::with_capacity(8);
 
     for y in min_y..=max_y {
@@ -387,6 +509,7 @@ fn fill_polygon(frame: &mut Frame, points: &[[f32; 2]], color: Color, alpha: f32
                 if coverage <= 0.0 {
                     continue;
                 }
+                let src = shade(x as f32 + 0.5, sy);
                 blend_premultiplied(frame, x as u32, y as u32, &src, coverage);
             }
         }
@@ -510,7 +633,7 @@ mod tests {
     #[test]
     fn renders_something_opaque() {
         let scene = scene();
-        let frame = render(&scene, 1500.0, None);
+        let frame = render_with(&scene, 1500.0, None, None);
         assert_eq!(frame.width, 720);
         assert!(frame.data.len() == 720 * 720 * 4);
         // Every pixel is opaque because the backdrop is painted first.
@@ -520,7 +643,7 @@ mod tests {
     #[test]
     fn empty_time_still_shows_background() {
         let scene = scene();
-        let frame = render(&scene, 100.0, None);
+        let frame = render_with(&scene, 100.0, None, None);
         let bg = [
             to_u8(scene.bg_color.r),
             to_u8(scene.bg_color.g),
@@ -571,8 +694,8 @@ mod tests {
     #[test]
     fn transform_effects_change_the_frame_over_time() {
         let scene = parse_scene(SHAKY).expect("parses");
-        let a = render(&scene, 100.0, None);
-        let b = render(&scene, 450.0, None);
+        let a = render_with(&scene, 100.0, None, None);
+        let b = render_with(&scene, 450.0, None, None);
 
         let (ax, ay) = centroid(&a).expect("layer visible at t=100");
         let (bx, by) = centroid(&b).expect("layer visible at t=450");
@@ -594,8 +717,8 @@ mod tests {
             "",
         ))
         .expect("parses");
-        let a = render(&scene, 100.0, None);
-        let b = render(&scene, 450.0, None);
+        let a = render_with(&scene, 100.0, None, None);
+        let b = render_with(&scene, 450.0, None, None);
         assert_eq!(a.data, b.data, "a static layer must not drift");
     }
 
@@ -631,7 +754,7 @@ mod tests {
         .expect("parses");
 
         let gpu = Gpu::new().expect("no GPU adapter available");
-        let frame = render(&scene, 100.0, Some(&gpu));
+        let frame = render_with(&scene, 100.0, Some(&gpu), None);
 
         let centre = frame.get(100, 100);
         assert!(
@@ -666,7 +789,7 @@ mod tests {
         .expect("parses");
 
         let gpu = Gpu::new().expect("no GPU adapter available");
-        let frame = render(&scene, 100.0, Some(&gpu));
+        let frame = render_with(&scene, 100.0, Some(&gpu), None);
 
         let middle = frame.get(100, 100)[0];
         let corner = frame.get(1, 1)[0];
@@ -678,6 +801,104 @@ mod tests {
             corner < middle - 20,
             "corner should be noticeably darker: {corner} vs {middle}"
         );
+    }
+
+    /// A single `<media>` layer must show its picture, not a tint. The test
+    /// picture is four differently-coloured quadrants, so the rendered frame
+    /// says both *that* the texture was used and which way up it went.
+    #[test]
+    fn a_media_layer_draws_its_picture() {
+        use am_media::MediaStore;
+
+        // 2x2: red, green / blue, white.
+        let mut rgba = Vec::new();
+        for px in [
+            [255u8, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 255, 255, 255],
+        ] {
+            rgba.extend_from_slice(&px);
+        }
+        let buffer = image::RgbaImage::from_raw(2, 2, rgba).expect("buffer");
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(buffer)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("encode png");
+
+        let mut store = MediaStore::new();
+        store.insert("AABBCCDDEEFF0011", Some("image/png"), png);
+
+        let scene = parse_scene(
+            r##"<?xml version='1.0' encoding='UTF-8' ?>
+<scene title="media" width="200" height="200" totalTime="1000" fps="30">
+  <media uri="am-internal:///AABBCCDDEEFF0011.png" type="image/png"
+         sig="AABBCCDDEEFF0011"/>
+  <shape id="1" label="pic" startTime="0" endTime="1000" fillType="media"
+         fillImage="am-internal:///AABBCCDDEEFF0011.png">
+    <transform><location value="100.000000,100.000000"/></transform>
+    <path d="M -100.0 -100.0L 100.0 -100.0L 100.0 100.0L -100.0 100.0L -100.0 -100.0Z"/>
+  </shape>
+</scene>"##,
+        )
+        .expect("parses");
+
+        let frame = render_with(&scene, 100.0, None, Some(&store));
+
+        // Sampled a quarter of the way into each quadrant, away from the seam
+        // between them, because bilinear filtering blurs across it by design.
+        assert_eq!(frame.get(25, 25)[0..3], [255, 0, 0], "top left is red");
+        assert_eq!(frame.get(175, 25)[0..3], [0, 255, 0], "top right is green");
+        assert_eq!(frame.get(25, 175)[0..3], [0, 0, 255], "bottom left is blue");
+        assert_eq!(
+            frame.get(175, 175)[0..3],
+            [255, 255, 255],
+            "bottom right is white"
+        );
+    }
+
+    /// Without the bytes, the layer falls back to its placeholder tint rather
+    /// than vanishing — a missing asset should not look like a missing layer.
+    #[test]
+    fn a_media_layer_without_bytes_still_shows_something() {
+        let scene = parse_scene(
+            r##"<?xml version='1.0' encoding='UTF-8' ?>
+<scene title="media" width="200" height="200" totalTime="1000" fps="30">
+  <shape id="1" label="pic" startTime="0" endTime="1000" fillType="media"
+         fillImage="am-internal:///NOTINTHEPACKAGE.png">
+    <transform><location value="100.000000,100.000000"/></transform>
+    <path d="M -40.0 -40.0L 40.0 -40.0L 40.0 40.0L -40.0 40.0L -40.0 -40.0Z"/>
+  </shape>
+</scene>"##,
+        )
+        .expect("parses");
+
+        let store = am_media::MediaStore::new();
+        let frame = render_with(&scene, 100.0, None, Some(&store));
+        let centre = frame.get(100, 100);
+        assert_ne!(
+            centre[0..3],
+            [0, 0, 0],
+            "placeholder tint expected, got {centre:?}"
+        );
+    }
+
+    /// The inverse of a transform has to undo it, or textured layers land in the
+    /// wrong place the moment they are rotated.
+    #[test]
+    fn matrix_inverse_round_trips() {
+        let m = Mat::translate([37.0, -12.0])
+            .mul(Mat::rotate(31.0))
+            .mul(Mat::scale([1.7, 0.6]));
+        let inverse = m.inverse();
+        for p in [[0.0, 0.0], [10.0, -4.0], [-100.0, 55.0]] {
+            let there = m.apply(p);
+            let back = inverse.apply(there);
+            assert!(
+                (back[0] - p[0]).abs() < 1e-3 && (back[1] - p[1]).abs() < 1e-3,
+                "round trip failed for {p:?}: got {back:?}"
+            );
+        }
     }
 
     /// Two effects on one layer must both land, and in list order.
@@ -702,7 +923,7 @@ mod tests {
         .expect("parses");
 
         let gpu = Gpu::new().expect("no GPU adapter available");
-        let frame = render(&scene, 100.0, Some(&gpu));
+        let frame = render_with(&scene, 100.0, Some(&gpu), None);
 
         // 0x80 is 0.502. Posterising to 2 steps snaps it to 0.475 (121), then
         // +0.5 brightness lifts it to 0.975 (249). Either effect alone gives a

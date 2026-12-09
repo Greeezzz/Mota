@@ -33,7 +33,7 @@ is in [`docs/ROADMAP.md`](docs/ROADMAP.md).
 | GPU effect renderer (wgpu) | 7 of 257 shader effects, tested |
 | Transform effects (shake2, swing2, oscillate3, scaleassist) | 4 of 25, tested |
 | Remaining effects | not started |
-| Media decoding (image/video) | not started |
+| Media decoding | images in-process, video frames through ffmpeg |
 | Export | not started |
 
 ## Rendering
@@ -80,8 +80,7 @@ Two implementation notes worth knowing:
   different copy of the `windows` crate than `wgpu-hal` uses — which fails to
   compile as soon as GPUI's own `windows` dependency is in the same tree.
 
-Not done yet: media decoding (image and video layers draw as a placeholder tint),
-the remaining ~310 effects, text shaping (text draws as a box), and export.
+The remaining ~310 effects, text shaping (text draws as a box), and export.
 
 ## Using the CLI
 
