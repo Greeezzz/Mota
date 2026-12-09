@@ -25,18 +25,32 @@ am-studio/
 | Project package reading + media relink by SHA-1 | done, tested |
 | Effect parameter catalogue (315 effects, 2862 params) | generated |
 | Headless CLI | done |
-| GPUI app | window + canvas probe |
+| GPUI app | window, playback, layer painting |
 | Effect renderer (WGSL) | not started |
 | Export | not started |
 
 ## Using the CLI
 
 ```bash
-cargo run -p am-cli -- inspect path/to/preset.xml
-cargo run -p am-cli -- package path/to/project.alight
-cargo run -p am-cli -- sample  path/to/preset.xml 1000
+cargo run -p am-cli -- inspect testdata/synthetic-preset.xml
+cargo run -p am-cli -- package testdata/synthetic-package.alight
+cargo run -p am-cli -- sample  testdata/synthetic-preset.xml 1500
 cargo run -p am-cli -- ease    "cubicBezier 0.42 0.0 0.58 1.0"
 ```
+
+The app:
+
+```bash
+cargo run -p am-studio -- testdata/synthetic-package.alight
+```
+
+Keys: Space play/pause · ←/→ one frame · Home/End · R restart.
+
+`testdata/` holds a hand-written synthetic scene, not an exported preset: it
+covers the features this crate claims to support (keyframed transforms, a
+group, a gradient, text, a media fill, an effect with keyframes) so the output
+of `inspect` and `sample` can be checked against known values. Real presets are
+not committed here.
 
 `inspect` prints the scene header, media table, every layer with its time window
 and effect stack, and how often each effect is used — which is the fastest way to
