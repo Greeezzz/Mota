@@ -12,6 +12,10 @@
 //! when the wifi does. The CLI does the fetching, into the same cache this
 //! reads.
 
+pub mod shape;
+
+pub use shape::{rasterize, shape as shape_text, PlacedGlyph, Shaped, TextMask};
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -26,6 +30,9 @@ pub struct FontSpec {
     /// Set when the preset points at bytes inside its own package, as
     /// `am-internal:///<sha1>`. Those are used as they are, no lookup.
     pub asset: Option<String>,
+    /// Which character subsets to ask Google for. `None` means all of them —
+    /// see the note on [`FontSpec::css_url`] for why that is the default.
+    pub subsets: Option<String>,
 }
 
 impl Default for FontSpec {
@@ -35,6 +42,7 @@ impl Default for FontSpec {
             weight: 400,
             italic: false,
             asset: None,
+            subsets: None,
         }
     }
 }
@@ -77,6 +85,9 @@ impl FontSpec {
                     "italic" => {
                         spec.italic = !matches!(value, "" | "0" | "false");
                     }
+                    "subset" | "subsets" if !value.is_empty() => {
+                        spec.subsets = Some(decode(value));
+                    }
                     _ => {}
                 }
             }
@@ -88,8 +99,14 @@ impl FontSpec {
         }
     }
 
-    /// The `family=` value for a Google Fonts request, weight and slant
-    /// included. Only meaningful for a named family.
+    /// The request that names this face to Google Fonts.
+    ///
+    /// `subset` defaults to `all`, and that default matters: without a subset
+    /// parameter the API answers with the **Latin face only** — 79 KB for
+    /// Shippori Mincho, where the full face is 3.7 MB — and every kanji in the
+    /// preset then rasterises as a tofu box. A silent wrong answer is worse
+    /// than a big download, so the default asks for everything and a preset can
+    /// narrow it with `&subset=latin` if it wants to.
     pub fn css_url(&self) -> String {
         let family = self.family.trim().replace(' ', "+");
         let mut spec = String::from(&family);
@@ -99,7 +116,24 @@ impl FontSpec {
                 spec.push_str("italic");
             }
         }
-        format!("https://fonts.googleapis.com/css?family={spec}")
+        let subsets = self.subsets.as_deref().unwrap_or("all");
+        format!("https://fonts.googleapis.com/css?family={spec}&subset={subsets}")
+    }
+
+    /// The same request with no subset restriction at all. Used as a retry when
+    /// a family rejects `subset=all`.
+    pub fn css_url_unrestricted(&self) -> String {
+        let mut spec = self.clone();
+        spec.subsets = Some(String::new());
+        let family = spec.family.trim().replace(' ', "+");
+        let mut name = String::from(&family);
+        if spec.weight != 400 || spec.italic {
+            name = format!("{family}:{}", spec.weight);
+            if spec.italic {
+                name.push_str("italic");
+            }
+        }
+        format!("https://fonts.googleapis.com/css?family={name}")
     }
 
     /// A stable file name for the cache, so re-fetching the same face does not
@@ -331,6 +365,183 @@ impl FontStore {
 mod tests {
     use super::*;
 
+    // ------------------------------------------------------------- shaping
+
+    /// A system font, for tests that need real outlines. Arial is on every
+    /// Windows box and the fallbacks cover the rest.
+    fn a_font() -> Vec<u8> {
+        let store = FontStore::new();
+        for name in ["Arial", "Segoe UI", "Helvetica", "DejaVu Sans"] {
+            if let Some(bytes) = store.resolve(&FontSpec::parse(name)) {
+                return bytes;
+            }
+        }
+        panic!("no usable system font");
+    }
+
+    #[test]
+    fn shaping_a_line_advances_the_pen() {
+        let font = a_font();
+        let shaped = shape_text(&font, "AV", 100.0).expect("shapes");
+        assert_eq!(shaped.glyphs.len(), 2);
+        assert!(
+            shaped.width > 50.0 && shaped.width < 300.0,
+            "two glyphs at 100px should be tens of pixels wide, got {}",
+            shaped.width
+        );
+        assert!(
+            shaped.height() > 60.0 && shaped.height() < 200.0,
+            "line height at 100px, got {}",
+            shaped.height()
+        );
+        // Kerned pairs are narrower than the sum of the parts; without shaping
+        // these two would be exactly equal.
+        let a = shape_text(&font, "A", 100.0).unwrap();
+        let v = shape_text(&font, "V", 100.0).unwrap();
+        assert!(
+            shaped.width < a.width + v.width,
+            "AV ({}) should be narrower than A+V ({})",
+            shaped.width,
+            a.width + v.width
+        );
+    }
+
+    #[test]
+    fn glyph_positions_sit_inside_the_line() {
+        let font = a_font();
+        let shaped = shape_text(&font, "Hello", 40.0).expect("shapes");
+        assert_eq!(shaped.glyphs.len(), 5);
+        for glyph in &shaped.glyphs {
+            assert!(
+                glyph.x >= 0.0 && glyph.x < shaped.width,
+                "glyph at x={} outside 0..{}",
+                glyph.x,
+                shaped.width
+            );
+        }
+    }
+
+    #[test]
+    fn advance_scales_with_the_requested_size() {
+        let font = a_font();
+        let small = shape_text(&font, "Wiggle", 20.0).unwrap();
+        let big = shape_text(&font, "Wiggle", 80.0).unwrap();
+        let ratio = big.width / small.width;
+        assert!(
+            (ratio - 4.0).abs() < 0.05,
+            "four times the size should be four times as wide, got {ratio}"
+        );
+    }
+
+    #[test]
+    fn shaping_declines_the_cases_it_cannot_do() {
+        let font = a_font();
+        assert!(shape_text(&font, "", 40.0).is_none());
+        assert!(shape_text(&font, "x", 0.0).is_none());
+        assert!(shape_text(b"not a font at all", "x", 40.0).is_none());
+    }
+
+    // -------------------------------------------------------- rasterising
+
+    #[test]
+    fn rasterising_a_letter_puts_ink_in_the_right_box() {
+        let font = a_font();
+        let shaped = shape_text(&font, "A", 100.0).expect("shapes");
+        let mask = rasterize(&font, &shaped, 4).expect("rasterises");
+
+        let (x0, y0, x1, y1) = mask.ink_bounds().expect("the A has ink");
+        let cap_height = (y1 - y0) as f32;
+        assert!(
+            cap_height > 55.0 && cap_height < 90.0,
+            "cap height at 100px should be around 70, got {cap_height}"
+        );
+        let ink_width = (x1 - x0) as f32;
+        assert!(
+            ink_width > 40.0 && ink_width < 100.0,
+            "and the glyph should be roughly square, got {ink_width}"
+        );
+        // Nothing may be clipped by the mask edge. The pad is a margin, not a
+        // guarantee: a glyph whose left side bearing is negative legitimately
+        // reaches into it, which is why this checks the outer edge and not the
+        // pad line.
+        assert!(
+            x0 > 0 && y0 > 0,
+            "ink is clipped at the top-left ({x0},{y0})"
+        );
+        assert!(
+            x1 < mask.width - 1 && y1 < mask.height - 1,
+            "ink is clipped at the bottom-right ({x1},{y1}) of {}x{}",
+            mask.width,
+            mask.height
+        );
+    }
+
+    #[test]
+    fn ink_is_antialiased_rather_than_binary() {
+        let font = a_font();
+        let mask = rasterize(&font, &shape_text(&font, "S", 64.0).unwrap(), 2).unwrap();
+        let partial = mask
+            .coverage
+            .iter()
+            .filter(|c| **c > 8 && **c < 247)
+            .count();
+        assert!(
+            partial > 20,
+            "a curve should have soft edges, only {partial} partial pixels"
+        );
+        assert!(mask.ink_pixels() > partial, "and a solid middle");
+    }
+
+    #[test]
+    fn a_counter_stays_empty() {
+        // Non-zero winding, not even-odd: the hole in an `o` is a contour wound
+        // the other way, and it must stay empty.
+        let font = a_font();
+        let mask = rasterize(&font, &shape_text(&font, "o", 200.0).unwrap(), 2).unwrap();
+        let (x0, y0, x1, y1) = mask.ink_bounds().unwrap();
+        let centre = mask.at((x0 + x1) / 2, (y0 + y1) / 2);
+        assert_eq!(centre, 0, "the middle of an o must be empty");
+    }
+
+    #[test]
+    fn a_wide_word_is_wider_than_it_is_tall() {
+        let font = a_font();
+        let shaped = shape_text(&font, "banana", 64.0).unwrap();
+        let mask = rasterize(&font, &shaped, 2).unwrap();
+        let (x0, y0, x1, y1) = mask.ink_bounds().unwrap();
+        assert!(
+            (x1 - x0) > (y1 - y0) * 2,
+            "six letters at 64px should be much wider than tall"
+        );
+    }
+
+    #[test]
+    fn the_cached_google_font_rasterises_when_it_is_present() {
+        // Skipped unless the font was fetched, so the suite does not depend on
+        // the network or on a previous run.
+        let spec = FontSpec::parse("googlefonts?name=Shippori+Mincho&weight=400");
+        let Some(bytes) = FontStore::with_cache(default_font_dir()).resolve(&spec) else {
+            return;
+        };
+        let shaped = shape_text(&bytes, "日本語", 48.0).expect("shapes");
+        assert_eq!(shaped.glyphs.len(), 3);
+        // A Latin-only subset maps all three to .notdef, which renders as three
+        // identical tofu boxes — ink, but the wrong ink. Distinct non-zero ids
+        // are the difference between "has a font" and "has the glyphs".
+        let ids: Vec<u16> = shaped.glyphs.iter().map(|g| g.id).collect();
+        assert!(
+            ids.iter().all(|id| *id != 0),
+            "kanji fell back to .notdef: {ids:?} — the subset is Latin only"
+        );
+        assert_eq!(
+            ids.len(),
+            ids.iter().collect::<std::collections::HashSet<_>>().len(),
+            "the three kanji should be three different glyphs: {ids:?}"
+        );
+        let mask = rasterize(&bytes, &shaped, 2).expect("rasterises");
+        assert!(mask.ink_pixels() > 100, "kanji have plenty of ink");
+    }
+
     #[test]
     fn reads_a_google_fonts_spec() {
         let spec = FontSpec::parse("googlefonts?name=Shippori+Mincho&weight=400");
@@ -371,13 +582,33 @@ mod tests {
     #[test]
     fn the_css_url_carries_weight_only_when_it_is_not_the_default() {
         let plain = FontSpec::parse("googlefonts?name=Inter&weight=400");
-        assert!(plain.css_url().ends_with("family=Inter"));
+        assert!(
+            plain.css_url().contains("family=Inter&"),
+            "{}",
+            plain.css_url()
+        );
 
         let bold = FontSpec::parse("googlefonts?name=Inter&weight=700");
-        assert!(bold.css_url().ends_with("family=Inter:700"));
+        assert!(bold.css_url().contains("family=Inter:700&"));
 
         let italic = FontSpec::parse("googlefonts?name=Inter&weight=400&italic=true");
-        assert!(italic.css_url().ends_with("family=Inter:400italic"));
+        assert!(italic.css_url().contains("family=Inter:400italic&"));
+    }
+
+    /// The default must not be "latin": that is what silently turns every
+    /// kanji into a tofu box, because Google answers with a 79 KB Latin face.
+    #[test]
+    fn the_css_url_asks_for_every_subset_by_default() {
+        let spec = FontSpec::parse("googlefonts?name=Shippori+Mincho");
+        assert_eq!(spec.subsets, None);
+        assert!(
+            spec.css_url().ends_with("&subset=all"),
+            "{}",
+            spec.css_url()
+        );
+
+        let narrow = FontSpec::parse("googlefonts?name=Inter&subset=latin");
+        assert!(narrow.css_url().ends_with("&subset=latin"));
     }
 
     #[test]

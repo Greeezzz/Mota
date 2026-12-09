@@ -19,7 +19,7 @@ the 315 effect definitions shipped in the app — not estimates. Re-run
 | Pixel effects | 43 of 257 — 7 earlier ones, 24 `blend-*`, 10 colour, 2 UV remaps |
 | Media decode | done — images in-process, video frames through ffmpeg |
 | Backdrop (`comp`) effects | done — 24 `blend-*`, plus `locallyApplied="false"` stack passes |
-| Text | font resolution done; shaping, layout and raster not started — still draws as a box |
+| Text | font resolution, shaping and glyph rasterising done; layout not started — still draws as a box in the player |
 | Export | not started |
 | Editor UI | not started — the window is a player, not an editor |
 
@@ -116,7 +116,7 @@ Cheap wins first, ordered by (value × certainty) / cost.
 
 ### M4 — Text — in progress
 
-Split into four steps, in dependency order. The first is done.
+Split into four steps, in dependency order. Two are done.
 
 1. **Font resolution — done.** A preset does not carry its fonts; it names one,
    as `googlefonts?name=Shippori+Mincho&weight=400`, and expects it to be there.
@@ -126,9 +126,17 @@ Split into four steps, in dependency order. The first is done.
    the same cache — because a renderer that reaches the network on its own is a
    renderer that hangs when the wifi does. A scene whose fonts are missing says
    so at load time, the way missing media already does.
-2. **Shaping.** `rustybuzz` for real shaping: ligatures, kerning, scripts that
-   need reordering. Layout without shaping would look wrong on any non-Latin
-   text, and the presets aimed at this app are full of it.
+2. **Shaping — done.** `rustybuzz` shapes the run (ligatures, kerning, script
+   reordering) and `ttf-parser` supplies outlines, which are flattened and
+   filled with a non-zero winding scanline — non-zero rather than even-odd
+   because a counter inside an `o` is a contour wound the other way. Verified
+   by rendering to ASCII in the terminal (`am-cli text "AV" 48`), where the
+   kerning is visible.
+
+   Found while testing: Google Fonts answers **Latin only** unless a `subset`
+   is named — 79 KB for Shippori Mincho against 3.7 MB for the real face — so
+   every kanji was rasterising as a tofu box. The request now defaults to
+   `subset=all`, and a test fails if the kanji shapes to `.notdef`.
 3. **Layout.** `wrapWidth`, alignment, line height, and the vertical baseline
    the preset's `<location>` actually means.
 4. **Raster into the layer buffer.** Text has to become the *content* of a

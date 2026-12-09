@@ -37,6 +37,10 @@ fn main() -> ExitCode {
             .get(1)
             .map(|p| cmd_package(p))
             .unwrap_or_else(|| Err("missing package path".into())),
+        "text" => args
+            .get(1)
+            .map(|t| cmd_text(t, args.get(2).and_then(|v| v.parse().ok()).unwrap_or(64.0)))
+            .unwrap_or_else(|| Err("missing text".into())),
         "fonts" => match (args.get(1).map(|s| s.as_str()), args.get(2)) {
             (Some("get"), Some(name)) => cmd_fonts_get(name),
             (Some(path), None) => cmd_fonts_check(path),
@@ -66,7 +70,8 @@ fn usage() {
          am-cli sample  <file.xml> <ms>   resolved transform at a moment\n\
          am-cli ease    \"<easing>\"       print curve values\n\
          am-cli fonts   <scene|pkg>      which fonts the preset needs, and which are missing\n\
-         am-cli fonts   get \"<family>\"   download a Google font into the local cache\n"
+         am-cli fonts   get \"<family>\"   download a Google font into the local cache\n\
+         am-cli text    \"<string>\" [size]  shape and rasterise, printed as ASCII\n"
     );
 }
 
@@ -323,9 +328,19 @@ fn cmd_fonts_get(name: &str) -> Result<(), String> {
         return Ok(());
     }
 
-    let css = curl(&["-sL", "-A", "Mozilla/4.0", &spec.css_url()])?;
-    let css = String::from_utf8_lossy(&css).to_string();
-    let url = am_text::ttf_url_from_css(&css, spec.weight).ok_or_else(|| {
+    // Two attempts: `subset=all` is what keeps a CJK preset from rendering in
+    // tofu boxes, but a family that does not accept it would otherwise fail
+    // outright, so the unrestricted request is the fallback.
+    let mut url = None;
+    for request in [spec.css_url(), spec.css_url_unrestricted()] {
+        let css = curl(&["-sL", "-A", "Mozilla/4.0", &request])?;
+        let css = String::from_utf8_lossy(&css).to_string();
+        if let Some(found) = am_text::ttf_url_from_css(&css, spec.weight) {
+            url = Some(found);
+            break;
+        }
+    }
+    let url = url.ok_or_else(|| {
         format!(
             "Google Fonts returned no TrueType file for \"{}\" at weight {}",
             spec.family, spec.weight
@@ -348,6 +363,52 @@ fn cmd_fonts_get(name: &str) -> Result<(), String> {
         "{} {} now resolves from the cache",
         spec.family, spec.weight
     );
+    Ok(())
+}
+
+/// Shapes and rasterises a string, then prints the coverage as ASCII.
+///
+/// This exists because "the tests pass" and "the glyphs look like letters" are
+/// different claims, and the second one is the one that matters. Rendering to a
+/// terminal is the cheapest way to actually look at the output.
+fn cmd_text(text: &str, size: f32) -> Result<(), String> {
+    let store = am_text::FontStore::with_cache(am_text::default_font_dir());
+    let mut tried = Vec::new();
+    let mut font = None;
+    for name in ["Shippori Mincho", "Arial", "Segoe UI", "DejaVu Sans"] {
+        let spec = am_text::FontSpec::parse(name);
+        if let Some(bytes) = store.resolve(&spec) {
+            tried.push(format!("{name} ({} KB)", bytes.len() / 1024));
+            font = Some(bytes);
+            break;
+        }
+    }
+    let font = font.ok_or_else(|| format!("no font available, tried: {tried:?}"))?;
+
+    let shaped =
+        am_text::shape_text(&font, text, size).ok_or_else(|| "could not shape".to_string())?;
+    let mask =
+        am_text::rasterize(&font, &shaped, 2).ok_or_else(|| "could not raster".to_string())?;
+
+    println!(
+        "{text:?}  {size}px  →  {:.1}x{:.1}px, {} glyphs, {} ink px",
+        shaped.width,
+        shaped.height(),
+        shaped.glyphs.len(),
+        mask.ink_pixels()
+    );
+    // Two columns of mask per terminal column, so the aspect ratio is not
+    // grotesquely stretched on a cell grid.
+    const RAMP: [char; 10] = [' ', '.', ':', '-', '=', '+', '*', '#', '%', '@'];
+    for y in (0..mask.height).step_by(2) {
+        let mut line = String::with_capacity(mask.width as usize);
+        for x in 0..mask.width {
+            let c = mask.at(x, y).max(mask.at(x, y + 1));
+            let idx = (c as usize * (RAMP.len() - 1)) / 255;
+            line.push(RAMP[idx]);
+        }
+        println!("{line}");
+    }
     Ok(())
 }
 

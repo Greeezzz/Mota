@@ -6,4 +6,6 @@ license.workspace = true
 
 [dependencies]
 fontdb = "0.23"
+rustybuzz = "0.18"
+ttf-parser = "0.25"
 am-core = { workspace = true }

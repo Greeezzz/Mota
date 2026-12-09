@@ -59,6 +59,11 @@ am-cli fonts testdata/synthetic-preset.xml
 
 The player prints the same list at load time.
 
+Shaping and glyph rasterising work (`am-cli text "AV" 48` prints the result as
+ASCII); the player does not draw text into a layer yet, so it still shows a box.
+The `subset=all` default is deliberate: Google serves a Latin-only face if you
+do not ask for more, which renders CJK as tofu boxes.
+
 ## Rendering
 
 Each frame is composited on the CPU in premultiplied alpha, then handed to GPUI
