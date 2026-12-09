@@ -391,7 +391,8 @@ mod tests {
 
         let mean = |a: [f32; 4]| -> f32 {
             let out = gpu.read(&apply_color(gpu, &input, ColorKind::BrightnessContrast, a));
-            out.data.chunks_exact(4).map(|p| p[0] as f32).sum::<f32>() / (32.0 * 32.0)
+            let pixels = out.data.as_chunks::<4>().0;
+            pixels.iter().map(|p| p[0] as f32).sum::<f32>() / pixels.len() as f32
         };
 
         let up = mean([0.5, 0.0, 0.0, 0.0]);
