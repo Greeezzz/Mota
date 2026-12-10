@@ -739,6 +739,25 @@ fn pixel_effects(layer: &Layer, t: f32, local: bool) -> Vec<PixelEffect> {
                         mask: float("mask", 0.0) > 0.5,
                     }
                 }
+                EffectKind::Pixelate2 => {
+                    let point = |name: &str, d: [f32; 2]| {
+                        effect.prop(name).map(|p| p.as_point_at(t)).unwrap_or(d)
+                    };
+                    PixelEffect::Pixelate2 {
+                        size: float("size", 20.0),
+                        stretch: point("stretch", [1.0, 1.0]),
+                        vignette: float("vignette", 0.0),
+                        angle: float("angle", 0.0),
+                        offset: point("offset", [0.0, 0.0]),
+                        threshold: float("threshold", 0.0),
+                        saturation: float("saturation", 0.0),
+                        screen_space: float("screenSpace", 0.0) > 0.5,
+                    }
+                }
+                EffectKind::PaletteMap => PixelEffect::PaletteMap {
+                    palette: float("palette", 1.0).max(0.0) as u32,
+                    amount: float("alpha", 1.0),
+                },
                 EffectKind::GradientMap => {
                     let colour = |name: &str, d: Color| {
                         effect.prop(name).map(|p| p.as_color_at(t)).unwrap_or(d)

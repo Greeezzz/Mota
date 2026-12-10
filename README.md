@@ -30,7 +30,7 @@ is in [`docs/ROADMAP.md`](docs/ROADMAP.md).
 | Effect parameter catalogue (315 effects, 2862 params) | generated |
 | Headless CLI | done |
 | Group/nested transforms | done, tested |
-| GPU effect renderer (wgpu) | 47 of 257 shader effects, tested |
+| GPU effect renderer (wgpu) | 49 of 257 shader effects, tested |
 | Transform effects (shake2, swing2, oscillate3, scaleassist) | 4 of 25, tested |
 | Backdrop effects | all 24 `blend-*`, plus `locallyApplied="false"` stack passes |
 | Remaining effects | not started |

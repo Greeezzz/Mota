@@ -130,6 +130,8 @@ pub enum EffectKind {
     Sharpen,
     Kaleidoscope,
     Offset,
+    Pixelate2,
+    PaletteMap,
     GradientMap,
     Dissolve,
     DirectionalBlur,
@@ -171,6 +173,8 @@ pub fn classify(effect_id: &str) -> EffectKind {
         "com.alightcreative.effects.dissolve" => EffectKind::Dissolve,
         "com.alightcreative.effects.dblur" => EffectKind::DirectionalBlur,
         "com.alightcreative.effects.zoomblur2" => EffectKind::ZoomBlur,
+        "com.alightcreative.effects.pixelate2" => EffectKind::Pixelate2,
+        "com.alightcreative.effects.palettemap" => EffectKind::PaletteMap,
         _ => EffectKind::Unsupported,
     }
 }
@@ -276,6 +280,22 @@ pub enum PixelEffect {
         offset: [f32; 2],
         feather: f32,
         mask: bool,
+    },
+    Pixelate2 {
+        size: f32,
+        /// Per-axis cell multiplier, as the newer effect stores it.
+        stretch: [f32; 2],
+        vignette: f32,
+        angle: f32,
+        offset: [f32; 2],
+        threshold: f32,
+        saturation: f32,
+        screen_space: bool,
+    },
+    PaletteMap {
+        /// The original's palette selector value.
+        palette: u32,
+        amount: f32,
     },
     GradientMap {
         from: [f32; 3],
@@ -512,6 +532,31 @@ pub fn apply_one(
                 .with_b([center[0], center[1], 0.0, 0.0])
                 .with_color([flag(mirror), 0.0, 0.0, 0.0])
                 .with_layer(layer),
+            comp,
+        ),
+        PixelEffect::Pixelate2 {
+            size,
+            stretch,
+            vignette,
+            angle,
+            offset,
+            threshold,
+            saturation,
+            screen_space,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Pixelate2,
+            ColorParams::new([size, stretch[0], stretch[1], angle])
+                .with_b([offset[0], offset[1], vignette, threshold])
+                .with_color([saturation, 0.0, 0.0, flag(screen_space)]),
+            comp,
+        ),
+        PixelEffect::PaletteMap { palette, amount } => apply_color(
+            gpu,
+            input,
+            ColorKind::PaletteMap,
+            ColorParams::new([palette as f32, amount, 0.0, 0.0]),
             comp,
         ),
         PixelEffect::GradientMap { from, to } => apply_color(

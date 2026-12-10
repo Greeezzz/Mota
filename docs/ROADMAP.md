@@ -104,7 +104,19 @@ Cheap wins first, ordered by (value × certainty) / cost.
   `hueshift`, `colortemperature`, `colorize`, `colortint`, `exposure`,
   `vibrance-saturation`, `rgb-gamma`, `highlight-shadow`, `threshold`,
   `sharpen`, `kaleidoscope`, `offset`, `gradientmap`, `dissolve`, `dblur`,
-  `zoomblur2`. Remaining easy ones: `pixelate2`, `palette-map`.
+  `zoomblur2`, `pixelate2`, `palette-map`. Tier A is done.
+
+  `pixelate2` and the old `pixelate` share one shader body now: they differ only
+  in whether the stretch is a scalar or a point, so the host resolves it and the
+  WGSL has one implementation instead of two that can drift.
+
+  `palette-map` implements the seven built-in retro palettes, transcribed from
+  the original's shader and checked against it by a generator rather than by
+  hand. The four *custom* palettes (6..9) take their colours from properties,
+  and the effect uniform has no room for eight more colours, so those leave the
+  layer untouched. That is a known gap, not a bug: inventing a palette would be
+  a silent wrong answer. Closing it needs a second uniform buffer, which is not
+  worth it until something asks for it.
 
   `dblur` and `zoomblur2` are loops rather than single taps, transcribed with
   the original's own sample count (`clamp(speed, 1.01, 100.01)`), which is why

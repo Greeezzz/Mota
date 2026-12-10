@@ -72,6 +72,11 @@ pub enum ColorKind {
     /// `a`: strength, adaptive switch; `b.xy`: centre in the original's
     /// -500..500 layer units. `zoomblur2`.
     ZoomBlur,
+    /// `a`: size, stretch x/y, angle; `b`: offset x/y, vignette, threshold;
+    /// `color.x`: saturation; `color.w`: screen-space switch. `pixelate2`.
+    Pixelate2,
+    /// `a`: palette index, blend amount. `palette-map`.
+    PaletteMap,
 }
 
 impl ColorKind {
@@ -100,6 +105,8 @@ impl ColorKind {
             ColorKind::Dissolve => 20,
             ColorKind::DirectionalBlur => 21,
             ColorKind::ZoomBlur => 22,
+            ColorKind::Pixelate2 => 23,
+            ColorKind::PaletteMap => 24,
         }
     }
 }
@@ -441,6 +448,56 @@ fn blend(top: vec3<f32>, bot: vec3<f32>, mode: u32) -> vec3<f32> {
     }
 }
 
+/// Shared body of `pixelate` and `pixelate2`. They differ only in how the cell
+/// size is stretched — a scalar along one axis in the old one, a point in the
+/// new — so the caller resolves that into a per-axis multiplier and the rest is
+/// one implementation instead of two that can drift apart.
+fn pixelate_cells(
+    uv: vec2<f32>,
+    size_px: f32,
+    stretch: vec2<f32>,
+    rad: f32,
+    offset: vec2<f32>,
+    vignette: f32,
+    threshold: f32,
+    saturation: f32,
+    screen_space: bool,
+) -> vec4<f32> {
+    let size_vec = vec2<f32>(size_px) * stretch;
+    // `size` is in pixels, so turn it into UV by dividing by the frame.
+    let pixel_size = size_vec / vec2<f32>(textureDimensions(t_input));
+
+    var st = uv;
+    if (!screen_space) {
+        st = st - u.layer_center;
+    }
+    st = rotate(st, rad);
+    st = st - offset / 1000.0;
+
+    // Snap to the centre of the cell this pixel falls in, working in rotated
+    // space so the grid can be angled.
+    var pos = fmod2(st, pixel_size);
+    pos = pos - pixel_size * 0.5;
+    pos = rotate(pos, -rad);
+    pos = pos + pixel_size * 0.5;
+
+    let centre = uv - pos + pixel_size * 0.5;
+    let dist_centre = smoothstep(0.0, 1.0, length((pos / pixel_size) - vec2<f32>(0.5, 0.5)));
+
+    var c = textureSampleLevel(t_input, samp, centre, 0.0);
+    let tclamp = step(threshold, c.a);
+    if (c.a > 0.0 && saturation > 0.0) {
+        c = c / (c.a / max(c.a, saturation));
+    }
+    c = c * tclamp;
+
+    // The optional per-cell vignette: cubes the colour towards the cell edge,
+    // the original's way of faking a gap between blocks.
+    let cubed = min(c.rgb * c.rgb * c.rgb, vec3<f32>(0.9, 0.9, 0.9));
+    let fade = step(1.5, size_px) * vignette * dist_centre;
+    return mix(c, vec4<f32>(cubed, c.a * c.a * c.a), fade);
+}
+
 @fragment
 fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     let mid = textureSampleLevel(t_input, samp, v.uv, 0.0);
@@ -526,50 +583,18 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
             return mix(mid, dark, p * u.a.w);
         }
         case 5u: {
-            var size_vec = vec2<f32>(u.a.x, u.a.x);
+            // The old effect stretches one axis by a scalar; resolve it into the
+            // multiplier the shared body takes.
+            var stretch = vec2<f32>(1.0, 1.0);
             if (u.a.y > 0.0) {
-                size_vec.x *= 1.0 + (u.a.y / 5.0);
+                stretch.x = 1.0 + (u.a.y / 5.0);
             } else if (u.a.y < 0.0) {
-                size_vec.y *= 1.0 - (u.a.y / 5.0);
+                stretch.y = 1.0 - (u.a.y / 5.0);
             }
-
-            // `size` is in pixels, so turn it into UV by dividing by the frame.
-            let pixel_size = size_vec / vec2<f32>(textureDimensions(t_input));
-            let rad = u.a.w * 0.0174533;
-
-            var st = v.uv;
-            if (u.color.w <= 0.5) {
-                st -= u.layer_center;
-            }
-            st = rotate(st, rad);
-            st -= u.b.xy / 1000.0;
-
-            // Snap to the centre of the cell this pixel falls in, working in
-            // rotated space so the grid can be angled.
-            var pos_in_pixel = fmod2(st, pixel_size);
-            pos_in_pixel -= pixel_size / 2.0;
-            pos_in_pixel = rotate(pos_in_pixel, -rad);
-            pos_in_pixel += pixel_size / 2.0;
-
-            let pixel_center = v.uv - pos_in_pixel + pixel_size / 2.0;
-            let dist_center = smoothstep(
-                0.0,
-                1.0,
-                length((pos_in_pixel / pixel_size) - vec2<f32>(0.5, 0.5)),
+            return pixelate_cells(
+                v.uv, u.a.x, stretch, u.a.w * 0.0174533, u.b.xy,
+                u.a.z, u.b.z, u.b.w, u.color.w > 0.5,
             );
-
-            var c = textureSampleLevel(t_input, samp, pixel_center, 0.0);
-            let tclamp = step(u.b.z, c.a);
-            if (c.a > 0.0 && u.b.w > 0.0) {
-                c = c / (c.a / max(c.a, u.b.w));
-            }
-            c = c * tclamp;
-
-            // The optional per-cell vignette: cubes the colour towards the cell
-            // edge, the original's way of faking a gap between blocks.
-            let cubed = min(c.rgb * c.rgb * c.rgb, vec3<f32>(0.9, 0.9, 0.9));
-            let fade = step(1.5, u.a.x) * u.a.z * dist_center;
-            return mix(c, vec4<f32>(cubed, c.a * c.a * c.a), fade);
         }
         case 6u: {
             let comp = textureSampleLevel(t_comp, samp, v.uv, 0.0);
@@ -838,6 +863,111 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
                 acc += textureSampleLevel(t_input, samp, v.uv - vnorm * f, 0.0);
             }
             return acc / f32(n);
+        }
+        case 23u: {                                                      // pixelate2
+            return pixelate_cells(
+                v.uv, u.a.x, u.a.yz, u.a.w * 0.0174533, u.b.xy,
+                u.b.z, u.b.w, u.color.x, u.color.w > 0.5,
+            );
+        }
+        case 24u: {                                                      // palette-map
+            let palette = i32(u.a.x + 0.5);
+            let a = mid.a;
+            // Undo the premultiply, so the nearest-colour distance is measured
+            // on the colour rather than on colour-times-coverage.
+            let rgb = mid.rgb / max(0.0001, a);
+
+            var c: array<vec3<f32>, 16>;
+            var n = 0;
+    if (palette == 0) {
+        c[0] = vec3<f32>(0.000, 0.000, 0.000);
+        c[1] = vec3<f32>(0.333, 1.000, 0.333);
+        c[2] = vec3<f32>(1.000, 0.333, 0.333);
+        c[3] = vec3<f32>(1.000, 1.000, 0.333);
+        n = 4;
+    } else if (palette == 1) {
+        c[0] = vec3<f32>(0.000, 0.000, 0.000);
+        c[1] = vec3<f32>(0.333, 1.000, 1.000);
+        c[2] = vec3<f32>(1.000, 0.333, 1.000);
+        c[3] = vec3<f32>(1.000, 1.000, 1.000);
+        n = 4;
+    } else if (palette == 10) {
+        c[0] = vec3<f32>(0.333, 0.333, 1.000);
+        c[1] = vec3<f32>(0.333, 1.000, 1.000);
+        c[2] = vec3<f32>(1.000, 0.333, 1.000);
+        c[3] = vec3<f32>(1.000, 1.000, 1.000);
+        n = 4;
+    } else if (palette == 2) {
+        c[0] = vec3<f32>(0.000, 0.000, 0.000);
+        c[1] = vec3<f32>(0.000, 0.000, 0.667);
+        c[2] = vec3<f32>(0.000, 0.667, 0.000);
+        c[3] = vec3<f32>(0.000, 0.667, 0.667);
+        c[4] = vec3<f32>(0.667, 0.000, 0.000);
+        c[5] = vec3<f32>(0.667, 0.000, 0.667);
+        c[6] = vec3<f32>(0.667, 0.333, 0.000);
+        c[7] = vec3<f32>(0.667, 0.667, 0.667);
+        c[8] = vec3<f32>(0.333, 0.333, 0.333);
+        c[9] = vec3<f32>(0.333, 0.333, 1.000);
+        c[10] = vec3<f32>(0.333, 1.000, 0.333);
+        c[11] = vec3<f32>(0.333, 1.000, 1.000);
+        c[12] = vec3<f32>(1.000, 0.333, 0.333);
+        c[13] = vec3<f32>(1.000, 0.333, 1.000);
+        c[14] = vec3<f32>(1.000, 1.000, 0.333);
+        c[15] = vec3<f32>(1.000, 1.000, 1.000);
+        n = 16;
+    } else if (palette == 3) {
+        c[0] = vec3<f32>(0.000, 0.000, 0.000);
+        c[1] = vec3<f32>(0.000, 0.000, 0.667);
+        c[2] = vec3<f32>(0.000, 0.667, 0.000);
+        c[3] = vec3<f32>(0.333, 0.667, 1.000);
+        c[4] = vec3<f32>(0.667, 0.000, 0.000);
+        c[5] = vec3<f32>(0.667, 0.000, 0.667);
+        c[6] = vec3<f32>(0.333, 0.667, 0.000);
+        c[7] = vec3<f32>(0.667, 0.667, 0.667);
+        c[8] = vec3<f32>(0.333, 0.333, 0.333);
+        c[9] = vec3<f32>(0.333, 0.333, 1.000);
+        c[10] = vec3<f32>(0.333, 1.000, 0.333);
+        c[11] = vec3<f32>(0.333, 1.000, 1.000);
+        c[12] = vec3<f32>(1.000, 0.333, 0.333);
+        c[13] = vec3<f32>(1.000, 0.333, 1.000);
+        c[14] = vec3<f32>(1.000, 1.000, 0.333);
+        c[15] = vec3<f32>(1.000, 1.000, 1.000);
+        n = 16;
+    } else if (palette == 4) {
+        c[0] = vec3<f32>(0.000, 0.000, 0.000);
+        c[1] = vec3<f32>(0.333, 0.333, 1.000);
+        c[2] = vec3<f32>(0.333, 1.000, 0.333);
+        c[3] = vec3<f32>(0.333, 1.000, 1.000);
+        c[4] = vec3<f32>(1.000, 0.333, 0.333);
+        c[5] = vec3<f32>(1.000, 0.333, 1.000);
+        c[6] = vec3<f32>(1.000, 1.000, 0.333);
+        c[7] = vec3<f32>(1.000, 1.000, 1.000);
+        n = 8;
+    } else if (palette == 5) {
+        c[0] = vec3<f32>(0.000, 0.000, 0.000);
+        c[1] = vec3<f32>(0.333, 0.333, 0.333);
+        c[2] = vec3<f32>(0.667, 0.667, 0.667);
+        c[3] = vec3<f32>(1.000, 1.000, 1.000);
+        n = 4;
+    }
+
+            // The custom palettes carry their colours in properties, which this
+            // uniform has no room for. Leaving the layer alone is honest;
+            // substituting a different palette would be a silent lie.
+            if (n == 0) {
+                return mid;
+            }
+
+            var best = c[0];
+            var best_dist = 100.0;
+            for (var i = 0; i < n; i = i + 1) {
+                let d = length(c[i] - rgb);
+                if (d < best_dist) {
+                    best_dist = d;
+                    best = c[i];
+                }
+            }
+            return mix(mid, vec4<f32>(best, 1.0) * a, clamp(u.a.y, 0.0, 1.0));
         }
         default: {
             return mid;
@@ -1167,6 +1297,99 @@ mod tests {
             changed > 4,
             "away from the centre it must smear, got {changed}"
         );
+    }
+
+    /// `pixelate2` takes its stretch per axis, so a cell three times wider than
+    /// it is tall must show three times fewer steps across a diagonal ramp than
+    /// down it.
+    #[test]
+    fn pixelate2_stretches_each_axis_on_its_own() {
+        let gpu = gpu();
+        let n = 120;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = ((x + y) * 255 / (2 * (n - 1))) as u8;
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::Pixelate2,
+            ColorParams::new([20.0, 3.0, 1.0, 0.0])
+                .with_b([0.0, 0.0, 0.0, 0.0])
+                .with_color([0.0, 0.0, 0.0, 0.0]),
+            None,
+        ));
+
+        let steps = |values: Vec<u8>| values.windows(2).filter(|w| w[0] != w[1]).count();
+        let across = steps((0..n).map(|x| out.get(x, 60)[0]).collect());
+        let down = steps((0..n).map(|y| out.get(60, y)[0]).collect());
+        assert!(
+            down >= across * 2,
+            "a 3x-wide cell means fewer steps across: {across} across, {down} down"
+        );
+    }
+
+    /// Palette 5 is four greys at 0, 85, 170 and 255, so every output value has
+    /// to be one of those — and a mid-grey has to land on the nearest of them.
+    #[test]
+    fn palettemap_snaps_to_the_nearest_palette_colour() {
+        let gpu = gpu();
+        let src = Frame::filled(32, 32, [100, 100, 100, 255]);
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::PaletteMap,
+            ColorParams::new([5.0, 1.0, 0.0, 0.0]),
+            None,
+        ));
+        assert_eq!(out.get(16, 16)[0], 85, "100 is nearest to the 0.333 grey");
+
+        // Every level of a ramp must snap to one of the four.
+        let mut ramp = Frame::new(256, 4);
+        for x in 0..256 {
+            let v = x as u8;
+            for y in 0..4 {
+                ramp.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let ramp_in = gpu.upload(&ramp);
+        let snapped = gpu.read(&apply_color(
+            gpu,
+            &ramp_in,
+            ColorKind::PaletteMap,
+            ColorParams::new([5.0, 1.0, 0.0, 0.0]),
+            None,
+        ));
+        let values: std::collections::BTreeSet<u8> =
+            (0..256).map(|x| snapped.get(x, 2)[0]).collect();
+        assert_eq!(
+            values.into_iter().collect::<Vec<_>>(),
+            vec![0, 85, 170, 255],
+            "a full ramp must collapse onto the palette"
+        );
+    }
+
+    /// The custom palettes (6..9) keep their colours in properties, not in the
+    /// shader. Without room in the uniform the effect leaves the layer alone —
+    /// a different palette would be a silent wrong answer.
+    #[test]
+    fn palettemap_leaves_custom_palettes_untouched() {
+        let gpu = gpu();
+        let src = Frame::filled(16, 16, [12, 200, 90, 255]);
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::PaletteMap,
+            ColorParams::new([6.0, 1.0, 0.0, 0.0]),
+            None,
+        ));
+        assert_eq!(out.get(8, 8), [12, 200, 90, 255]);
     }
 
     #[test]
