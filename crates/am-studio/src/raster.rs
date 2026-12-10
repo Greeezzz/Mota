@@ -484,15 +484,19 @@ fn draw_one(
     }
 
     let half = [ctx.canvas_w as f32 / 2.0, ctx.canvas_h as f32 / 2.0];
-    // Layer-local to canvas pixels: the transform's scene units, then the
-    // preview's own scale and centring.
-    let to_canvas = |p: [f32; 2]| {
-        let [sx, sy] = matrix.apply(p);
-        [
-            half[0] + (sx - ctx.scene_center[0]) * ctx.scale,
-            half[1] + (sy - ctx.scene_center[1]) * ctx.scale,
-        ]
-    };
+    // Layer-local to canvas pixels as one matrix — the transform's scene units,
+    // then the preview's own scale and centring. It has to be a matrix and not
+    // just a mapping for the polygon: the picture is sampled by inverting it,
+    // and inverting the *unscaled* transform is only right at 1:1. At a
+    // 720-pixel preview that mistake drew every photo about a third of its
+    // size, which reads as a washed-out frame, not as a geometry bug.
+    let canvas_mat = Mat::translate([
+        half[0] - ctx.scene_center[0] * ctx.scale,
+        half[1] - ctx.scene_center[1] * ctx.scale,
+    ])
+    .mul(Mat::scale([ctx.scale, ctx.scale]))
+    .mul(matrix);
+    let to_canvas = |p: [f32; 2]| canvas_mat.apply(p);
     let points: Vec<[f32; 2]> = poly.iter().map(|p| to_canvas(*p)).collect();
 
     let chain = pixel_effects(layer, t, true);
@@ -503,10 +507,10 @@ fn draw_one(
             // so rotation and scale carry the texture with them. A text mask
             // arrives white and gets the layer's fill colour here, which is why
             // one cached mask serves every colour.
-            draw_image(frame, &points, bounds, matrix, image, tint, opacity);
+            draw_image(frame, &points, bounds, canvas_mat, image, tint, opacity);
         }
         (None, Some(color)) => match gradient {
-            Some(grad) => draw_gradient(frame, &points, bounds, matrix, grad, opacity),
+            Some(grad) => draw_gradient(frame, &points, bounds, canvas_mat, grad, opacity),
             None => fill_polygon(frame, &points, color, opacity),
         },
         (None, None) => {}
