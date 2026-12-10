@@ -13,7 +13,7 @@ the 315 effect definitions shipped in the app — not estimates. Re-run
 | Scene XML import | done — keyframed transforms, groups, text, media refs, effects |
 | `.alight` package import | done — unzips, `manifest.txt` pairs hashes with file names, media found by hash or by name |
 | Easing | done — the app's own 9 curves, including its bezier solver |
-| Timeline semantics | done — keyframe `t` is seconds on the layer's clock, ms/fps handling |
+| Timeline semantics | done — keyframe `t` is a fraction of the layer's window, ms/fps handling |
 | Player | done — GPUI window, play/pause, frame step |
 | Transform effects | 6 of 25 — `shake2`, `swing2`, `oscillate3`, `scaleassist`, `fade`, `randomdisplace` |
 | Pixel effects | 43 of 257 — 7 earlier ones, 24 `blend-*`, 10 colour, 2 UV remaps |

@@ -308,11 +308,29 @@ impl Layer {
     /// to the last value and the layer would stand still, which is what a
     /// 15-second preset full of keyframes looked like: one static frame.
     /// Returns `None` when the layer is not visible at that instant.
+    /// Position inside this layer's window, as a **fraction** 0.0 ..= 1.0.
+    ///
+    /// A keyframe's `t` is a fraction of the layer's own window, not seconds.
+    /// The sample preset animates a 6.565 s photograph with keyframes at
+    /// 0.334 .. 0.999; in the app's own render of it the fade-in finishes at
+    /// about 1 s and the zoom runs from about 2.2 s to 4.2 s, which is exactly
+    /// those fractions of 6.565 s. Read as seconds, the whole move happened
+    /// inside the first second and the picture then sat still for five.
     pub fn local_time(&self, scene_ms: f64) -> Option<f32> {
         if scene_ms < self.start_time as f64 || scene_ms > self.end_time as f64 {
             return None;
         }
-        Some(((scene_ms - self.start_time as f64) / 1000.0) as f32)
+        let window = (self.end_time - self.start_time) as f32;
+        if window <= 0.0 {
+            return Some(0.0);
+        }
+        Some((((scene_ms - self.start_time as f64) as f32) / window).clamp(0.0, 1.0))
+    }
+
+    /// Seconds since this layer started, for the effect scripts that count in
+    /// seconds (`fade`'s `inTime`, `swing2`'s phase).
+    pub fn local_seconds(&self, scene_ms: f64) -> f64 {
+        ((scene_ms - self.start_time as f64) / 1000.0).max(0.0)
     }
 
     /// Walks this layer and all descendants.
@@ -435,16 +453,16 @@ mod tests {
     }
 
     #[test]
-    fn local_time_is_seconds_since_the_layer_started() {
+    fn local_time_is_a_fraction_of_the_layer_window() {
         let l = layer(2000, 4000);
         assert_eq!(l.local_time(1500.0), None);
         assert_eq!(l.local_time(2000.0), Some(0.0));
-        assert_eq!(l.local_time(3000.0), Some(1.0));
-        assert_eq!(l.local_time(4000.0), Some(2.0));
+        assert_eq!(l.local_time(3000.0), Some(0.5));
+        assert_eq!(l.local_time(4000.0), Some(1.0));
         assert_eq!(l.local_time(4001.0), None);
-        // A layer trimmed shorter than its keyframes still reads those
-        // keyframes: 250 ms in is a quarter second, not a quarter of the window.
-        assert_eq!(layer(0, 250).local_time(250.0), Some(0.25));
+        // A short layer gets the same 0..1, so its keyframes read the same way.
+        assert_eq!(layer(0, 250).local_time(125.0), Some(0.5));
+        assert_eq!(l.local_seconds(3000.0), 1.0);
     }
 
     #[test]

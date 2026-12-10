@@ -75,10 +75,19 @@ Any of these can instead carry `<kf t v e>` children.
 </property>
 ```
 
-* `t` is **seconds on the layer's own clock**, counted from `startTime`, not to
-  the scene. Two layers starting at different times both use `t=0` for their own
-  first frame.
-* `t` may be outside 0..1. Real presets ship `t="-0.090741"` and `t="1.008206"`.
+* `t` is a **fraction of the layer's own window**, counted from `startTime` to
+  `endTime`, not to the scene: `t=0.5` is half way through *that layer*.
+* How this was established, because it costs an afternoon if it is wrong: the
+  sample preset animates a 6.565 s photograph with keyframes at 0.334, 0.633,
+  0.951, 0.999. Rendered by the app, the fade-in lands at about 1 s and the zoom
+  runs from about 2.2 s to 4.2 s — those fractions of 6.565 s. Read as seconds,
+  the same keyframes put the whole move inside the first second and leave the
+  picture still for the next five, which is not what the video does.
+* `t` may be outside 0..1. Real presets ship `t="-0.090741"` and `t="1.008206"`;
+  a value outside the window is held at the nearest keyframe.
+* A layer trimmed to a fraction of the animation therefore plays a *compressed*
+  version of it: the same 0..1 range covers its shorter window. That is what the
+  preset's beat-cut layers do — one long keyframe line, then cut into pieces.
 * Keyframes may be out of order in the file; sort after reading.
 * The easing on a keyframe governs the segment **starting** at that keyframe.
 * A property with `<kf>` children ignores its `value=` attribute.

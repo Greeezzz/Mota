@@ -111,13 +111,16 @@ fn draw_layers(
     parent_opacity: f32,
 ) {
     for (index, layer) in layers.iter().enumerate() {
+        // `t` is a fraction of the layer's window, which is what keyframes are
+        // written in; the effect scripts that count in seconds get seconds.
         let local = layer.local_time(playhead_ms);
         let t = local.unwrap_or(0.0);
+        let seconds = layer.local_seconds(playhead_ms);
 
         // Transform effects act on the layer's own transform before it is drawn,
         // so they have to be applied here rather than as a pixel pass.
         let mut xf = layer.transform.sample(t);
-        let env = am_core::Env::new(t as f64, layer_duration_secs(layer), ctx.fps);
+        let env = am_core::Env::new(seconds, layer_duration_secs(layer), ctx.fps);
         am_core::apply_transform_effects(&layer.effects, &mut xf, &env, t);
 
         let matrix = parent.mul(Mat::from_transform(&xf));
@@ -144,7 +147,7 @@ fn draw_layers(
             .iter()
             .any(|e| matches!(e, am_render::PixelEffect::MotionBlur { .. }))
         {
-            let velocity = transform_velocity(layer, t, ctx.fps);
+            let velocity = transform_velocity(layer, t, ctx.fps, layer_duration_secs(layer) as f32);
             let travel_px = (velocity[0] * ctx.scale).hypot(velocity[1] * ctx.scale);
             let tune = layer
                 .effect("com.alightcreative.effects.motionblur4")
@@ -541,8 +544,10 @@ fn draw_one(
 /// the curves: the keyframes are already interpolated, and a one-frame step is
 /// exactly what the motion blur is meant to cover. At the very start of a layer
 /// there is no previous frame, so the step is taken forwards and negated.
-fn transform_velocity(layer: &Layer, t: f32, fps: f64) -> [f32; 2] {
-    let step = 1.0 / if fps > 0.0 { fps as f32 } else { 30.0 };
+fn transform_velocity(layer: &Layer, t: f32, fps: f64, window_secs: f32) -> [f32; 2] {
+    // `t` is a fraction of the window, so one frame is 1/(fps * window) of it.
+    let fps = if fps > 0.0 { fps as f32 } else { 30.0 };
+    let step = 1.0 / (fps * window_secs.max(1e-3));
     let now = layer.transform.sample(t).location;
     if t >= step {
         let before = layer.transform.sample(t - step).location;
@@ -1305,8 +1310,8 @@ mod tests {
         );
     }
 
-    /// Motion blur is driven by the layer's own travel, so a layer that moves
-    /// 600 scene units per second at 60 fps covers 10 units a frame.
+    /// Motion blur is driven by the layer's own travel. The keyframes here run
+    /// 0 .. 600 over a 2 s window, so 300 units a second, 5 a frame at 60 fps.
     #[test]
     fn velocity_is_the_distance_covered_in_one_frame() {
         const XML: &str = r##"<scene width="100" height="100" totalTime="2000" fps="60">
@@ -1323,15 +1328,15 @@ mod tests {
 </scene>"##;
         let scene = parse_scene(XML).expect("parses");
         let layer = &scene.layers[0];
-        let v = transform_velocity(layer, 0.5, 60.0);
+        let v = transform_velocity(layer, 0.5, 60.0, 2.0);
         assert!(
-            (v[0] - 10.0).abs() < 0.5,
-            "600 units in a second at 60 fps is 10 a frame, got {v:?}"
+            (v[0] - 5.0).abs() < 0.5,
+            "600 units across 2 s at 60 fps is 5 a frame, got {v:?}"
         );
         assert!(v[1].abs() < 1e-6, "no vertical travel here");
         // Before the first frame there is nothing behind, so the step looks
         // forwards instead of reporting zero.
-        let start = transform_velocity(layer, 0.0, 60.0);
+        let start = transform_velocity(layer, 0.0, 60.0, 2.0);
         assert!(
             start[0].abs() > 1.0,
             "a layer at its first frame still moves"

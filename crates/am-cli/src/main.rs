@@ -258,9 +258,10 @@ fn cmd_sample(path: &str, ms: f64) -> Result<(), String> {
         any = true;
         let smp = l.transform.sample(t);
         println!(
-            "  #{:<3} t={:.4}  loc=({:.1},{:.1}) scale=({:.3},{:.3}) rot={:.2}° opacity={:.3}",
+            "  #{:<3} t={:.3} ({:.3}s)  loc=({:.1},{:.1}) scale=({:.3},{:.3}) rot={:.2}° opacity={:.3}",
             l.id,
             t,
+            l.local_seconds(ms),
             smp.location[0],
             smp.location[1],
             smp.scale[0],
