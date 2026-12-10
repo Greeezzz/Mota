@@ -121,7 +121,17 @@ fn draw_layers(
         // so they have to be applied here rather than as a pixel pass.
         let mut xf = layer.transform.sample(t);
         let env = am_core::Env::new(seconds, layer_duration_secs(layer), ctx.fps);
-        am_core::apply_transform_effects(&layer.effects, &mut xf, &env, t);
+        // Transform effects move the layer before it is drawn, so they need the
+        // same debug switch the pixel chain has — otherwise "turn this effect
+        // off and see what changes" silently does nothing for `shake2`, `fade`
+        // and friends and reads as "this effect has no effect".
+        let transform_effects: Vec<am_core::scene::Effect> = layer
+            .effects
+            .iter()
+            .filter(|effect| !skipped_for_debug(&effect.id))
+            .cloned()
+            .collect();
+        am_core::apply_transform_effects(&transform_effects, &mut xf, &env, t);
 
         let matrix = parent.mul(Mat::from_transform(&xf));
 
