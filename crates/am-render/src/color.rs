@@ -1010,21 +1010,12 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// Runs `kind` over `input`. `params` carries the effect's scalars, plus the
-/// layer box for the effects that measure from it. `comp` is the composite
-/// below the layer, which only the `blend-*` modes read.
-pub fn apply_color(
-    gpu: &Gpu,
-    input: &Texture,
-    kind: ColorKind,
-    params: ColorParams,
-    comp: Option<&Texture>,
-) -> Texture {
-    let out = gpu.texture(input.width, input.height);
-
-    // ponytail: pipeline rebuilt per call. Effect chains are short and this
-    // runs once per layer per frame at preview resolution; cache it if the
-    // exporter ever turns this into the bottleneck.
+/// Builds the colour-effect pass once per device.
+///
+/// Every colour effect is the same WGSL module switched on a uniform, so one
+/// pipeline serves all of them. Compiling it per pass cost more than the passes
+/// themselves once the exporter started running thousands per second.
+pub(crate) fn build_pipeline(gpu: &Gpu) -> crate::gpu::ColorPipeline {
     let module = gpu
         .device
         .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1079,6 +1070,22 @@ pub fn apply_color(
             cache: None,
             multiview_mask: None,
         });
+    crate::gpu::ColorPipeline { bgl, pipeline }
+}
+
+/// Runs `kind` over `input`. `params` carries the effect's scalars, plus the
+/// layer box for the effects that measure from it. `comp` is the composite
+/// below the layer, which only the `blend-*` modes read.
+pub fn apply_color(
+    gpu: &Gpu,
+    input: &Texture,
+    kind: ColorKind,
+    params: ColorParams,
+    comp: Option<&Texture>,
+) -> Texture {
+    let out = gpu.texture(input.width, input.height);
+    let shared = gpu.color_pipeline();
+    let (bgl, pipeline) = (&shared.bgl, &shared.pipeline);
 
     let sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("color_effect sampler"),

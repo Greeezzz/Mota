@@ -16,6 +16,16 @@ pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub adapter_info: wgpu::AdapterInfo,
+    /// The one pipeline every colour effect renders through. They are all the
+    /// same WGSL module switched on a uniform, so compiling it per pass was
+    /// pure waste — and the exporter runs thousands of passes.
+    color_pipeline: std::sync::Mutex<Option<std::sync::Arc<ColorPipeline>>>,
+}
+
+/// What a colour pass needs, built once per device.
+pub(crate) struct ColorPipeline {
+    pub bgl: wgpu::BindGroupLayout,
+    pub pipeline: wgpu::RenderPipeline,
 }
 
 /// The three bind-group entries every effect pass needs: one uniform block, one
@@ -91,7 +101,22 @@ impl Gpu {
             device,
             queue,
             adapter_info,
+            color_pipeline: std::sync::Mutex::new(None),
         })
+    }
+
+    /// The shared colour-effect pipeline, built on first use.
+    pub(crate) fn color_pipeline(&self) -> std::sync::Arc<ColorPipeline> {
+        let mut slot = match self.color_pipeline.lock() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(pipeline) = slot.as_ref() {
+            return std::sync::Arc::clone(pipeline);
+        }
+        let built = std::sync::Arc::new(crate::color::build_pipeline(self));
+        *slot = Some(std::sync::Arc::clone(&built));
+        built
     }
 
     pub fn texture(&self, width: u32, height: u32) -> Texture {
