@@ -128,6 +128,12 @@ pub struct MediaStore {
     /// Uppercase content hash to the raw bytes from the package.
     bytes: HashMap<String, Vec<u8>>,
     kinds: HashMap<String, Kind>,
+    /// A layer can name media by the file's own name instead of its hash
+    /// (`amproj:27fd0cf2...jpg`), while the package filed the bytes under the
+    /// `<media sig>` hash. This maps the first to the second. Keys are
+    /// lowercased full file names — real ones carry dots and underscores
+    /// (`ssstik.io_1794731001301.mp4`), so they cannot be split like a stem.
+    names: HashMap<String, String>,
     cache: Mutex<Cache>,
 }
 
@@ -158,8 +164,25 @@ impl MediaStore {
         self.bytes.is_empty()
     }
 
+    /// Points `name` (a file name as a layer's URI spells it) at the file
+    /// already inserted under `key`.
+    pub fn alias(&mut self, name: &str, key: &str) {
+        self.names.insert(name.to_lowercase(), key.to_uppercase());
+    }
+
+    /// The hash a URI resolves to: by file name when the scene wrote one, by
+    /// content hash otherwise.
+    fn key_of(&self, uri: &str) -> Option<String> {
+        if let Some((_, name)) = uri.rsplit_once(':') {
+            if let Some(key) = self.names.get(&name.to_lowercase()) {
+                return Some(key.clone());
+            }
+        }
+        hash_of(uri)
+    }
+
     pub fn kind_of(&self, uri: &str) -> Option<bool> {
-        let key = hash_of(uri)?;
+        let key = self.key_of(uri)?;
         match self.kinds.get(&key) {
             Some(Kind::Video) => Some(true),
             Some(_) => Some(false),
@@ -172,7 +195,7 @@ impl MediaStore {
     /// also caches the failure, so a broken file costs one attempt, not one per
     /// frame.
     pub fn image(&self, uri: &str) -> Option<Arc<Image>> {
-        let key = hash_of(uri)?;
+        let key = self.key_of(uri)?;
         if self.kinds.get(&key) == Some(&Kind::Video) {
             return None;
         }
@@ -199,7 +222,7 @@ impl MediaStore {
     /// span returns the same picture from the cache instead of starting ffmpeg
     /// again.
     pub fn video_frame(&self, uri: &str, time_s: f64) -> Option<Arc<Image>> {
-        let key = hash_of(uri)?;
+        let key = self.key_of(uri)?;
         let info = self.video_info(&key)?;
         let index = (time_s.max(0.0) * info.fps).round() as i64;
         let cache_key = (key.clone(), index);
@@ -242,6 +265,8 @@ fn hash_of(uri: &str) -> Option<String> {
     let rest = uri
         .strip_prefix("am-internal:///")
         .or_else(|| uri.rsplit('/').next())?;
+    // `am:9B1F....mp4` and `amproj:name.jpg` carry a scheme before the stem.
+    let rest = rest.rsplit_once(':').map_or(rest, |(_, after)| after);
     let stem = rest.split('.').next()?;
     if stem.is_empty() {
         None
@@ -439,6 +464,43 @@ mod tests {
         let store = MediaStore::new();
         assert!(store.image("am-internal:///NOPE.png").is_none());
         assert!(store.video_frame("am-internal:///NOPE.mp4", 0.0).is_none());
+    }
+
+    /// A share can name media by the file's original name while the package
+    /// filed it under the content hash, so the store has to know both. The name
+    /// carries dots (`ssstik.io_1794731001301.mp4`), which is why it is matched
+    /// whole rather than split at the first dot like a hash stem.
+    #[test]
+    fn a_file_name_finds_the_bytes_filed_under_its_hash() {
+        let mut png = Vec::new();
+        {
+            let buffer = image::RgbaImage::from_raw(3, 2, [10u8, 20, 30, 255].repeat(6)).unwrap();
+            image::DynamicImage::ImageRgba8(buffer)
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+        }
+        let mut store = MediaStore::new();
+        store.insert(
+            "07429E1980B73610286577156E9425F8E6DDE4C1",
+            Some("image/png"),
+            png,
+        );
+        store.alias(
+            "ssstik.io_1794731001301.png",
+            "07429E1980B73610286577156E9425F8E6DDE4C1",
+        );
+        assert_eq!(
+            store.kind_of("amproj:ssstik.io_1794731001301.png"),
+            Some(false)
+        );
+        let img = store
+            .image("amproj:ssstik.io_1794731001301.png")
+            .expect("decodes through the alias");
+        assert_eq!((img.width, img.height), (3, 2));
+        // And the hash still works on its own.
+        assert!(store
+            .image("am:07429E1980B73610286577156E9425F8E6DDE4C1.png")
+            .is_some());
     }
 
     #[test]

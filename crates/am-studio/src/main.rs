@@ -71,6 +71,11 @@ fn media_store_for(pkg: &am_import::Package) -> MediaStore {
         };
         if let Some(bytes) = pkg.media.get(&hash.to_uppercase()) {
             media.insert(hash, reference.mime.as_deref(), bytes.clone());
+            // Layers name media either by hash or by the file's own name; both
+            // have to reach the same bytes.
+            if let Some((_, name)) = reference.uri.rsplit_once(':') {
+                media.alias(name, hash);
+            }
         }
     }
     media

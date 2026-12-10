@@ -51,6 +51,8 @@ pub fn open_package_bytes(bytes: &[u8]) -> Result<Package, ImportError> {
     let mut entries = Vec::new();
     let mut scene_xml: Option<(String, String)> = None;
     let mut media: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut by_name: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut manifest: Option<String> = None;
 
     for i in 0..zip.len() {
         let mut file = zip
@@ -73,6 +75,13 @@ pub fn open_package_bytes(bytes: &[u8]) -> Result<Package, ImportError> {
             continue;
         }
 
+        // The manifest maps hashes to file names; kept until every entry has
+        // been seen, because the entries can arrive in any order.
+        if name.ends_with("manifest.txt") {
+            manifest = Some(String::from_utf8_lossy(&buf).to_string());
+            continue;
+        }
+
         if name.ends_with(".xml") && scene_xml.is_none() {
             let text = String::from_utf8_lossy(&buf).to_string();
             if text.contains("<scene") {
@@ -82,9 +91,22 @@ pub fn open_package_bytes(bytes: &[u8]) -> Result<Package, ImportError> {
         }
 
         // Media: keyed by the uppercase hex hash in the filename, which is what
-        // `<media sig="...">` refers to.
+        // `<media sig="...">` refers to. Every file is also kept by name,
+        // because a file whose stem looks like a hash can still be filed under
+        // a different one — a JPEG named after its own id but bound to another
+        // `<media>` entry — and `manifest.txt` is the authority on that.
+        by_name.insert(name.clone(), buf.clone());
         if let Some(stem) = media_key(&name) {
             media.insert(stem, buf);
+        }
+    }
+
+    // `manifest.txt` maps a content hash to the name the file happens to have.
+    // Sharing renames files (`ssstik.io_...mp4`, `IMG_2026...webp`), so without
+    // this the media is on disk and still reported missing.
+    for (hash, name) in manifest_pairs(manifest.as_deref().unwrap_or_default()) {
+        if let Some(buf) = by_name.remove(&name) {
+            media.insert(hash, buf);
         }
     }
 
@@ -130,6 +152,25 @@ fn media_key(name: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Reads `manifest.txt`, one `HASH:file name` per line.
+///
+/// Lines that do not have both halves are skipped: a share can carry text the
+/// packer added for itself, and a wrong pairing would file media under a hash
+/// that no layer names.
+fn manifest_pairs(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|line| {
+            let (hash, name) = line.trim().split_once(':')?;
+            let (hash, name) = (hash.trim(), name.trim());
+            if hash.len() >= 16 && hash.chars().all(|c| c.is_ascii_hexdigit()) && !name.is_empty() {
+                Some((hash.to_uppercase(), name.to_string()))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -192,6 +233,51 @@ mod tests {
         assert_eq!(pkg.missing.len(), 1);
         assert!(pkg.missing[0].contains("11112222"));
         assert!((pkg.completeness() - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn manifest_names_files_that_did_not_keep_their_hash() {
+        // Sharing renames media: the video keeps its original download name and
+        // the photo a camera name, so neither stem is the hash the scene asks
+        // for. `manifest.txt` is the only place that pairing exists.
+        let zip = build_zip(&[
+            ("scene.xml", SCENE.as_bytes()),
+            (
+                "media/AABBCCDDEEFF00112233445566778899AABBCCDD.png",
+                b"PNG!",
+            ),
+            ("ssstik.io_1794731001301.mp4", b"MP4!"),
+            ("IMG_20261115_161916_821.webp", b"WEBP!"),
+            (
+                "manifest.txt",
+                b"11112222333344445555666677778888:ssstik.io_1794731001301.mp4\n\
+                  1111222233334444555566667777888900:IMG_20261115_161916_821.webp",
+            ),
+        ]);
+        let pkg = open_package_bytes(&zip).unwrap();
+        assert_eq!(
+            pkg.media_for(&pkg.scene.media[1]),
+            Some(&b"MP4!"[..]),
+            "the video is named in the manifest, not by its hash"
+        );
+        assert!(
+            pkg.missing.is_empty(),
+            "nothing is missing: {:?}",
+            pkg.missing
+        );
+    }
+
+    #[test]
+    fn manifest_lines_without_a_hash_are_ignored() {
+        let pairs =
+            manifest_pairs("notes for the packer\n\nABCDEF0123456789ABCDEF0123456789:a.mp4\n");
+        assert_eq!(
+            pairs,
+            vec![(
+                "ABCDEF0123456789ABCDEF0123456789".to_string(),
+                "a.mp4".to_string()
+            )]
+        );
     }
 
     #[test]
