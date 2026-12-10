@@ -77,6 +77,11 @@ pub enum ColorKind {
     Pixelate2,
     /// `a`: palette index, blend amount. `palette-map`.
     PaletteMap,
+    /// `a.xy`: displacement for one frame, in UV; `a.z`: sample count.
+    /// `motionblur4`, position group: averages the frame along the layer's own
+    /// travel, which is why it needs the shader to read its input at
+    /// neighbouring coordinates rather than a scalar of the pixel.
+    MotionBlur,
     /// `a.x`: fill 0..1. `lift`, which copies the backdrop into the layer —
     /// weighted by the layer's own coverage — so a full-canvas rect with
     /// `fill=0` is a pass-through of everything beneath it, and the effects
@@ -113,6 +118,7 @@ impl ColorKind {
             ColorKind::Pixelate2 => 23,
             ColorKind::PaletteMap => 24,
             ColorKind::Lift => 25,
+            ColorKind::MotionBlur => 26,
         }
     }
 }
@@ -975,6 +981,21 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
             }
             return mix(mid, vec4<f32>(best, 1.0) * a, clamp(u.a.y, 0.0, 1.0));
         }
+        case 26u: {                                                      // motionblur4 (position)
+            // The original takes one sample per pixel of travel and averages
+            // across the middle of that span, which is what makes it a smear
+            // rather than a doubled image.
+            let n = i32(clamp(u.a.z, 1.01, 101.0));
+            var acc = mid;
+            for (var i = 1; i < n; i = i + 1) {
+                let f = f32(i) / f32(n - 1) - 0.5;
+                let sc = v.uv + u.a.xy * f;
+                let inside = step(0.0, sc.x) * step(sc.x, 1.0)
+                    * step(0.0, sc.y) * step(sc.y, 1.0);
+                acc += textureSampleLevel(t_input, samp, sc, 0.0) * inside;
+            }
+            return acc / f32(n);
+        }
         case 25u: {                                                      // lift
             // Original: mix(comp * texColor.a, texColor, fill) — the backdrop
             // enters premultiplied by the layer's coverage, so where the layer
@@ -1160,6 +1181,50 @@ mod tests {
     use crate::gpu::test_gpu as gpu;
 
     // ------------------------------------------------------------- tier A #2
+
+    /// `motionblur4` averages across the layer's travel, so a hard edge becomes a
+    /// gradient whose width is the offset — not a doubled image and not nothing.
+    #[test]
+    fn motion_blur_smears_a_hard_edge_along_the_offset() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = if x < n / 2 {
+                    [255, 255, 255, 255]
+                } else {
+                    [0, 0, 0, 255]
+                };
+                src.set(x, y, v);
+            }
+        }
+        let input = gpu.upload(&src);
+
+        let soft = |offset: f32, samples: f32| -> usize {
+            let out = gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::MotionBlur,
+                ColorParams::new([offset, 0.0, samples, 0.0]),
+                None,
+            ));
+            (0..n)
+                .filter(|x| {
+                    let v = out.get(*x, 32)[0];
+                    v > 8 && v < 247
+                })
+                .count()
+        };
+
+        // A single tap must return the input untouched.
+        assert_eq!(soft(0.0, 1.0), 0, "one sample is a pass-through");
+        let smeared = soft(0.25, 16.0);
+        assert!(
+            smeared >= 8,
+            "a quarter-width smear should leave a wide gradient, got {smeared} pixels"
+        );
+    }
 
     /// `lift` at `fill=0` must reproduce the backdrop exactly — that is the
     /// whole point of the effect, and how a preset grades a frame from a layer

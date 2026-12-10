@@ -132,6 +132,10 @@ pub enum EffectKind {
     Offset,
     /// `com.alightcreative.effects.lift` — copies the backdrop in.
     Lift,
+    /// `com.alightcreative.effects.motionblur4` — smears along the layer's own
+    /// travel. `offset_uv` is filled in by the renderer, which is the only place
+    /// that knows the layer's velocity and the canvas size.
+    MotionBlur,
     Pixelate2,
     PaletteMap,
     GradientMap,
@@ -173,6 +177,7 @@ pub fn classify(effect_id: &str) -> EffectKind {
         "com.alightcreative.effects.kaleidoscope" => EffectKind::Kaleidoscope,
         "com.alightcreative.effects.offset" => EffectKind::Offset,
         "com.alightcreative.effects.lift" => EffectKind::Lift,
+        "com.alightcreative.effects.motionblur4" => EffectKind::MotionBlur,
         "com.alightcreative.gradientmap" => EffectKind::GradientMap,
         "com.alightcreative.effects.gradientmap" => EffectKind::GradientMap,
         "com.alightcreative.effects.dissolve" => EffectKind::Dissolve,
@@ -289,6 +294,13 @@ pub enum PixelEffect {
     /// `fill`: 0 keeps only the backdrop, 1 keeps only the layer.
     Lift {
         fill: f32,
+    },
+    /// `offset_uv` is one frame of travel in UV; `samples` is how many taps to
+    /// take across it. A zero offset with one sample is a pass-through, which is
+    /// what a still layer gets.
+    MotionBlur {
+        offset_uv: [f32; 2],
+        samples: f32,
     },
     Pixelate2 {
         size: f32,
@@ -613,6 +625,13 @@ pub fn apply_one(
                 .with_color([flag(mask), 0.0, 0.0, 0.0])
                 .with_layer(layer),
             comp,
+        ),
+        PixelEffect::MotionBlur { offset_uv, samples } => apply_color(
+            gpu,
+            input,
+            ColorKind::MotionBlur,
+            ColorParams::new([offset_uv[0], offset_uv[1], samples, 0.0]),
+            None,
         ),
         PixelEffect::Lift { fill } => apply_color(
             gpu,

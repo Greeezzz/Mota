@@ -108,7 +108,32 @@ fn draw_layers(
         // Non-local effects act on the composite, so they run last. The ones
         // that read the backdrop (`lift`) need the canvas as it was *before*
         // this layer touched it, so it is snapshotted here.
-        let stack = pixel_effects(layer, t, false);
+        let mut stack = pixel_effects(layer, t, false);
+        // Motion blur is the one effect whose parameters are not in the file: it
+        // blurs by how far the layer moved since the previous frame, so the
+        // renderer measures that here and hands it over in UV.
+        if stack
+            .iter()
+            .any(|e| matches!(e, am_render::PixelEffect::MotionBlur { .. }))
+        {
+            let velocity = transform_velocity(layer, t, ctx.fps);
+            let travel_px = (velocity[0] * ctx.scale).hypot(velocity[1] * ctx.scale);
+            let tune = layer
+                .effect("com.alightcreative.effects.motionblur4")
+                .and_then(|e| e.float_at("tune", t))
+                .unwrap_or(1.0);
+            for effect in stack.iter_mut() {
+                if let am_render::PixelEffect::MotionBlur { offset_uv, samples } = effect {
+                    // One tap per pixel of travel, centred on the frame — the
+                    // sample count the original clamps to 1.01 .. 100.01.
+                    *samples = (travel_px * tune).clamp(1.01, 100.01);
+                    *offset_uv = [
+                        velocity[0] * ctx.scale / ctx.canvas_w as f32 * tune,
+                        velocity[1] * ctx.scale / ctx.canvas_h as f32 * tune,
+                    ];
+                }
+            }
+        }
         let backdrop =
             (gpu.is_some() && stack.iter().any(am_render::needs_backdrop)).then(|| canvas.clone());
 
@@ -483,6 +508,24 @@ fn draw_one(
     }
 }
 
+/// How far the layer's position moved in one frame, in scene units.
+///
+/// Measured by sampling the transform one frame back rather than differentiating
+/// the curves: the keyframes are already interpolated, and a one-frame step is
+/// exactly what the motion blur is meant to cover. At the very start of a layer
+/// there is no previous frame, so the step is taken forwards and negated.
+fn transform_velocity(layer: &Layer, t: f32, fps: f64) -> [f32; 2] {
+    let step = 1.0 / if fps > 0.0 { fps as f32 } else { 30.0 };
+    let now = layer.transform.sample(t).location;
+    if t >= step {
+        let before = layer.transform.sample(t - step).location;
+        [now[0] - before[0], now[1] - before[1]]
+    } else {
+        let after = layer.transform.sample(t + step).location;
+        [now[0] - after[0], now[1] - after[1]]
+    }
+}
+
 /// Axis-aligned bounds of a polygon in layer-local coordinates.
 fn bbox(points: &[[f32; 2]]) -> [f32; 4] {
     let mut min = [f32::INFINITY; 2];
@@ -755,6 +798,17 @@ fn pixel_effects(layer: &Layer, t: f32, local: bool) -> Vec<PixelEffect> {
                 EffectKind::Lift => PixelEffect::Lift {
                     fill: float("fill", 0.0),
                 },
+                // `motionblur4` needs the layer's velocity, which only the
+                // renderer knows when it calls back. Placed here so it keeps its
+                // position in the chain; the numbers are filled in afterwards.
+                EffectKind::MotionBlur => {
+                    // A zero tune switches the effect off, the way the original
+                    // short-circuits.
+                    (float("tune", 1.0) > 0.001).then_some(PixelEffect::MotionBlur {
+                        offset_uv: [0.0, 0.0],
+                        samples: 1.0,
+                    })?
+                }
                 EffectKind::Posterize => PixelEffect::Posterize {
                     steps: float("stepCount", 10.0),
                     offset: float("offset", 0.0),
@@ -1199,6 +1253,39 @@ mod tests {
         assert!(
             frame.data.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
             "nothing erased"
+        );
+    }
+
+    /// Motion blur is driven by the layer's own travel, so a layer that moves
+    /// 600 scene units per second at 60 fps covers 10 units a frame.
+    #[test]
+    fn velocity_is_the_distance_covered_in_one_frame() {
+        const XML: &str = r##"<scene width="100" height="100" totalTime="2000" fps="60">
+  <shape id="1" label="mover" startTime="0" endTime="2000" fillType="color" s=".rect">
+    <transform>
+      <location>
+        <kf t="0.0" v="0,0"/>
+        <kf t="1.0" v="600,0"/>
+      </location>
+    </transform>
+    <fillColor value="#FFFFFFFF"/>
+    <property name="size" type="vec2" value="10,10"/>
+  </shape>
+</scene>"##;
+        let scene = parse_scene(XML).expect("parses");
+        let layer = &scene.layers[0];
+        let v = transform_velocity(layer, 0.5, 60.0);
+        assert!(
+            (v[0] - 10.0).abs() < 0.5,
+            "600 units in a second at 60 fps is 10 a frame, got {v:?}"
+        );
+        assert!(v[1].abs() < 1e-6, "no vertical travel here");
+        // Before the first frame there is nothing behind, so the step looks
+        // forwards instead of reporting zero.
+        let start = transform_velocity(layer, 0.0, 60.0);
+        assert!(
+            start[0].abs() > 1.0,
+            "a layer at its first frame still moves"
         );
     }
 

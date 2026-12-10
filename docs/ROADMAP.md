@@ -15,7 +15,7 @@ the 315 effect definitions shipped in the app — not estimates. Re-run
 | Easing | done — the app's own 9 curves, including its bezier solver |
 | Timeline semantics | done — keyframe `t` is seconds on the layer's clock, ms/fps handling |
 | Player | done — GPUI window, play/pause, frame step |
-| Transform effects | 4 of 25 — `shake2`, `swing2`, `oscillate3`, `scaleassist` |
+| Transform effects | 6 of 25 — `shake2`, `swing2`, `oscillate3`, `scaleassist`, `fade`, `randomdisplace` |
 | Pixel effects | 43 of 257 — 7 earlier ones, 24 `blend-*`, 10 colour, 2 UV remaps |
 | Media decode | done — images in-process, video frames through ffmpeg |
 | Backdrop (`comp`) effects | done — 24 `blend-*`, plus `locallyApplied="false"` stack passes |
@@ -23,7 +23,7 @@ the 315 effect definitions shipped in the app — not estimates. Re-run
 | Export | not started |
 | Editor UI | not started — the window is a player, not an editor |
 
-179 tests, `cargo fmt --check` clean.
+185 tests, `cargo fmt --check` clean.
 
 ## The effect catalogue, measured
 
@@ -141,6 +141,18 @@ Cheap wins first, ordered by (value × certainty) / cost.
   placeholder box a fifth of the frame wide. The other built-in shapes
   (`star`, `poly`, `roundrect`, ...) are JavaScript that returns a path; each
   needs its script written out as a native path before it can draw.
+
+- **`motionblur4` — position group only.** The effect ships three shaders —
+  position, scale and rotation — and runs the ones whose velocity is non-zero.
+  Position is done: the renderer measures how far the layer moved in one frame
+  (sampling the transform a frame back, since the curves are already
+  interpolated), converts that to UV, and averages one tap per pixel of travel,
+  clamped to 1.01..100.01 the way the original does. The scale and rotation
+  groups are not implemented, so a layer that only spins or only zooms gets no
+  blur. It is `locallyApplied="false"`, so each of a preset's uses is a
+  full-canvas pass: a preview frame of the 19-use preset costs 2.8-7.3 s at
+  405x720. `ponytail:` one pass per layer, no caching — batch or downscale the
+  taps if the exporter ever needs this at speed.
 
 - **`lift` — done.** `mix(comp * own alpha, own, fill)`: the backdrop enters the
   layer, weighted by the layer's coverage. `fill=0` on a full-canvas rect is a
