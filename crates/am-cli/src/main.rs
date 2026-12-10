@@ -33,6 +33,10 @@ fn main() -> ExitCode {
             usage();
             Err("missing file".into())
         }),
+        "media" => args.get(1).map(|p| cmd_media(p)).unwrap_or_else(|| {
+            usage();
+            Err("missing package".into())
+        }),
         "ease" => args
             .get(1)
             .map(|s| cmd_ease(s))
@@ -84,6 +88,52 @@ fn usage() {
          am-cli fonts   get \"<family>\"   download a Google font into the local cache\n\
          am-cli text    \"<string>\" [size]  shape and rasterise, printed as ASCII\n"
     );
+}
+
+/// What each `<media>` ref actually resolves to, which is the question to ask
+/// when a layer shows a picture that is not the one the XML names.
+fn cmd_media(path: &str) -> Result<(), String> {
+    let pkg = am_import::open_package(path).map_err(|e| format!("{e:?}"))?;
+    println!(
+        "{} entries, {} missing",
+        pkg.entries.len(),
+        pkg.missing.len()
+    );
+    for entry in &pkg.entries {
+        println!("  zip: {entry}");
+    }
+    let mut store = am_media::MediaStore::new();
+    for reference in &pkg.scene.media {
+        if let Some(hash) = reference.content_hash() {
+            if let Some(bytes) = pkg.media.get(&hash.to_uppercase()) {
+                store.insert(hash, reference.mime.as_deref(), bytes.clone());
+                if let Some((_, name)) = reference.uri.rsplit_once(':') {
+                    store.alias(name, hash);
+                }
+            }
+        }
+    }
+    for reference in &pkg.scene.media {
+        let sig = reference.content_hash().map(|h| h.to_uppercase());
+        let hit = sig.as_ref().and_then(|h| pkg.media.get(h)).map(|b| b.len());
+        match sig {
+            Some(h) => println!(
+                "  {:<40} sig {}  bytes {:?}",
+                reference.uri.chars().take(40).collect::<String>(),
+                &h[..8.min(h.len())],
+                hit
+            ),
+            None => println!("  {:<40} no sig", reference.uri),
+        }
+        // Resolve through the same store the renderer uses, so this reports
+        // what gets drawn rather than what the zip happens to contain.
+        if let Some(image) = store.image(&reference.uri) {
+            println!("      drawn {}x{}", image.width, image.height);
+        } else {
+            println!("      drawn: nothing");
+        }
+    }
+    Ok(())
 }
 
 fn cmd_inspect(path: &str) -> Result<(), String> {

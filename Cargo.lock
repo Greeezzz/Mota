@@ -74,6 +74,7 @@ version = "0.1.0"
 dependencies = [
  "am-core",
  "am-import",
+ "am-media",
  "am-text",
 ]
 
