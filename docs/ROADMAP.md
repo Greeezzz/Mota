@@ -11,9 +11,9 @@ the 315 effect definitions shipped in the app — not estimates. Re-run
 | Piece | State |
 |---|---|
 | Scene XML import | done — keyframed transforms, groups, text, media refs, effects |
-| `.alight` package import | done — unzips, matches `am-internal:///<sha1>` media |
+| `.alight` package import | done — unzips, `manifest.txt` pairs hashes with file names, media found by hash or by name |
 | Easing | done — the app's own 9 curves, including its bezier solver |
-| Timeline semantics | done — layer-local keyframe normalisation, ms/fps handling |
+| Timeline semantics | done — keyframe `t` is seconds on the layer's clock, ms/fps handling |
 | Player | done — GPUI window, play/pause, frame step |
 | Transform effects | 4 of 25 — `shake2`, `swing2`, `oscillate3`, `scaleassist` |
 | Pixel effects | 43 of 257 — 7 earlier ones, 24 `blend-*`, 10 colour, 2 UV remaps |
@@ -23,7 +23,7 @@ the 315 effect definitions shipped in the app — not estimates. Re-run
 | Export | not started |
 | Editor UI | not started — the window is a player, not an editor |
 
-146 tests, `cargo fmt --check` clean.
+179 tests, `cargo fmt --check` clean.
 
 ## The effect catalogue, measured
 
@@ -124,6 +124,31 @@ Cheap wins first, ordered by (value × certainty) / cost.
   keys its noise on the layer's *axis-aligned* size, as the original does, so
   the pattern does not turn with a rotated layer — the one place here where not
   using the oriented box is the faithful choice.
+- **Keyframe time base — corrected.** `t` on a `<kf>` is **seconds since the
+  layer's `startTime`**, not a fraction of `[startTime, endTime]`. The earlier
+  reading was wrong, and it stayed invisible until a real 15 s preset was
+  loaded: its keyframes, spread over 0..6 s, were clamped to their last value
+  against a 0..1 axis, so every layer stood still and the whole preset rendered
+  as one static frame. A trimmed layer keeps the keyframes it was authored
+  with, which is why `t` routinely runs past `endTime` — a 232 ms layer in that
+  preset carries keyframes out to 6 s, and it is the visible 232 ms that
+  animates.
+
+- **Intrinsic shapes — `.rect`.** Presets rarely carry a `<path>`; they name a
+  built-in shape (`s=".rect"`) and give it `<property name="size">`. That size
+  is a **half-extent**: `rect.xml` builds `[-w,-h] .. [w,h]`, so `540,960`
+  covers a 1080x1920 canvas exactly. Without it every layer drew as a
+  placeholder box a fifth of the frame wide. The other built-in shapes
+  (`star`, `poly`, `roundrect`, ...) are JavaScript that returns a path; each
+  needs its script written out as a native path before it can draw.
+
+- **`lift` — done.** `mix(comp * own alpha, own, fill)`: the backdrop enters the
+  layer, weighted by the layer's coverage. `fill=0` on a full-canvas rect is a
+  pass-through, which is how a preset grades the frame from a layer with no
+  colour of its own. It is a stack effect, so the pass needs the backdrop as it
+  was *before* the layer touched the canvas — a snapshot taken at the top of the
+  layer, not the canvas after drawing.
+
 - **Precompositions — done.** A `<scene>` nested inside an `<embedScene>` is a
   scene of its own: its attributes no longer overwrite the document's (a
   1080x1920 preset whose precomp was 1080x1080 came back as 1080x1080, taking
@@ -254,8 +279,14 @@ commented at the code that causes it.
   the published parameter definitions and observed behaviour. The GLSL in the
   app's assets is read to understand what a slider means, never copied. This is
   what keeps the output distributable.
-- **Resolving `alight.link` share URLs.** The share page exposes only a
-  thumbnail; the package is behind the app's authenticated API. The workflow
-  stays "download the package, open it here".
+- ~~Resolving `alight.link` share URLs.~~ **Solved.** The share page is public
+  and the package is a plain object in the app's storage bucket, with no token:
+  `https://firebasestorage.googleapis.com/v0/b/alight-creative.appspot.com/o/`
+  followed by the share path with each `/` escaped as `%2F`, then
+  `/projectfiles.zip?alt=media`. A share path `am/share/u/<uid>/p/<pid>/` becomes
+  `share%2Fu%2F<uid>%2Fp%2F<pid>%2Fprojectfiles.zip`. The zip holds the scene
+  XML, the media under their original names, and `manifest.txt` mapping each
+  `sha1:file name`. Only the package is fetched — nothing is sent, and the share
+  page itself carries just a thumbnail.
 - **Editing in a format the original app cannot read.** `.alight` round-trips
   are the goal; a private format would strand users.
