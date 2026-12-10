@@ -29,6 +29,10 @@ fn main() -> ExitCode {
             let ms: f64 = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(0.0);
             cmd_sample(&file, ms)
         }
+        "dump" => args.get(1).map(|p| cmd_dump(p)).unwrap_or_else(|| {
+            usage();
+            Err("missing file".into())
+        }),
         "ease" => args
             .get(1)
             .map(|s| cmd_ease(s))
@@ -175,6 +179,74 @@ fn print_scene(s: &Scene) {
             println!("    ... {} more", usage.len() - 12);
         }
     }
+}
+
+/// Every layer, nested ones included, with the keyframe times each animated
+/// property holds.
+///
+/// `sample` only prints the layers on screen at one instant, which answers
+/// "what is drawn" and is useless for "why did it stop moving".
+fn cmd_dump(path: &str) -> Result<(), String> {
+    let s = load(path)?;
+    fn times<T>(p: &am_core::keyframe::Animated<T>) -> Option<String> {
+        match p {
+            am_core::keyframe::Animated::Keyframed(k) if !k.is_empty() => Some(
+                k.iter()
+                    .map(|k| format!("{:.3}", k.time))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ),
+            _ => None,
+        }
+    }
+    fn walk(layers: &[am_core::scene::Layer], depth: usize) {
+        for l in layers {
+            let pad = "  ".repeat(depth);
+            let media = match &l.fill {
+                am_core::scene::Fill::Media { uri } => format!(" media={uri}"),
+                _ => String::new(),
+            };
+            println!(
+                "{pad}#{} '{}' {}..{}ms{}{}{}",
+                l.id,
+                l.label,
+                l.start_time,
+                l.end_time,
+                if l.hidden { " hidden" } else { "" },
+                media,
+                if l.children.is_empty() {
+                    ""
+                } else {
+                    " [group]"
+                }
+            );
+            let t = &l.transform;
+            for (name, span) in [
+                ("location", times(&t.location)),
+                ("scale", times(&t.scale)),
+                ("rotation", times(&t.rotation)),
+                ("opacity", times(&t.opacity)),
+            ] {
+                if let Some(span) = span {
+                    println!("{pad}  {name} kf: {span}");
+                }
+            }
+            for e in &l.effects {
+                for (name, p) in &e.properties {
+                    if let Some(span) = match p {
+                        am_core::scene::PropValue::Float(a) => times(a),
+                        am_core::scene::PropValue::Point(a) => times(a),
+                        _ => None,
+                    } {
+                        println!("{pad}  {}.{name} kf: {span}", short_effect(&e.id));
+                    }
+                }
+            }
+            walk(&l.children, depth + 1);
+        }
+    }
+    walk(&s.layers, 0);
+    Ok(())
 }
 
 fn cmd_sample(path: &str, ms: f64) -> Result<(), String> {
