@@ -105,6 +105,15 @@ Cheap wins first, ordered by (value × certainty) / cost.
   `vibrance-saturation`, `rgb-gamma`, `highlight-shadow`, `threshold`,
   `sharpen`, `kaleidoscope`, `offset`. Remaining easy ones: `gradientmap`,
   `dblur`, `zoomblur2`, `pixelate2`, `dissolve`, `palette-map`.
+- **Gradient fills — done.** `linear`, `radial` and `sweep` sampled per pixel
+  through the layer's inverse transform, so the ramp rotates and scales with
+  the layer instead of staying axis-aligned. `start`/`end` are normalised in
+  the layer's box, which makes a radial gradient elliptical on a non-square
+  layer — that is what the original does, not an accident. A zero-length axis
+  (the handle has not been dragged yet) collapses to a flat fill rather than
+  dividing by zero. Known deviation: a sweep's seam sits at the handle's own
+  angle, and the original exposes no value to check that against.
+
 - **Tier B — one texture, but sampling in radius.** `swirl3`, `pinchbulge`,
   `circularripple`, `chromatic-zoomblur`. Same pattern as `pixelate`: a
   transformed lookup, just a different transform.
@@ -114,9 +123,9 @@ Cheap wins first, ordered by (value × certainty) / cost.
   language runtime, and the payoff is 38 effects that are rarer than the
   shader ones.
 
-### M4 — Text — in progress
+### M4 — Text — done
 
-Split into four steps, in dependency order. Two are done.
+Split into four steps, in dependency order. All four are done.
 
 1. **Font resolution — done.** A preset does not carry its fonts; it names one,
    as `googlefonts?name=Shippori+Mincho&weight=400`, and expects it to be there.
@@ -137,7 +146,7 @@ Split into four steps, in dependency order. Two are done.
    is named — 79 KB for Shippori Mincho against 3.7 MB for the real face — so
    every kanji was rasterising as a tofu box. The request now defaults to
    `subset=all`, and a test fails if the kanji shapes to `.notdef`.
-3. **Rasterising into the layer — done.** The block becomes the layer's
+4. **Rasterising into the layer — done.** The block becomes the layer's
    picture, not an overlay painted afterwards, so the effect chain applies to
    the letters and a blur on a title smears them. The mask is white and takes
    the preset's `fillColor`, so one cached mask serves every colour.

@@ -30,10 +30,12 @@ is in [`docs/ROADMAP.md`](docs/ROADMAP.md).
 | Effect parameter catalogue (315 effects, 2862 params) | generated |
 | Headless CLI | done |
 | Group/nested transforms | done, tested |
-| GPU effect renderer (wgpu) | 7 of 257 shader effects, tested |
+| GPU effect renderer (wgpu) | 43 of 257 shader effects, tested |
 | Transform effects (shake2, swing2, oscillate3, scaleassist) | 4 of 25, tested |
 | Backdrop effects | all 24 `blend-*`, plus `locallyApplied="false"` stack passes |
 | Remaining effects | not started |
+| Gradient fills (linear, radial, sweep) | done, tested |
+| Text (fonts, shaping, layout, drawn into the layer) | done, tested |
 | Media decoding | images in-process, video frames through ffmpeg |
 | Export | not started |
 

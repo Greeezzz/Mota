@@ -6,7 +6,7 @@
 //! visible edge and leaves a dark halo, which is the classic tell of a
 //! compositor that skipped this step.
 
-use am_core::scene::{Fill, Layer, LayerKind, Scene, TextContent};
+use am_core::scene::{Fill, Gradient, GradientKind, Layer, LayerKind, Scene, TextContent};
 use am_core::Color;
 use am_media::{Image, MediaStore};
 use am_render::{classify, EffectKind, Frame, Gpu, LayerBox, PixelEffect};
@@ -280,6 +280,12 @@ fn draw_one(
     } else {
         fill_color(layer, t)
     };
+    // The gradient draws itself rather than a flat colour; `color` stays as the
+    // flat average so the opacity early-out and the alpha still work.
+    let gradient = match &layer.fill {
+        Fill::Gradient(g) if picture.is_none() => Some(g),
+        _ => None,
+    };
     let Some(opacity) = picture
         .as_ref()
         .map(|_| {
@@ -307,16 +313,19 @@ fn draw_one(
         .collect();
 
     let chain = pixel_effects(layer, t, true);
+    let bounds = bbox(&poly);
     let draw = |frame: &mut Frame| match (&picture, color) {
         (Some(image), _) => {
             // The picture is mapped through the layer's own inverse transform,
             // so rotation and scale carry the texture with them. A text mask
             // arrives white and gets the layer's fill colour here, which is why
             // one cached mask serves every colour.
-            let bounds = bbox(&poly);
             draw_image(frame, &points, bounds, matrix, image, tint, opacity);
         }
-        (None, Some(color)) => fill_polygon(frame, &points, color, opacity),
+        (None, Some(color)) => match gradient {
+            Some(grad) => draw_gradient(frame, &points, bounds, matrix, grad, opacity),
+            None => fill_polygon(frame, &points, color, opacity),
+        },
         (None, None) => {}
     };
 
@@ -399,6 +408,85 @@ fn draw_image(
             *c *= alpha;
         }
         px
+    });
+}
+
+/// Fills the polygon with a gradient instead of one colour.
+///
+/// The gradient's `start`/`end` are normalised inside the layer's own box, so
+/// the same inverse transform the picture path uses puts each screen pixel in
+/// gradient space — which is why rotating the layer rotates the gradient with
+/// it, for free, and why the box is the path's bounding box rather than the
+/// canvas.
+fn draw_gradient(
+    frame: &mut Frame,
+    points: &[[f32; 2]],
+    bounds: [f32; 4],
+    matrix: Mat,
+    grad: &Gradient,
+    alpha: f32,
+) {
+    let [x0, y0, x1, y1] = bounds;
+    let (w, h) = (x1 - x0, y1 - y0);
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let inverse = matrix.inverse();
+    let axis = [grad.end[0] - grad.start[0], grad.end[1] - grad.start[1]];
+    let len2 = axis[0] * axis[0] + axis[1] * axis[1];
+    let base_angle = axis[1].atan2(axis[0]);
+    let (c0, c1) = (grad.start_color, grad.end_color);
+
+    fill_polygon_with(frame, points, |sx, sy| {
+        let local = inverse.apply([sx, sy]);
+        let p = [(local[0] - x0) / w, (local[1] - y0) / h];
+        let d = [p[0] - grad.start[0], p[1] - grad.start[1]];
+
+        let t = match grad.kind {
+            GradientKind::Linear => {
+                // Protected against a zero-length axis, which a preset can
+                // legitimately have before the user drags the handle.
+                if len2 <= 1e-9 {
+                    1.0
+                } else {
+                    (d[0] * axis[0] + d[1] * axis[1]) / len2
+                }
+            }
+            GradientKind::Radial => {
+                let r = len2.sqrt();
+                if r <= 1e-9 {
+                    1.0
+                } else {
+                    (d[0] * d[0] + d[1] * d[1]).sqrt() / r
+                }
+            }
+            GradientKind::Sweep => {
+                // Measured from the gradient's own handle so the visible seam
+                // lands where the editor would have put it.
+                let mut a = d[1].atan2(d[0]) - base_angle;
+                while a < 0.0 {
+                    a += std::f32::consts::TAU;
+                }
+                a % std::f32::consts::TAU / std::f32::consts::TAU
+            }
+        };
+
+        let t = if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let a = c0.a + (c1.a - c0.a) * t;
+        let mut px = [
+            c0.r + (c1.r - c0.r) * t,
+            c0.g + (c1.g - c0.g) * t,
+            c0.b + (c1.b - c0.b) * t,
+        ];
+        // Premultiplied, same invariant as every other source.
+        for c in &mut px {
+            *c *= a * alpha;
+        }
+        [px[0], px[1], px[2], a * alpha]
     });
 }
 
@@ -817,13 +905,16 @@ fn fill_color(layer: &Layer, t: f32) -> Option<Color> {
     match &layer.fill {
         Fill::Color(c) => Some(c.sample(t)),
         Fill::Gradient(g) => {
-            // Flat approximation until the gradient shader exists.
-            let f = ((g.start[0] + g.start[1]) * 0.5).clamp(0.0, 1.0);
+            // Only used for the opacity early-out and the alpha: the pixels
+            // themselves come from `draw_gradient`. Averaging is enough for a
+            // yes/no test, and picking the more opaque end keeps a fully
+            // transparent gradient from being drawn.
+            let a = g.start_color.a.max(g.end_color.a);
             Some(Color::rgba(
-                g.start_color.r + (g.end_color.r - g.start_color.r) * f,
-                g.start_color.g + (g.end_color.g - g.start_color.g) * f,
-                g.start_color.b + (g.end_color.b - g.start_color.b) * f,
-                g.start_color.a + (g.end_color.a - g.start_color.a) * f,
+                (g.start_color.r + g.end_color.r) * 0.5,
+                (g.start_color.g + g.end_color.g) * 0.5,
+                (g.start_color.b + g.end_color.b) * 0.5,
+                a,
             ))
         }
         // Media layers have no decoded pixels yet: show a placeholder tint.
@@ -1049,6 +1140,226 @@ mod tests {
         assert!(
             ink_pixels(&frame, bg) > 100,
             "the placeholder box should still be drawn"
+        );
+    }
+
+    // -------------------------------------------------------------- gradient
+
+    /// A square layer filling the middle of the canvas, with a gradient fill.
+    fn gradient_scene(
+        kind: &str,
+        from: &str,
+        to: &str,
+        start: &str,
+        end: &str,
+        rot: f32,
+    ) -> am_core::scene::Scene {
+        let xml = format!(
+            r##"<scene title="g" width="200" height="200" totalTime="1000" fps="30">
+  <shape id="1" label="g" startTime="0" endTime="1000" fillType="gradient">
+    <transform>
+      <location value="100.000000,100.000000"/>
+      <rotation value="{rot}"/>
+      <scale value="1,1"/>
+      <anchor value="0,0"/>
+    </transform>
+    <gradient type="{kind}" startColor="{from}" endColor="{to}" start="{start}" end="{end}"/>
+    <path d="M -90.0 -90.0L 90.0 -90.0L 90.0 90.0L -90.0 90.0Z"/>
+  </shape>
+</scene>"##
+        );
+        am_import::parse_scene(&xml).expect("parses")
+    }
+
+    fn corner(frame: &Frame, x: u32, y: u32) -> [u8; 3] {
+        let p = frame.get(x, y);
+        [p[0], p[1], p[2]]
+    }
+
+    /// The old behaviour painted one flat average colour, so "is it a gradient"
+    /// is exactly this: the left edge and the right edge must differ.
+    #[test]
+    fn a_linear_gradient_varies_across_the_layer() {
+        let scene = gradient_scene(
+            "linear",
+            "#FFFF0000",
+            "#FF0000FF",
+            "0.0,0.5",
+            "1.0,0.5",
+            0.0,
+        );
+        let frame = render_with(&scene, 500.0, None, None);
+
+        let left = corner(&frame, 20, 100);
+        let mid = corner(&frame, 100, 100);
+        let right = corner(&frame, 180, 100);
+
+        assert!(
+            left[0] > 200 && left[2] < 40,
+            "left should be red: {left:?}"
+        );
+        assert!(
+            right[2] > 200 && right[0] < 40,
+            "right should be blue: {right:?}"
+        );
+        assert!(
+            mid[0] > 80 && mid[0] < 200 && mid[2] > 80 && mid[2] < 200,
+            "the middle should be a mix: {mid:?}"
+        );
+    }
+
+    /// Direction comes from `start`/`end`, not from the box: flipping the axis
+    /// has to flip the ramp.
+    #[test]
+    fn a_reversed_gradient_axis_reverses_the_ramp() {
+        let fwd = render_with(
+            &gradient_scene(
+                "linear",
+                "#FFFF0000",
+                "#FF0000FF",
+                "0.0,0.5",
+                "1.0,0.5",
+                0.0,
+            ),
+            500.0,
+            None,
+            None,
+        );
+        let rev = render_with(
+            &gradient_scene(
+                "linear",
+                "#FFFF0000",
+                "#FF0000FF",
+                "1.0,0.5",
+                "0.0,0.5",
+                0.0,
+            ),
+            500.0,
+            None,
+            None,
+        );
+        let y = 100;
+        assert!(corner(&fwd, 20, y)[0] > 200, "fwd left red");
+        assert!(corner(&rev, 20, y)[2] > 200, "rev left blue");
+        assert!(corner(&rev, 180, y)[0] > 200, "rev right red");
+    }
+
+    /// Rotation must carry the gradient, because the sampling runs through the
+    /// layer's inverse transform. Rotating 90 degrees turns a left-to-right
+    /// ramp into a top-to-bottom one.
+    #[test]
+    fn rotation_carries_the_gradient() {
+        let frame = render_with(
+            &gradient_scene(
+                "linear",
+                "#FFFF0000",
+                "#FF0000FF",
+                "0.0,0.5",
+                "1.0,0.5",
+                90.0,
+            ),
+            500.0,
+            None,
+            None,
+        );
+        // 90 degrees clockwise: the low end of the axis now points up.
+        let top = corner(&frame, 100, 20);
+        let bottom = corner(&frame, 100, 180);
+        assert!(
+            top[0] > 150 && bottom[2] > 150,
+            "ramp should run top to bottom, got top {top:?} bottom {bottom:?}"
+        );
+    }
+
+    #[test]
+    fn a_radial_gradient_is_brightest_at_its_centre() {
+        let frame = render_with(
+            &gradient_scene(
+                "radial",
+                "#FFFF0000",
+                "#FF0000FF",
+                "0.5,0.5",
+                "1.0,0.5",
+                0.0,
+            ),
+            500.0,
+            None,
+            None,
+        );
+        let centre = corner(&frame, 100, 100);
+        let edge = corner(&frame, 175, 100);
+        assert!(centre[0] > 200 && centre[2] < 40, "centre red: {centre:?}");
+        assert!(
+            edge[2] > 180 && edge[0] < 80,
+            "edge should be bluer: {edge:?}"
+        );
+    }
+
+    /// A zero-length axis is a real state (the handle has not been dragged yet).
+    /// It must not produce NaN, and the layer must still be painted.
+    #[test]
+    fn a_degenerate_gradient_still_fills_the_shape() {
+        let scene = gradient_scene(
+            "linear",
+            "#FFFF0000",
+            "#FF0000FF",
+            "0.5,0.5",
+            "0.5,0.5",
+            0.0,
+        );
+        let frame = render_with(&scene, 500.0, None, None);
+        let lit = frame
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] > 0)
+            .count();
+        assert!(lit > 5000, "shape should be filled, got {lit} pixels");
+        // With a zero-length axis the ramp collapses, so every covered pixel
+        // must be the same colour. Noise or a half-filled shape here would mean
+        // the division by a zero-length axis leaked through.
+        let bg = [
+            to_u8(scene.bg_color.r),
+            to_u8(scene.bg_color.g),
+            to_u8(scene.bg_color.b),
+        ];
+        let mut colours: Vec<[u8; 4]> = frame
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            // Fully covered pixels only: the edges carry partial coverage and
+            // the backdrop is opaque too, so both would show up as "distinct".
+            .filter(|p| p[3] == 255 && p[0..3] != bg)
+            .collect();
+        colours.sort_unstable();
+        colours.dedup();
+        assert_eq!(
+            colours.len(),
+            1,
+            "a collapsed gradient should be one flat colour, got {} distinct",
+            colours.len()
+        );
+    }
+
+    #[test]
+    fn a_sweep_gradient_wraps_around_its_handle() {
+        let frame = render_with(
+            &gradient_scene("sweep", "#FFFF0000", "#FF0000FF", "0.5,0.5", "1.0,0.5", 0.0),
+            500.0,
+            None,
+            None,
+        );
+        // Opposite sides of the wheel are half a turn apart, so their colours
+        // must differ as much as the two end stops do.
+        let right = corner(&frame, 170, 100);
+        let left = corner(&frame, 30, 100);
+        let sum = |c: [u8; 3]| c.iter().map(|v| *v as i32).sum::<i32>();
+        assert!(
+            (sum(right) - sum(left)).abs() > 80 || (right[0] as i32 - left[0] as i32).abs() > 80,
+            "sweep should differ across the wheel: {right:?} vs {left:?}"
         );
     }
 
