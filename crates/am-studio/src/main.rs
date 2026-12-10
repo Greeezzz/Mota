@@ -48,8 +48,12 @@ fn export_to(source: &std::path::Path, options: &export::Options) -> Result<u32,
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("xml"));
     let (scene, media) = if is_xml {
-        let text = std::fs::read_to_string(source).map_err(|e| format!("{}: {e}", source.display()))?;
-        (parse_scene(&text).map_err(|e| format!("{e:?}"))?, MediaStore::new())
+        let text =
+            std::fs::read_to_string(source).map_err(|e| format!("{}: {e}", source.display()))?;
+        (
+            parse_scene(&text).map_err(|e| format!("{e:?}"))?,
+            MediaStore::new(),
+        )
     } else {
         let pkg = open_package(&source.to_string_lossy()).map_err(|e| format!("{e:?}"))?;
         if !pkg.missing.is_empty() {

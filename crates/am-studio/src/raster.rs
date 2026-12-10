@@ -2312,7 +2312,6 @@ mod tests {
         );
     }
 
-
     /// A layer that is hidden, or whose window has not opened yet, must not
     /// touch the composite. The sample preset puts fifteen `exposure` effects on
     /// layers that are still off screen; running them washed the frame out to
@@ -2354,8 +2353,13 @@ mod tests {
 
         // The same layer, visible, is what proves the effect is otherwise live.
         // Far from the little black square, so only the exposure is measured.
-        let shown = render_with(&parse_scene(&scene("")).expect("parses"), 100.0, Some(gpu()), None)
-            .get(80, 80);
+        let shown = render_with(
+            &parse_scene(&scene("")).expect("parses"),
+            100.0,
+            Some(gpu()),
+            None,
+        )
+        .get(80, 80);
         assert!(
             shown[0] > 200,
             "a visible layer's exposure should brighten the composite, got {}",
