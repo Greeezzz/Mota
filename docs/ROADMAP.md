@@ -124,6 +124,14 @@ Cheap wins first, ordered by (value × certainty) / cost.
   keys its noise on the layer's *axis-aligned* size, as the original does, so
   the pattern does not turn with a rotated layer — the one place here where not
   using the oriented box is the faithful choice.
+- **Precompositions — done.** A `<scene>` nested inside an `<embedScene>` is a
+  scene of its own: its attributes no longer overwrite the document's (a
+  1080x1920 preset whose precomp was 1080x1080 came back as 1080x1080, taking
+  fps, background and duration with it), and its layers belong to it rather than
+  being hoisted into the parent where their coordinates would be read in the
+  wrong space. Rendering draws the precomp into its own picture at its own size
+  and places it with the embedScene layer's transform.
+
 - **Clipping masks — done.** `clippingMask="true"` on an element keeps it only
   where the element below it shows. The mask source is that element rendered on
   its own — its transform, its children, its effects — rather than the composite

@@ -140,6 +140,7 @@ fn draw_layers(
                         &xf,
                         t,
                         time_s,
+                        playhead_ms,
                         parent_opacity,
                         gpu,
                         media,
@@ -155,6 +156,7 @@ fn draw_layers(
                     &xf,
                     t,
                     time_s,
+                    playhead_ms,
                     parent_opacity,
                     gpu,
                     media,
@@ -263,6 +265,62 @@ fn text_picture(text: &TextContent, t: f32) -> Option<std::sync::Arc<Image>> {
     Some(image)
 }
 
+/// Renders a precomposition into a picture.
+///
+/// Not cached: a nested scene can animate, so its pixels change every frame.
+/// The cost is one extra layer pass per frame per precomp, which is the price of
+/// compositing it correctly rather than hoisting its children into the parent
+/// where their transforms would be read in the wrong space.
+fn nested_picture(
+    inner: &Scene,
+    ctx: &Ctx,
+    gpu: Option<&Gpu>,
+    media: Option<&MediaStore>,
+    playhead_ms: f64,
+) -> Option<std::sync::Arc<Image>> {
+    let w = ((inner.width * ctx.scale).round() as u32).max(1);
+    let h = ((inner.height * ctx.scale).round() as u32).max(1);
+    let inner_ctx = Ctx {
+        canvas_w: w,
+        canvas_h: h,
+        scale: ctx.scale,
+        // The precomp's own centre, so its layers land where they were authored.
+        scene_center: [inner.width * 0.5, inner.height * 0.5],
+        fps: if inner.fps > 0.0 {
+            inner.fps as f64
+        } else {
+            ctx.fps
+        },
+    };
+    let mut frame = Frame::filled(
+        w,
+        h,
+        [
+            to_u8(inner.bg_color.r * inner.bg_color.a),
+            to_u8(inner.bg_color.g * inner.bg_color.a),
+            to_u8(inner.bg_color.b * inner.bg_color.a),
+            to_u8(inner.bg_color.a),
+        ],
+    );
+    draw_layers(
+        &mut frame,
+        &inner.layers,
+        &inner_ctx,
+        inner,
+        playhead_ms,
+        gpu,
+        media,
+        Mat::IDENTITY,
+        1.0,
+    );
+    unpremultiply(&mut frame);
+    Some(std::sync::Arc::new(Image {
+        width: w,
+        height: h,
+        rgba: frame.data,
+    }))
+}
+
 /// The text block's outline, centred on the layer's own origin, which is where
 /// the transform's `<location>` points.
 fn text_polygon(image: &Image, ctx: &Ctx) -> Vec<[f32; 2]> {
@@ -285,6 +343,7 @@ fn draw_one(
     xf: &am_core::TransformSample,
     t: f32,
     time_s: f64,
+    playhead_ms: f64,
     parent_opacity: f32,
     gpu: Option<&Gpu>,
     media: Option<&MediaStore>,
@@ -300,6 +359,27 @@ fn draw_one(
     });
     let mut poly = layer_polygon(layer, ctx);
     let mut tint = None;
+    // A precomposition is an entire scene drawn into a picture of its own, then
+    // placed like any other layer content. Its own size decides the box, so a
+    // 1080x1080 precomp inside a 1080x1920 document keeps its shape.
+    if let LayerKind::Nested(inner) = &layer.kind {
+        if let Some(image) = nested_picture(
+            inner,
+            ctx,
+            gpu,
+            media,
+            (playhead_ms - layer.start_time as f64).max(0.0),
+        ) {
+            let half = [image.width as f32 * 0.5, image.height as f32 * 0.5];
+            poly = Some(vec![
+                [-half[0], -half[1]],
+                [half[0], -half[1]],
+                [half[0], half[1]],
+                [-half[0], half[1]],
+            ]);
+            picture = Some(image);
+        }
+    }
     if let LayerKind::Text(text) = &layer.kind {
         if let Some(image) = text_picture(text, t) {
             if let Some(color) = fill_color(layer, t) {
@@ -1644,6 +1724,43 @@ mod tests {
         assert!(
             c[0] > 120 && c[2] > 40 && (c[0] as i32 - c[2] as i32).abs() < 200,
             "grey through red-to-navy should be a mix of the two: {c:?}"
+        );
+    }
+
+    // ------------------------------------------------------- precompositions
+
+    /// A precomposition is drawn into its own picture at its own size, then
+    /// placed by the embedScene layer's transform. Hoisting its children into
+    /// the parent instead would read their coordinates in the wrong space.
+    #[test]
+    fn a_nested_scene_draws_inside_its_own_box() {
+        let scene = am_import::parse_scene(
+            r##"<scene width="200" height="200" totalTime="1000" fps="30">
+  <embedScene id="1" startTime="0" endTime="1000">
+    <transform><location value="100,100"/><scale value="1,1"/><anchor value="0,0"/></transform>
+    <scene width="100" height="100" totalTime="1000" fps="30" bgcolor="#00000000">
+      <shape id="2" startTime="0" endTime="1000" fillType="color">
+        <transform><location value="50,50"/><scale value="1,1"/><anchor value="0,0"/></transform>
+        <fillColor value="#FFFF0000"/>
+        <path d="M -50 -50L 50 -50L 50 50L -50 50Z"/>
+      </shape>
+    </scene>
+  </embedScene>
+</scene>"##,
+        )
+        .expect("parses");
+        let frame = render_with(&scene, 500.0, None, None);
+
+        assert_eq!(
+            corner(&frame, 100, 100),
+            [255, 0, 0],
+            "the precomp's centre"
+        );
+        assert_eq!(corner(&frame, 60, 60), [255, 0, 0], "inside the 100px box");
+        let outside = corner(&frame, 10, 10);
+        assert!(
+            outside[0] < 40,
+            "outside the precomp's box must stay clear, got {outside:?}"
         );
     }
 

@@ -88,6 +88,14 @@ pub fn parse_scene(xml: &str) -> Result<Scene, ImportError> {
     reader.config_mut().check_end_names = false;
 
     let mut scene: Option<Scene> = None;
+    // Precompositions: a `<scene>` nested inside an `<embedScene>` describes a
+    // whole scene of its own. Its attributes must not be applied over the root's
+    // — the root keeps its own size, fps and background — and its layers belong
+    // to it, not to the document.
+    // Each entry also remembers how deep the layer stack was when the
+    // precomposition opened: anything deeper than that belongs to a group
+    // inside it, anything at that depth belongs to the precomp itself.
+    let mut nesting: Vec<(Scene, usize)> = Vec::new();
     let mut stack: Vec<Layer> = Vec::new();
     let mut text_buf = String::new();
     let mut in_text_content = false;
@@ -104,9 +112,13 @@ pub fn parse_scene(xml: &str) -> Result<Scene, ImportError> {
             Event::Start(e) => {
                 let name = tag_name(e.name().as_ref());
                 match name.as_str() {
-                    "scene" => scene = Some(scene_from_attrs(&e)),
+                    "scene" => match scene.as_mut() {
+                        Some(_) => nesting.push((scene_from_attrs(&e), stack.len())),
+                        None => scene = Some(scene_from_attrs(&e)),
+                    },
                     "media" => {
-                        if let Some(s) = scene.as_mut() {
+                        let target = nesting.last_mut().map(|(s, _)| s).or(scene.as_mut());
+                        if let Some(s) = target {
                             s.media.push(media_from_attrs(&e));
                         }
                     }
@@ -224,7 +236,7 @@ pub fn parse_scene(xml: &str) -> Result<Scene, ImportError> {
                     "shape" | "text" | "group" | "brush" | "solid" | "image" | "embedScene" => {
                         // A self-closing layer (`<shape ... />`) has no children.
                         let layer = layer_from_attrs(&e, &name);
-                        attach_layer(&mut stack, &mut scene, layer);
+                        attach_layer(&mut stack, &mut scene, &mut nesting, layer);
                     }
                     _ => {}
                 }
@@ -249,9 +261,16 @@ pub fn parse_scene(xml: &str) -> Result<Scene, ImportError> {
                     }
                     "shape" | "text" | "group" | "brush" | "solid" | "image" | "embedScene" => {
                         if let Some(done) = stack.pop() {
-                            attach_layer(&mut stack, &mut scene, done);
+                            attach_layer(&mut stack, &mut scene, &mut nesting, done);
                         }
                         sink = KfSink::None;
+                    }
+                    "scene" => {
+                        if let Some((inner, _)) = nesting.pop() {
+                            if let Some(owner) = stack.last_mut() {
+                                owner.kind = LayerKind::Nested(Box::new(inner));
+                            }
+                        }
                     }
                     "property" | "location" | "scale" | "rotation" | "anchor" | "opacity"
                     | "skew" | "z" => sink = KfSink::None,
@@ -273,7 +292,21 @@ fn tag_name(raw: &[u8]) -> String {
 }
 
 /// Puts a finished layer into its parent, or at the top level of the scene.
-fn attach_layer(stack: &mut Vec<Layer>, scene: &mut Option<Scene>, layer: Layer) {
+fn attach_layer(
+    stack: &mut Vec<Layer>,
+    scene: &mut Option<Scene>,
+    nesting: &mut [(Scene, usize)],
+    layer: Layer,
+) {
+    // Whichever scene is open — the innermost precomposition, or the document.
+    if let Some((inner, depth)) = nesting.last_mut() {
+        // A group inside the precomp still collects its own children.
+        match stack.len().checked_sub(*depth) {
+            Some(0) | None => inner.layers.push(layer),
+            Some(_) => stack.last_mut().unwrap().children.push(layer),
+        }
+        return;
+    }
     match stack.last_mut() {
         Some(parent) => parent.children.push(layer),
         None => {
@@ -819,6 +852,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!((s.width, s.height), (1080.0, 1920.0));
+    }
+
+    #[test]
+    fn a_nested_scene_keeps_its_own_size_and_layers() {
+        let xml = r##"<scene width="1080" height="1920" totalTime="5000" fps="60">
+  <shape id="1" startTime="0" endTime="5000" fillType="color"/>
+  <embedScene id="2" startTime="0" endTime="5000">
+    <transform><location value="540,960"/></transform>
+    <scene width="1080" height="1080" totalTime="1000" fps="30">
+      <shape id="3" startTime="0" endTime="1000" fillType="color"/>
+    </scene>
+  </embedScene>
+</scene>"##;
+        let s = parse_scene(xml).unwrap();
+
+        // The root's own attributes must survive the precomposition.
+        assert_eq!((s.width, s.height), (1080.0, 1920.0));
+        assert_eq!(s.fps, 60.0);
+        assert_eq!(s.layers.len(), 2, "one shape and one embedScene");
+
+        // ...and the precomp's layers belong to it, not to the document.
+        match &s.layers[1].kind {
+            LayerKind::Nested(inner) => {
+                assert_eq!((inner.width, inner.height), (1080.0, 1080.0));
+                assert_eq!(inner.layers.len(), 1);
+                assert_eq!(inner.layers[0].id, 3);
+            }
+            other => panic!("expected a nested scene, got {other:?}"),
+        }
     }
 
     #[test]
