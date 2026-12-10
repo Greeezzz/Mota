@@ -812,6 +812,16 @@ mod tests {
     }
 
     #[test]
+    fn a_tall_scene_keeps_its_height() {
+        let s = parse_scene(
+            r##"<scene width="1080" height="1920" totalTime="1000" fps="60" bgcolor="#ffffffff"
+        precompose="dynamicResolution" retime="freeze" retimeAdaptFPS="false"></scene>"##,
+        )
+        .unwrap();
+        assert_eq!((s.width, s.height), (1080.0, 1920.0));
+    }
+
+    #[test]
     fn clipping_mask_is_read_only_when_present() {
         let xml = r##"<scene width="100" height="100" totalTime="1000" fps="30">
   <shape id="1" startTime="0" endTime="1000" fillType="color"/>
