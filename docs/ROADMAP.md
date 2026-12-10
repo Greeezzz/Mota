@@ -19,7 +19,7 @@ the 315 effect definitions shipped in the app — not estimates. Re-run
 | Pixel effects | 43 of 257 — 7 earlier ones, 24 `blend-*`, 10 colour, 2 UV remaps |
 | Media decode | done — images in-process, video frames through ffmpeg |
 | Backdrop (`comp`) effects | done — 24 `blend-*`, plus `locallyApplied="false"` stack passes |
-| Text | font resolution, shaping, rasterising and layout done; the player does not draw it into a layer yet |
+| Text | font resolution, shaping, layout, rasterising, and drawn into the layer, so effects apply to it |
 | Export | not started |
 | Editor UI | not started — the window is a player, not an editor |
 
@@ -137,6 +137,11 @@ Split into four steps, in dependency order. Two are done.
    is named — 79 KB for Shippori Mincho against 3.7 MB for the real face — so
    every kanji was rasterising as a tofu box. The request now defaults to
    `subset=all`, and a test fails if the kanji shapes to `.notdef`.
+3. **Rasterising into the layer — done.** The block becomes the layer's
+   picture, not an overlay painted afterwards, so the effect chain applies to
+   the letters and a blur on a title smears them. The mask is white and takes
+   the preset's `fillColor`, so one cached mask serves every colour.
+
 3. **Layout — done.** Wrapping, `align`, line height and forced `
 ` breaks.
    Wrapping is per-line re-shaping rather than summing word advances, because

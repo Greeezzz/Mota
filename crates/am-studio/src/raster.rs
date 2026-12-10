@@ -6,7 +6,7 @@
 //! visible edge and leaves a dark halo, which is the classic tell of a
 //! compositor that skipped this step.
 
-use am_core::scene::{Fill, Layer, LayerKind, Scene};
+use am_core::scene::{Fill, Layer, LayerKind, Scene, TextContent};
 use am_core::Color;
 use am_media::{Image, MediaStore};
 use am_render::{classify, EffectKind, Frame, Gpu, LayerBox, PixelEffect};
@@ -153,6 +153,90 @@ fn draw_layers(
     let _ = scene;
 }
 
+/// The font store every text layer draws from.
+///
+/// One instance for the process: loading the system font index takes a couple
+/// of hundred milliseconds, and doing it per layer per frame would dominate the
+/// whole frame.
+pub fn font_store() -> &'static am_text::FontStore {
+    static STORE: std::sync::OnceLock<am_text::FontStore> = std::sync::OnceLock::new();
+    STORE.get_or_init(|| am_text::FontStore::with_cache(am_text::default_font_dir()))
+}
+
+fn text_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Image>>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Image>>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Shapes, lays out and rasterises a text layer into a picture, so it can go
+/// through exactly the same path as a media layer.
+///
+/// That is the whole point of doing it this way: text becomes the *content* of
+/// a layer rather than an overlay painted afterwards, which is what makes the
+/// effect chain apply to it. A blur on a title smears the letters, because the
+/// letters are what the layer is made of.
+///
+/// Cached by everything that changes the result, since re-rasterising every
+/// frame would cost more than the compositing it feeds.
+fn text_picture(text: &TextContent, t: f32) -> Option<std::sync::Arc<Image>> {
+    let size = text.size.sample(t);
+    if size.is_nan() || size <= 0.5 || text.content.trim().is_empty() {
+        return None;
+    }
+
+    let key = format!(
+        "{:?}|{}|{:.2}|{:?}|{:?}",
+        text.font, text.content, size, text.wrap_width, text.align
+    );
+    if let Some(hit) = text_cache().lock().ok()?.get(&key) {
+        return Some(hit.clone());
+    }
+
+    let spec = text.font.as_deref().map(am_text::FontSpec::parse)?;
+    let bytes = font_store().resolve(&spec)?;
+    let align = text.align;
+    // The original leaves `wrapWidth` at 0 when the preset does not wrap.
+    let wrap = text.wrap_width.filter(|w| *w > 0.5);
+    let block = am_text::layout(&bytes, &text.content, size, wrap, align)?;
+    let mask = am_text::rasterize_block(&bytes, &block, 2)?;
+
+    // White premultiplied with the coverage: the layer's own fill colour is
+    // applied when the picture is sampled, so one mask serves any colour.
+    let mut rgba = Vec::with_capacity(mask.coverage.len() * 4);
+    for c in &mask.coverage {
+        rgba.extend_from_slice(&[*c, *c, *c, *c]);
+    }
+    let image = std::sync::Arc::new(Image {
+        width: mask.width,
+        height: mask.height,
+        rgba,
+    });
+    if let Ok(mut cache) = text_cache().lock() {
+        // Bounded so a long animation over many strings cannot grow forever.
+        if cache.len() > 64 {
+            cache.clear();
+        }
+        cache.insert(key, image.clone());
+    }
+    Some(image)
+}
+
+/// The text block's outline, centred on the layer's own origin, which is where
+/// the transform's `<location>` points.
+fn text_polygon(image: &Image, ctx: &Ctx) -> Vec<[f32; 2]> {
+    let _ = ctx;
+    let half = [image.width as f32 / 2.0, image.height as f32 / 2.0];
+    vec![
+        [-half[0], -half[1]],
+        [half[0], -half[1]],
+        [half[0], half[1]],
+        [-half[0], half[1]],
+    ]
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_one(
     canvas: &mut Frame,
@@ -166,17 +250,31 @@ fn draw_one(
     gpu: Option<&Gpu>,
     media: Option<&MediaStore>,
 ) {
-    let Some(poly) = layer_polygon(layer, ctx) else {
-        return;
-    };
-
-    // A media layer paints its picture; everything else paints a colour. A
-    // media layer whose bytes never arrived keeps the placeholder tint, so the
-    // timing and layout can still be checked instead of the frame going blank.
-    let picture = media.and_then(|store| match &layer.fill {
+    // A media layer paints its picture; a text layer paints its letters, which
+    // are rasterised into a picture so the rest of the path does not care which
+    // it is; everything else paints a colour. A layer whose bytes never arrived
+    // keeps the placeholder tint, so timing and layout can still be checked
+    // instead of the frame going blank.
+    let mut picture = media.and_then(|store| match &layer.fill {
         Fill::Media { uri } => store.video_frame(uri, time_s).or_else(|| store.image(uri)),
         _ => None,
     });
+    let mut poly = layer_polygon(layer, ctx);
+    let mut tint = None;
+    if let LayerKind::Text(text) = &layer.kind {
+        if let Some(image) = text_picture(text, t) {
+            if let Some(color) = fill_color(layer, t) {
+                // The mask is white; the preset's `fillColor` colours it.
+                tint = Some([color.r, color.g, color.b, color.a]);
+            }
+            poly = Some(text_polygon(&image, ctx));
+            picture = Some(image);
+        }
+    }
+    let Some(poly) = poly else {
+        return;
+    };
+
     let color = if picture.is_some() {
         None
     } else {
@@ -184,7 +282,10 @@ fn draw_one(
     };
     let Some(opacity) = picture
         .as_ref()
-        .map(|_| (parent_opacity * xf.opacity).clamp(0.0, 1.0))
+        .map(|_| {
+            let tint_alpha = tint.map(|t| t[3]).unwrap_or(1.0);
+            (tint_alpha * parent_opacity * xf.opacity).clamp(0.0, 1.0)
+        })
         .or_else(|| color.map(|c| (c.a * parent_opacity * xf.opacity).clamp(0.0, 1.0)))
     else {
         return;
@@ -209,9 +310,11 @@ fn draw_one(
     let draw = |frame: &mut Frame| match (&picture, color) {
         (Some(image), _) => {
             // The picture is mapped through the layer's own inverse transform,
-            // so rotation and scale carry the texture with them.
+            // so rotation and scale carry the texture with them. A text mask
+            // arrives white and gets the layer's fill colour here, which is why
+            // one cached mask serves every colour.
             let bounds = bbox(&poly);
-            draw_image(frame, &points, bounds, matrix, image, opacity);
+            draw_image(frame, &points, bounds, matrix, image, tint, opacity);
         }
         (None, Some(color)) => fill_polygon(frame, &points, color, opacity),
         (None, None) => {}
@@ -272,6 +375,7 @@ fn draw_image(
     bounds: [f32; 4],
     matrix: Mat,
     image: &Image,
+    tint: Option<[f32; 4]>,
     alpha: f32,
 ) {
     let [x0, y0, x1, y1] = bounds;
@@ -283,6 +387,14 @@ fn draw_image(
     fill_polygon_with(frame, points, |sx, sy| {
         let local = inverse.apply([sx, sy]);
         let mut px = image.sample((local[0] - x0) / w, (local[1] - y0) / h);
+        // A tinted sample is premultiplied, so scaling rgb and alpha by the
+        // tint keeps the invariant the compositor relies on.
+        if let Some(tint) = tint {
+            for i in 0..3 {
+                px[i] *= tint[i];
+            }
+            px[3] *= tint[3];
+        }
         for c in &mut px {
             *c *= alpha;
         }
@@ -797,6 +909,147 @@ mod tests {
             }
         }
         (n > 0).then(|| ((sx / n as f64) as f32, (sy / n as f64) as f32))
+    }
+
+    // ------------------------------------------------------------------ text
+
+    fn text_scene(font: &str, colour: &str, effect: &str) -> am_core::scene::Scene {
+        let xml = format!(
+            r##"<scene title="t" width="400" height="200" totalTime="1000" fps="30">
+  <text id="1" label="cap" startTime="0" endTime="1000" fillType="color"
+        size="40.000000" font="{font}" wrapWidth="0" align="center">
+    <transform><location value="200.000000,100.000000"/></transform>
+    <fillColor value="{colour}"/>
+    <content>Hello</content>
+    {effect}
+  </text>
+</scene>"##
+        );
+        parse_scene(&xml).expect("parses")
+    }
+
+    fn ink_pixels(frame: &Frame, bg: [u8; 3]) -> usize {
+        frame
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0..3] != bg)
+            .count()
+    }
+
+    /// A text layer must draw letters, not the placeholder box. Both have ink,
+    /// so the test has to look at the *shape*: letters leave gaps between them,
+    /// a filled box does not.
+    #[test]
+    fn a_text_layer_draws_letters() {
+        let scene = text_scene("Arial", "#FFFFFFFF", "");
+        let frame = render_with(&scene, 500.0, None, None);
+        let bg = [
+            to_u8(scene.bg_color.r),
+            to_u8(scene.bg_color.g),
+            to_u8(scene.bg_color.b),
+        ];
+        let ink = ink_pixels(&frame, bg);
+        assert!(ink > 200, "expected letters, got {ink} lit pixels");
+
+        // A box covering the block would be nearly solid; letters leave empty
+        // pixels inside the block's rows.
+        let mut row_has_gap = false;
+        for y in 0..frame.height {
+            let lit: Vec<u32> = (0..frame.width)
+                .filter(|x| frame.get(*x, y)[0..3] != bg)
+                .collect();
+            if lit.len() > 4 {
+                let span = lit[lit.len() - 1] - lit[0];
+                if (span as usize + 1) > lit.len() * 2 {
+                    row_has_gap = true;
+                    break;
+                }
+            }
+        }
+        assert!(row_has_gap, "no gaps between strokes: this is not text");
+    }
+
+    #[test]
+    fn text_takes_the_fill_colour() {
+        let scene = text_scene("Arial", "#FFFF0000", "");
+        let frame = render_with(&scene, 500.0, None, None);
+        let reddish = frame
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0] > 200 && p[1] < 80 && p[2] < 80)
+            .count();
+        assert!(reddish > 100, "letters should be red, {reddish} red pixels");
+    }
+
+    /// The point of rasterising text into the layer rather than drawing it on
+    /// top: the effect chain has to apply to the letters.
+    #[test]
+    fn a_blur_on_a_text_layer_smears_the_letters() {
+        let sharp = render_with(
+            &text_scene("Arial", "#FFFFFFFF", ""),
+            500.0,
+            Some(gpu()),
+            None,
+        );
+        let bg = [0u8, 0, 0];
+        let soft = render_with(
+            &text_scene(
+                "Arial",
+                "#FFFFFFFF",
+                r##"<effect id="com.alightcreative.effects.gaussianblur" locallyApplied="true">
+      <property name="strength" type="float" value="2.0"/></effect>"##,
+            ),
+            500.0,
+            Some(gpu()),
+            None,
+        );
+
+        let edge = |frame: &Frame| {
+            frame
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[0] > 8 && p[0] < 247)
+                .count()
+        };
+        // A blur turns hard edges into gradients, so the count of in-between
+        // values has to go up. If the effect were skipped this would not move.
+        assert!(
+            edge(&soft) > edge(&sharp) * 2,
+            "blur did not reach the text: {} soft vs {} sharp partial pixels",
+            edge(&soft),
+            edge(&sharp)
+        );
+        // Blur spreads ink, so more pixels end up partially lit than either
+        // fully lit or fully dark.
+        assert!(
+            ink_pixels(&soft, bg) > ink_pixels(&sharp, bg),
+            "blur should spread the letters wider: {} soft vs {} sharp",
+            ink_pixels(&soft, bg),
+            ink_pixels(&sharp, bg)
+        );
+    }
+
+    /// No font, no letters — but the layer must still show something, the way a
+    /// missing picture falls back to a tint.
+    #[test]
+    fn a_text_layer_without_its_font_still_draws_the_box() {
+        let scene = text_scene("Definitely Not Installed", "#FFFFFFFF", "");
+        let frame = render_with(&scene, 500.0, None, None);
+        let bg = [
+            to_u8(scene.bg_color.r),
+            to_u8(scene.bg_color.g),
+            to_u8(scene.bg_color.b),
+        ];
+        assert!(
+            ink_pixels(&frame, bg) > 100,
+            "the placeholder box should still be drawn"
+        );
     }
 
     // ------------------------------------------------------- colour effects

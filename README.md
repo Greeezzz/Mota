@@ -65,8 +65,8 @@ Shaping, layout and glyph rasterising work:
 am-cli text "the quick brown fox" 20 240 center
 ```
 
-prints a wrapped, centred block as ASCII. The player does not draw text into a
-layer yet, so it still shows a box.
+prints a wrapped, centred block as ASCII, and the player draws text inside the
+layer, so effects apply to the letters.
 The `subset=all` default is deliberate: Google serves a Latin-only face if you
 do not ask for more, which renders CJK as tofu boxes.
 

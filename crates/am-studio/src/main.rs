@@ -112,10 +112,7 @@ impl Player {
                 .map_err(|e| e.to_string())
                 .and_then(|xml| parse_scene(&xml).map_err(|e| e.to_string()))
                 .map(|scene| {
-                    let missing_fonts = missing_fonts_in(
-                        &scene,
-                        &am_text::FontStore::with_cache(am_text::default_font_dir()),
-                    );
+                    let missing_fonts = missing_fonts_in(&scene, crate::raster::font_store());
                     Loaded {
                         scene,
                         source: path.to_path_buf(),
@@ -130,10 +127,7 @@ impl Player {
             open_package(&path.to_string_lossy())
                 .map(|pkg| {
                     let media = media_store_for(&pkg);
-                    let missing_fonts = missing_fonts_in(
-                        &pkg.scene,
-                        &am_text::FontStore::with_cache(am_text::default_font_dir()),
-                    );
+                    let missing_fonts = missing_fonts_in(&pkg.scene, crate::raster::font_store());
                     Loaded {
                         scene: pkg.scene,
                         source: path.to_path_buf(),
