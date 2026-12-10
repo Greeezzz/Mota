@@ -739,6 +739,36 @@ fn pixel_effects(layer: &Layer, t: f32, local: bool) -> Vec<PixelEffect> {
                         mask: float("mask", 0.0) > 0.5,
                     }
                 }
+                EffectKind::GradientMap => {
+                    let colour = |name: &str, d: Color| {
+                        effect.prop(name).map(|p| p.as_color_at(t)).unwrap_or(d)
+                    };
+                    let from = colour("color1", Color::rgba(0.0, 0.0, 0.0, 1.0));
+                    let to = colour("color2", Color::rgba(1.0, 1.0, 1.0, 1.0));
+                    PixelEffect::GradientMap {
+                        from: [from.r, from.g, from.b],
+                        to: [to.r, to.g, to.b],
+                    }
+                }
+                EffectKind::Dissolve => PixelEffect::Dissolve {
+                    amount: float("amount", 0.75),
+                    seed: float("seed", 0.0),
+                },
+                EffectKind::DirectionalBlur => PixelEffect::DirectionalBlur {
+                    strength: float("strength", 0.15),
+                    angle: float("angle", 0.0),
+                },
+                EffectKind::ZoomBlur => {
+                    let center = effect
+                        .prop("centerPoint")
+                        .map(|p| p.as_point_at(t))
+                        .unwrap_or([0.0, 0.0]);
+                    PixelEffect::ZoomBlur {
+                        strength: float("strength", 0.15),
+                        center,
+                        adaptive: float("adaptive", 1.0) > 0.5,
+                    }
+                }
                 EffectKind::Unsupported => return None,
             })
         })
@@ -1467,6 +1497,74 @@ mod tests {
         assert!(
             (sum(right) - sum(left)).abs() > 80 || (right[0] as i32 - left[0] as i32).abs() > 80,
             "sweep should differ across the wheel: {right:?} vs {left:?}"
+        );
+    }
+
+    // ------------------------------------------------------- tier A (part 4)
+
+    /// The ids and property names come from the preset itself, so a mapping
+    /// typo here would leave the effect silently unapplied — the layer would
+    /// just look untouched.
+    #[test]
+    fn the_new_effects_resolve_from_a_preset() {
+        let scene = am_import::parse_scene(
+            r##"<scene width="200" height="200" totalTime="1000" fps="30">
+  <shape id="1" startTime="0" endTime="1000" fillType="color">
+    <transform><location value="100,100"/><scale value="1,1"/><anchor value="0,0"/></transform>
+    <fillColor value="#FF808080"/>
+    <path d="M -80 -80L 80 -80L 80 80L -80 80Z"/>
+    <effect id="com.alightcreative.gradientmap" locallyApplied="true">
+      <property name="color1" type="color" value="#FFFF0000"/>
+      <property name="color2" type="color" value="#FF0000FF"/>
+    </effect>
+    <effect id="com.alightcreative.effects.dblur" locallyApplied="true">
+      <property name="strength" type="float" value="0.1"/>
+      <property name="angle" type="float" value="90.0"/>
+    </effect>
+    <effect id="com.alightcreative.effects.zoomblur2" locallyApplied="true">
+      <property name="strength" type="float" value="0.1"/>
+      <property name="centerPoint" type="point" value="0,0"/>
+      <property name="adaptive" type="switch" value="true"/>
+    </effect>
+    <effect id="com.alightcreative.effects.dissolve" locallyApplied="true">
+      <property name="amount" type="float" value="0.0"/>
+      <property name="seed" type="float" value="0.0"/>
+    </effect>
+  </shape>
+</scene>"##,
+        )
+        .expect("parses");
+        let effects = pixel_effects(&scene.layers[0], 500.0, true);
+        assert_eq!(effects.len(), 4, "all four should resolve: {effects:?}");
+        assert!(matches!(effects[0], PixelEffect::GradientMap { .. }));
+        assert!(matches!(effects[1], PixelEffect::DirectionalBlur { .. }));
+        assert!(matches!(effects[2], PixelEffect::ZoomBlur { .. }));
+        assert!(matches!(effects[3], PixelEffect::Dissolve { .. }));
+    }
+
+    /// End to end: a mid-grey layer through a red-to-blue gradient map must come
+    /// out in between, not grey.
+    #[test]
+    fn gradientmap_recolours_a_scene() {
+        let scene = am_import::parse_scene(
+            r##"<scene width="160" height="160" totalTime="1000" fps="30">
+  <shape id="1" startTime="0" endTime="1000" fillType="color">
+    <transform><location value="80,80"/><scale value="1,1"/><anchor value="0,0"/></transform>
+    <fillColor value="#FF808080"/>
+    <path d="M -60 -60L 60 -60L 60 60L -60 60Z"/>
+    <effect id="com.alightcreative.gradientmap" locallyApplied="true">
+      <property name="color1" type="color" value="#FFFF0000"/>
+      <property name="color2" type="color" value="#FF000080"/>
+    </effect>
+  </shape>
+</scene>"##,
+        )
+        .expect("parses");
+        let frame = render_with(&scene, 500.0, Some(gpu()), None);
+        let c = corner(&frame, 80, 80);
+        assert!(
+            c[0] > 120 && c[2] > 40 && (c[0] as i32 - c[2] as i32).abs() < 200,
+            "grey through red-to-navy should be a mix of the two: {c:?}"
         );
     }
 

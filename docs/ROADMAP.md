@@ -103,8 +103,15 @@ Cheap wins first, ordered by (value × certainty) / cost.
 - **Tier A — one texture, scalar params (151 available).** Done so far:
   `hueshift`, `colortemperature`, `colorize`, `colortint`, `exposure`,
   `vibrance-saturation`, `rgb-gamma`, `highlight-shadow`, `threshold`,
-  `sharpen`, `kaleidoscope`, `offset`. Remaining easy ones: `gradientmap`,
-  `dblur`, `zoomblur2`, `pixelate2`, `dissolve`, `palette-map`.
+  `sharpen`, `kaleidoscope`, `offset`, `gradientmap`, `dissolve`, `dblur`,
+  `zoomblur2`. Remaining easy ones: `pixelate2`, `palette-map`.
+
+  `dblur` and `zoomblur2` are loops rather than single taps, transcribed with
+  the original's own sample count (`clamp(speed, 1.01, 100.01)`), which is why
+  they cost more than the one-tap effects despite looking similar. `dissolve`
+  keys its noise on the layer's *axis-aligned* size, as the original does, so
+  the pattern does not turn with a rotated layer — the one place here where not
+  using the oriented box is the faithful choice.
 - **`acLayerToScreen` — done.** Effects that measure from the layer's centre
   (vignette, pixelate, kaleidoscope, offset) sample through the layer's own
   box carried through its transform, as an oriented box (`center`, `ex`, `ey`)

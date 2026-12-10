@@ -130,6 +130,10 @@ pub enum EffectKind {
     Sharpen,
     Kaleidoscope,
     Offset,
+    GradientMap,
+    Dissolve,
+    DirectionalBlur,
+    ZoomBlur,
     /// Recognised id, but no renderer yet. The layer is drawn unaltered so the
     /// preview stays usable instead of showing nothing.
     Unsupported,
@@ -162,6 +166,11 @@ pub fn classify(effect_id: &str) -> EffectKind {
         "com.alightcreative.effects.sharpen" => EffectKind::Sharpen,
         "com.alightcreative.effects.kaleidoscope" => EffectKind::Kaleidoscope,
         "com.alightcreative.effects.offset" => EffectKind::Offset,
+        "com.alightcreative.gradientmap" => EffectKind::GradientMap,
+        "com.alightcreative.effects.gradientmap" => EffectKind::GradientMap,
+        "com.alightcreative.effects.dissolve" => EffectKind::Dissolve,
+        "com.alightcreative.effects.dblur" => EffectKind::DirectionalBlur,
+        "com.alightcreative.effects.zoomblur2" => EffectKind::ZoomBlur,
         _ => EffectKind::Unsupported,
     }
 }
@@ -267,6 +276,25 @@ pub enum PixelEffect {
         offset: [f32; 2],
         feather: f32,
         mask: bool,
+    },
+    GradientMap {
+        from: [f32; 3],
+        to: [f32; 3],
+    },
+    Dissolve {
+        amount: f32,
+        seed: f32,
+    },
+    DirectionalBlur {
+        strength: f32,
+        /// Degrees, as the preset stores it.
+        angle: f32,
+    },
+    ZoomBlur {
+        strength: f32,
+        /// In the original's -500..500 layer units.
+        center: [f32; 2],
+        adaptive: bool,
     },
 }
 
@@ -484,6 +512,39 @@ pub fn apply_one(
                 .with_b([center[0], center[1], 0.0, 0.0])
                 .with_color([flag(mirror), 0.0, 0.0, 0.0])
                 .with_layer(layer),
+            comp,
+        ),
+        PixelEffect::GradientMap { from, to } => apply_color(
+            gpu,
+            input,
+            ColorKind::GradientMap,
+            ColorParams::new([from[0], from[1], from[2], 0.0]).with_b([to[0], to[1], to[2], 0.0]),
+            comp,
+        ),
+        PixelEffect::Dissolve { amount, seed } => apply_color(
+            gpu,
+            input,
+            ColorKind::Dissolve,
+            ColorParams::new([amount, seed, 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::DirectionalBlur { strength, angle } => apply_color(
+            gpu,
+            input,
+            ColorKind::DirectionalBlur,
+            ColorParams::new([strength, angle, 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::ZoomBlur {
+            strength,
+            center,
+            adaptive,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::ZoomBlur,
+            ColorParams::new([strength, flag(adaptive), 0.0, 0.0])
+                .with_b([center[0], center[1], 0.0, 0.0]),
             comp,
         ),
         PixelEffect::Offset {

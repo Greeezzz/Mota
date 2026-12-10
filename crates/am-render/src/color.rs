@@ -63,6 +63,15 @@ pub enum ColorKind {
     Kaleidoscope,
     /// `a`: offset x/y, feather; `color.x`: mask by alpha. `offset`.
     Offset,
+    /// `a.rgb`, `b.rgb`: the two colours, mixed by luminance. `gradientmap`.
+    GradientMap,
+    /// `a`: amount, seed. `dissolve`.
+    Dissolve,
+    /// `a`: strength, angle degrees. `dblur`.
+    DirectionalBlur,
+    /// `a`: strength, adaptive switch; `b.xy`: centre in the original's
+    /// -500..500 layer units. `zoomblur2`.
+    ZoomBlur,
 }
 
 impl ColorKind {
@@ -87,6 +96,10 @@ impl ColorKind {
             ColorKind::Sharpen => 16,
             ColorKind::Kaleidoscope => 17,
             ColorKind::Offset => 18,
+            ColorKind::GradientMap => 19,
+            ColorKind::Dissolve => 20,
+            ColorKind::DirectionalBlur => 21,
+            ColorKind::ZoomBlur => 22,
         }
     }
 }
@@ -306,6 +319,13 @@ fn layer_norm(uv: vec2<f32>) -> vec2<f32> {
 fn layer_to_screen(p: vec2<f32>) -> vec2<f32> {
     let q = (p - vec2<f32>(0.5, 0.5)) * 2.0;
     return u.layer_center + u.layer_ex * q.x + u.layer_ey * q.y;
+}
+
+/// The original's `rand`: a sine hash, transcribed with its constants.
+fn rand2(co: vec2<f32>) -> f32 {
+    let dt = dot(co, vec2<f32>(719.310, 178.233));
+    let sn = fmod1(dt, 3.14);
+    return fract(sin(sn) * 33758.5453);
 }
 
 // The usual branchless rgb<->hsv from the original's blend shaders, kept as it
@@ -750,6 +770,75 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
                 * mask_factor * (1.0 - over.a);
             return over + under;
         }
+        case 19u: {                                                      // gradientmap
+            // Two colours, mixed by luminance — a duotone. The alpha stays the
+            // layer's own, and the result is multiplied by it because the mask
+            // is premultiplied.
+            let lum = dot(mid.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+            let c = mix(u.a.rgb, u.b.rgb, clamp(lum, 0.0, 1.0));
+            return vec4<f32>(c * mid.a, mid.a);
+        }
+        case 20u: {                                                      // dissolve
+            // A per-cell noise gate: cells above the threshold vanish entirely.
+            // Measured against the layer's axis-aligned size, as the original
+            // does, so the noise does not turn with a rotated layer.
+            let half_ext = max(
+                abs(u.layer_ex) + abs(u.layer_ey),
+                vec2<f32>(1.0e-6, 1.0e-6),
+            );
+            // The original works in screen pixels with y measured upwards; the
+            // flip matters because it is what the noise pattern is keyed on.
+            let p = vec2<f32>(v.uv.x, 1.0 - v.uv.y);
+            let c = vec2<f32>(u.layer_center.x, 1.0 - u.layer_center.y);
+            let st = (p - c) / (2.0 * half_ext);
+            var t = u.a.y * 3197.3791;
+            t = fmod1(t, 2.8) + 2.7;
+            let r = step(u.a.x, rand2(st * t));
+            return mid * r;
+        }
+        case 21u: {                                                      // dblur
+            let dims = vec2<f32>(textureDimensions(t_input));
+            let texel = vec2<f32>(1.0) / dims;
+            let rad = u.a.y * 0.0174533;
+            var vel = vec2<f32>(cos(rad) * u.a.x, -sin(rad) * u.a.x);
+            // Velocity is in normalised units, so widen x by the aspect ratio
+            // to keep the blur direction true on a non-square canvas.
+            vel.x = vel.x * (dims.y / dims.x);
+            let n = i32(clamp(length(vel / texel), 1.01, 100.01));
+            var acc = mid;
+            for (var i = 1; i < n; i = i + 1) {
+                let f = f32(i) / f32(n - 1) - 0.5;
+                let sc = v.uv - vel * f;
+                let inside = step(0.0, sc.x) * step(sc.x, 1.0)
+                    * step(0.0, sc.y) * step(sc.y, 1.0);
+                acc += textureSampleLevel(t_input, samp, sc, 0.0) * inside;
+            }
+            return acc / f32(n);
+        }
+        case 22u: {                                                      // zoomblur2
+            let dims = vec2<f32>(textureDimensions(t_input));
+            let texel = vec2<f32>(1.0) / dims;
+            // The centre arrives in the original's -500..500 layer units.
+            let centre = vec2<f32>(0.5 + u.b.x / 500.0, 0.5 - u.b.y / 500.0);
+            let c_screen = layer_to_screen(centre);
+            let vv = v.uv - c_screen;
+            var speed = length(vec2<f32>(u.a.x / 2.0) / texel);
+            if (u.a.y > 0.5) {
+                speed = speed * length(layer_norm(v.uv) - centre);
+            } else {
+                speed = speed * smoothstep(0.0, length(texel) * 5.0, length(layer_norm(v.uv) - centre));
+            }
+            let n = i32(clamp(speed, 1.01, 100.01));
+            // `normalize` of a zero vector is NaN, so fall back to +x.
+            let dir = select(vec2<f32>(1.0, 0.0), normalize(vv), length(vv) > 1.0e-9);
+            let vnorm = dir * texel * speed;
+            var acc = mid;
+            for (var i = 1; i < n; i = i + 1) {
+                let f = f32(i) / f32(n - 1) - 0.5;
+                acc += textureSampleLevel(t_input, samp, v.uv - vnorm * f, 0.0);
+            }
+            return acc / f32(n);
+        }
         default: {
             return mid;
         }
@@ -926,6 +1015,159 @@ mod tests {
     use crate::frame::Frame;
 
     use crate::gpu::test_gpu as gpu;
+
+    // ------------------------------------------------------------- tier A #2
+
+    /// A duotone: luminance picks a point between the two colours, so black
+    /// and white must land exactly on the ends.
+    #[test]
+    fn gradientmap_maps_luminance_between_two_colours() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = if x < n / 2 { 0 } else { 255 };
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::GradientMap,
+            ColorParams::new([1.0, 0.0, 0.0, 0.0]).with_b([0.0, 1.0, 0.0, 0.0]),
+            None,
+        ));
+        assert_eq!(
+            out.get(8, 32),
+            [255, 0, 0, 255],
+            "black takes the first colour"
+        );
+        assert_eq!(out.get(56, 32), [0, 255, 0, 255], "white takes the second");
+    }
+
+    /// `step(amount, rand)` with the sine hash: at zero nothing is gated, at one
+    /// everything is. Anything in between must keep some and drop some, which is
+    /// what makes it a dissolve rather than a fade.
+    #[test]
+    fn dissolve_gates_pixels_by_a_threshold() {
+        let gpu = gpu();
+        let src = Frame::filled(64, 64, [200, 100, 50, 255]);
+        let input = gpu.upload(&src);
+        let run = |amount: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::Dissolve,
+                ColorParams::new([amount, 0.0, 0.0, 0.0]),
+                None,
+            ))
+        };
+
+        let opaque = run(0.0);
+        let clear = run(1.0);
+        let half = run(0.5);
+
+        let lit = |f: &Frame| {
+            f.data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[3] > 0)
+                .count()
+        };
+        assert_eq!(lit(&opaque), 64 * 64, "threshold 0 keeps everything");
+        assert_eq!(lit(&clear), 0, "threshold 1 keeps nothing");
+        let kept = lit(&half);
+        assert!(
+            kept > 500 && kept < 64 * 64 - 500,
+            "half the threshold should keep roughly half, kept {kept}"
+        );
+    }
+
+    /// A directional blur must smear one axis and leave the other alone. With
+    /// the aspect correction missing, x would be smeared 12 px and y by the
+    /// same amount, which a row/column count catches.
+    #[test]
+    fn directional_blur_smears_one_axis_only() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 28..36 {
+            for x in 28..36 {
+                src.set(x, y, [255, 255, 255, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::DirectionalBlur,
+            ColorParams::new([0.2, 0.0, 0.0, 0.0]),
+            None,
+        ));
+
+        let count = |f: &Frame, row: u32, col: u32| {
+            let across = (0..n).filter(|x| f.get(*x, row)[0] > 8).count();
+            let down = (0..n).filter(|y| f.get(col, *y)[0] > 8).count();
+            (across, down)
+        };
+        let (across, down) = count(&out, 32, 32);
+        // 8 px of mark plus about 12.8 px of travel, minus the faded ends.
+        assert!(
+            across > 15,
+            "a horizontal blur must widen the mark, got {across} px"
+        );
+        assert!(
+            down <= 10,
+            "and must not widen it vertically, got {down} px"
+        );
+        assert!(
+            out.get(32, 32)[0] < 255,
+            "the centre should be the average of its neighbours, not the original"
+        );
+    }
+
+    /// Zoom blur samples along the ray from its centre, so the exact centre has
+    /// nowhere to drag from and must come back untouched, while points away from
+    /// it must change.
+    #[test]
+    fn zoomblur_leaves_its_centre_alone_and_smears_outwards() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = if (x / 4 + y / 4) % 2 == 0 { 255 } else { 0 };
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::ZoomBlur,
+            ColorParams::new([0.3, 0.0, 0.0, 0.0]).with_b([0.0, 0.0, 0.0, 0.0]),
+            None,
+        ));
+
+        let centre_before = src.get(32, 32)[0];
+        let centre_after = out.get(32, 32)[0];
+        assert!(
+            centre_before.abs_diff(centre_after) <= 2,
+            "the centre is its own sample: {centre_before} became {centre_after}"
+        );
+
+        let changed = (0..n)
+            .map(|x| src.get(x, 8)[0].abs_diff(out.get(x, 8)[0]))
+            .filter(|d| *d > 40)
+            .count();
+        assert!(
+            changed > 4,
+            "away from the centre it must smear, got {changed}"
+        );
+    }
 
     #[test]
     fn shader_parses() {
