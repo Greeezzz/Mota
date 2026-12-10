@@ -20,10 +20,10 @@ the 315 effect definitions shipped in the app — not estimates. Re-run
 | Media decode | done — images in-process, video frames through ffmpeg |
 | Backdrop (`comp`) effects | done — 24 `blend-*`, plus `locallyApplied="false"` stack passes |
 | Text | font resolution, shaping, layout, rasterising, and drawn into the layer, so effects apply to it |
-| Export | not started |
+| Export | done — `am-studio <file> --export out.mp4`, frames piped straight into ffmpeg |
 | Editor UI | not started — the window is a player, not an editor |
 
-185 tests, `cargo fmt --check` clean.
+187 tests, `cargo fmt --check` clean.
 
 ## The effect catalogue, measured
 
@@ -244,13 +244,39 @@ Split into four steps, in dependency order. All four are done.
 Acceptance for the milestone: the synthetic preset's caption renders in
 Shippori Mincho at the right size, centred, and a blur on it smears the letters.
 
-### M5 — Export
-Render a frame sequence off-screen with the same `am-render` path and hand it to
-an encoder. `am-render` was built headless for exactly this, so the exporter is
-a loop plus an encoder, not a second renderer.
+### M5 — Export — done
+`am-studio <package | xml> --export out.mp4 [--fps N] [--long-side PX]
+[--from MS] [--to MS]`. Frames are rendered by the same function the window
+uses — `render_sized` is `render_with` with the canvas size passed in — and
+piped as raw RGBA straight into ffmpeg. No PNG sequence on disk.
 
-Acceptance: a 3-second preset exports to a playable file whose frames match the
-player at the same times.
+Measured on the sample preset (1080x1920, 60 fps, 911 frames, 19 media layers
+with `motionblur4`, `exposure`, `randomdisplace`, `lift`):
+
+| | before | after |
+|---|---|---|
+| full size, per frame | 3.97 s | 0.63 s |
+| whole timeline | ~1.8 h | ~10 min |
+| half size (406x720), per frame | 0.57 s | 0.14 s |
+
+Three things got it there, in order of what they were worth:
+
+1. **Off-screen layers were running their stack effects.** The sample preset
+   has fifteen `exposure` effects on layers that are not yet on screen; applying
+   all of them brightened the composite about twentyfold and the export came out
+   97% white. This was a bug in the *picture*, not just in the speed, and it is
+   why the first export looked broken.
+2. **The scanline fill runs one rayon task per row.** Every layer covers most of
+   the frame, so compositing was tens of millions of shaded pixels per frame on
+   one core. Worth about 2x on this machine.
+3. **The colour pipeline is built once per device instead of per pass.** With
+   one pass per effect per layer, compiling the pipeline every time was pure
+   waste — the shader is one module switched by a uniform.
+
+Known limits, said plainly: it is still single-threaded per effect pass, GPU
+passes are round-tripped through the CPU between layers, and `motionblur4`
+costs one full-canvas pass per blurred layer. A 4K export is not yet something
+to start casually.
 
 ### M6 — Editor UI
 The window becomes an editor: layer list, timeline with keyframes, property

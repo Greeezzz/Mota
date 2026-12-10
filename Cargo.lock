@@ -119,6 +119,7 @@ dependencies = [
  "am-text",
  "gpui",
  "image",
+ "rayon",
  "zip",
 ]
 

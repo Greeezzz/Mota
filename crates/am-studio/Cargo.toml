@@ -17,6 +17,9 @@ am-media = { workspace = true }
 am-render = { path = "../am-render" }
 gpui = "0.2.2"
 image = "0.25"
+# Compositing is per-pixel and every layer covers the frame; one core is not
+# enough for an export.
+rayon = "1.10"
 
 [dev-dependencies]
 zip = { version = "2.2", default-features = false, features = ["deflate"] }

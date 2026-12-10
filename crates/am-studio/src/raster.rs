@@ -10,6 +10,7 @@ use am_core::scene::{Fill, Gradient, GradientKind, Layer, LayerKind, Scene, Text
 use am_core::Color;
 use am_media::{Image, MediaStore};
 use am_render::{classify, EffectKind, Frame, Gpu, LayerBox, PixelEffect};
+use rayon::prelude::*;
 
 use crate::path;
 
@@ -36,7 +37,23 @@ pub fn render_with(
     media: Option<&MediaStore>,
 ) -> Frame {
     let (w, h) = preview_size(scene);
-    let mut canvas = Frame::new(w, h);
+    render_sized(scene, playhead_ms, gpu, media, w, h)
+}
+
+/// The same draw, into a frame of a chosen size.
+///
+/// The whole renderer is parameterised by the canvas, so exporting at the
+/// scene's own resolution is the same code path as previewing it — there is no
+/// second renderer to keep in step.
+pub fn render_sized(
+    scene: &Scene,
+    playhead_ms: f64,
+    gpu: Option<&Gpu>,
+    media: Option<&MediaStore>,
+    w: u32,
+    h: u32,
+) -> Frame {
+    let mut canvas = Frame::new(w.max(1), h.max(1));
 
     // Premultiplied background: alpha is 1, so it is stored as-is.
     fill_all(&mut canvas, scene.bg_color);
@@ -108,7 +125,18 @@ fn draw_layers(
         // Non-local effects act on the composite, so they run last. The ones
         // that read the backdrop (`lift`) need the canvas as it was *before*
         // this layer touched it, so it is snapshotted here.
-        let mut stack = pixel_effects(layer, t, false);
+        //
+        // A hidden layer, or one outside its time window, has no business
+        // touching the canvas at all — and this is not cosmetic: the sample
+        // preset puts fifteen `exposure` effects on layers that are simply not
+        // on screen yet, and running them brightened the composite until the
+        // whole frame went white.
+        let on_screen = local.is_some() && !layer.hidden;
+        let mut stack = if on_screen {
+            pixel_effects(layer, t, false)
+        } else {
+            Vec::new()
+        };
         // Motion blur is the one effect whose parameters are not in the file: it
         // blurs by how far the layer moved since the previous frame, so the
         // renderer measures that here and hands it over in UV.
@@ -214,7 +242,6 @@ fn draw_layers(
 
         // Non-local effects act on the composite, so they run last: after the
         // layer and its children are down, and over the whole canvas.
-        let stack = pixel_effects(layer, t, false);
         if !stack.is_empty() {
             if let Some(gpu) = gpu {
                 let comp = backdrop.as_ref().map(|frame| gpu.upload(frame));
@@ -772,11 +799,21 @@ impl Mat {
 /// `local` selects which half of the list to build: `locallyApplied="true"`
 /// effects run on the layer's own pixels, the rest run on the composite after
 /// the layer and its children are down.
+fn skipped_for_debug(id: &str) -> bool {
+    static SKIP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let list = SKIP.get_or_init(|| std::env::var("AM_SKIP_FX").unwrap_or_default());
+    !list.is_empty() && list.split(',').any(|name| id.contains(name.trim()))
+}
+
 fn pixel_effects(layer: &Layer, t: f32, local: bool) -> Vec<PixelEffect> {
     layer
         .effects
         .iter()
         .filter(|effect| effect.locally_applied == local)
+        // `AM_SKIP_FX=motionblur4,sharpen` drops effects by id substring. Only
+        // for measuring where a render's time goes; it changes the picture, so
+        // nothing in the app sets it.
+        .filter(|effect| !skipped_for_debug(&effect.id))
         .filter_map(|effect| {
             // Sensible defaults come from each effect's `<params>` block, so a
             // preset that leaves a value out behaves like the app would.
@@ -1000,12 +1037,19 @@ fn fill_polygon(frame: &mut Frame, points: &[[f32; 2]], color: Color, alpha: f32
 /// Scanline fill with exact horizontal coverage, where each covered pixel's
 /// colour comes from `shade(screen_x, screen_y)` — pixel centres, in frame
 /// coordinates. A flat fill is the special case that ignores the arguments.
-fn fill_polygon_with(frame: &mut Frame, points: &[[f32; 2]], shade: impl Fn(f32, f32) -> [f32; 4]) {
+fn fill_polygon_with(
+    frame: &mut Frame,
+    points: &[[f32; 2]],
+    shade: impl Fn(f32, f32) -> [f32; 4] + Sync,
+) {
     if points.len() < 3 {
         return;
     }
     let w = frame.width as i32;
     let h = frame.height as i32;
+    if w <= 0 || h <= 0 {
+        return;
+    }
 
     let min_y = points
         .iter()
@@ -1020,68 +1064,73 @@ fn fill_polygon_with(frame: &mut Frame, points: &[[f32; 2]], shade: impl Fn(f32,
         .ceil()
         .min(h as f32 - 1.0) as i32;
 
-    let mut crossings = Vec::with_capacity(8);
-
-    for y in min_y..=max_y {
-        if y < 0 || y >= h {
-            continue;
-        }
-        let sy = y as f32 + 0.5;
-        crossings.clear();
-
-        for i in 0..points.len() {
-            let a = points[i];
-            let b = points[(i + 1) % points.len()];
-            let straddles = (a[1] <= sy && b[1] > sy) || (b[1] <= sy && a[1] > sy);
-            if !straddles {
-                continue;
+    // Rows are independent, and every layer covers most of the frame, so this
+    // is the one loop worth spreading across cores: for a 1080x1920 export it
+    // is tens of millions of shaded pixels per frame.
+    let stride = w as usize;
+    frame
+        .data
+        .par_chunks_mut(stride * 4)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let y = y as i32;
+            if y < min_y || y > max_y {
+                return;
             }
-            let t = (sy - a[1]) / (b[1] - a[1]);
-            crossings.push(a[0] + t * (b[0] - a[0]));
-        }
-        if crossings.len() < 2 {
-            continue;
-        }
-        crossings.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-
-        for pair in crossings.chunks_exact(2) {
-            let x0 = pair[0].max(0.0);
-            let x1 = pair[1].min(w as f32);
-            if x1 <= x0 {
-                continue;
-            }
-            let first = x0.floor() as i32;
-            let last = (x1.ceil() as i32 - 1).min(w - 1);
-            for x in first..=last {
-                if x < 0 {
+            let sy = y as f32 + 0.5;
+            let mut crossings: Vec<f32> = Vec::with_capacity(8);
+            for i in 0..points.len() {
+                let a = points[i];
+                let b = points[(i + 1) % points.len()];
+                let straddles = (a[1] <= sy && b[1] > sy) || (b[1] <= sy && a[1] > sy);
+                if !straddles {
                     continue;
                 }
-                let left = x0.max(x as f32);
-                let right = x1.min(x as f32 + 1.0);
-                let coverage = (right - left).clamp(0.0, 1.0);
-                if coverage <= 0.0 {
+                let t = (sy - a[1]) / (b[1] - a[1]);
+                crossings.push(a[0] + t * (b[0] - a[0]));
+            }
+            if crossings.len() < 2 {
+                return;
+            }
+            crossings.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+
+            for pair in crossings.as_chunks::<2>().0 {
+                let x0 = pair[0].max(0.0);
+                let x1 = pair[1].min(w as f32);
+                if x1 <= x0 {
                     continue;
                 }
-                let src = shade(x as f32 + 0.5, sy);
-                blend_premultiplied(frame, x as u32, y as u32, &src, coverage);
+                let first = x0.floor() as i32;
+                let last = (x1.ceil() as i32 - 1).min(w - 1);
+                for x in first..=last {
+                    if x < 0 {
+                        continue;
+                    }
+                    let left = x0.max(x as f32);
+                    let right = x1.min(x as f32 + 1.0);
+                    let coverage = (right - left).clamp(0.0, 1.0);
+                    if coverage <= 0.0 {
+                        continue;
+                    }
+                    let src = shade(x as f32 + 0.5, sy);
+                    blend_row(row, x as usize, &src, coverage);
+                }
             }
-        }
-    }
+        });
 }
 
-fn blend_premultiplied(frame: &mut Frame, x: u32, y: u32, src: &[f32; 4], coverage: f32) {
-    let i = ((y as usize) * (frame.width as usize) + x as usize) * 4;
+fn blend_row(row: &mut [u8], x: usize, src: &[f32; 4], coverage: f32) {
     let a = (src[3] * coverage).clamp(0.0, 1.0);
     if a <= 0.0 {
         return;
     }
-    let sr = src[0] * coverage;
-    let sg = src[1] * coverage;
-    let sb = src[2] * coverage;
     let inv = 1.0 - a;
-
-    let d = &mut frame.data[i..i + 4];
-    for (k, s) in [(0, sr), (1, sg), (2, sb)] {
+    let d = &mut row[x * 4..x * 4 + 4];
+    for (k, s) in [
+        (0, src[0] * coverage),
+        (1, src[1] * coverage),
+        (2, src[2] * coverage),
+    ] {
         let dst = d[k] as f32 / 255.0;
         d[k] = to_u8(s + dst * inv);
     }
@@ -2260,6 +2309,57 @@ mod tests {
             (bright[0] as i32 - 230).abs() <= 2,
             "lighten(200, 230) = 230, got {}",
             bright[0]
+        );
+    }
+
+
+    /// A layer that is hidden, or whose window has not opened yet, must not
+    /// touch the composite. The sample preset puts fifteen `exposure` effects on
+    /// layers that are still off screen; running them washed the frame out to
+    /// white, which is how this was found.
+    #[test]
+    fn a_stack_effect_on_a_layer_that_is_not_on_screen_does_nothing() {
+        let scene = |extra: &str| {
+            format!(
+                r##"<scene title="off" width="100" height="100" totalTime="1000" fps="30">
+  <shape id="1" label="bg" startTime="0" endTime="1000" fillType="color">
+    <transform><location value="50,50"/></transform>
+    <fillColor value="#FF404040"/>
+    <path d="M -50 -50L 50 -50L 50 50L -50 50L -50 -50Z"/>
+  </shape>
+  <shape id="2" label="ghost" startTime="0" endTime="1000" fillType="color"{extra}>
+    <transform><location value="50,50"/></transform>
+    <fillColor value="#FF000000"/>
+    <path d="M -5 -5L 5 -5L 5 5L -5 5L -5 -5Z"/>
+    <effect id="com.alightcreative.effects.exposure" locallyApplied="false">
+      <property name="exposure" type="float" value="3.0"/>
+    </effect>
+  </shape>
+</scene>"##
+            )
+        };
+
+        let hidden = render_with(
+            &parse_scene(&scene(r#" hidden="true""#)).expect("parses"),
+            100.0,
+            Some(gpu()),
+            None,
+        )
+        .get(50, 50);
+        assert!(
+            (hidden[0] as i32 - 64).abs() <= 2,
+            "a hidden layer's exposure must not brighten the backdrop, got {}",
+            hidden[0]
+        );
+
+        // The same layer, visible, is what proves the effect is otherwise live.
+        // Far from the little black square, so only the exposure is measured.
+        let shown = render_with(&parse_scene(&scene("")).expect("parses"), 100.0, Some(gpu()), None)
+            .get(80, 80);
+        assert!(
+            shown[0] > 200,
+            "a visible layer's exposure should brighten the composite, got {}",
+            shown[0]
         );
     }
 

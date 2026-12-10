@@ -7,6 +7,7 @@
 //!
 //! Keys: Space play/pause · ←/→ one frame · Home/End · R restart.
 
+mod export;
 mod path;
 mod raster;
 
@@ -34,6 +35,37 @@ struct Loaded {
     /// text renders in whatever the system falls back to, which is a silent
     /// wrong answer rather than a visible failure.
     missing_fonts: Vec<String>,
+}
+
+/// Opens a package or a bare XML and renders it to video.
+///
+/// A bare XML carries no media, so its layers draw their placeholder tint —
+/// said out loud rather than exporting a file that quietly looks wrong.
+fn export_to(source: &std::path::Path, options: &export::Options) -> Result<u32, String> {
+    let gpu = Gpu::new();
+    let is_xml = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("xml"));
+    let (scene, media) = if is_xml {
+        let text = std::fs::read_to_string(source).map_err(|e| format!("{}: {e}", source.display()))?;
+        (parse_scene(&text).map_err(|e| format!("{e:?}"))?, MediaStore::new())
+    } else {
+        let pkg = open_package(&source.to_string_lossy()).map_err(|e| format!("{e:?}"))?;
+        if !pkg.missing.is_empty() {
+            eprintln!(
+                "warning: {} media file(s) missing from the package: {}",
+                pkg.missing.len(),
+                pkg.missing.join(", ")
+            );
+        }
+        let store = media_store_for(&pkg);
+        (pkg.scene, store)
+    };
+    if is_xml {
+        eprintln!("note: an XML alone carries no media; layers will show placeholder tints");
+    }
+    export::run(&scene, &media, gpu.as_ref(), options)
 }
 
 struct Player {
@@ -359,7 +391,60 @@ impl Player {
 }
 
 fn main() {
-    let source = std::env::args().nth(1).map(PathBuf::from);
+    let mut args = std::env::args().skip(1).peekable();
+    let source = args.next().map(PathBuf::from);
+    // `--export out.mp4 [--fps N] [--long-side PX] [--from MS] [--to MS]`
+    // renders instead of opening a window: the same pipeline, no window, so a
+    // headless machine can produce video.
+    let mut options: Option<export::Options> = None;
+    while let Some(flag) = args.next() {
+        let mut value = || args.next().unwrap_or_default();
+        match flag.as_str() {
+            "--export" => {
+                options = Some(export::Options {
+                    out: value(),
+                    fps: None,
+                    long_side: None,
+                    from_ms: None,
+                    to_ms: None,
+                })
+            }
+            "--fps" => {
+                if let Some(o) = options.as_mut() {
+                    o.fps = value().parse().ok();
+                }
+            }
+            "--long-side" => {
+                if let Some(o) = options.as_mut() {
+                    o.long_side = value().parse().ok();
+                }
+            }
+            "--from" => {
+                if let Some(o) = options.as_mut() {
+                    o.from_ms = value().parse().ok();
+                }
+            }
+            "--to" => {
+                if let Some(o) = options.as_mut() {
+                    o.to_ms = value().parse().ok();
+                }
+            }
+            other => eprintln!("ignoring unknown flag {other}"),
+        }
+    }
+    if let (Some(source), Some(options)) = (&source, options) {
+        std::process::exit(match export_to(source, &options) {
+            Ok(frames) => {
+                println!("wrote {} frames to {}", frames, options.out);
+                0
+            }
+            Err(message) => {
+                eprintln!("export failed: {message}");
+                1
+            }
+        });
+    }
+
     if let Some(p) = &source {
         println!("opening {}", p.display());
     }
