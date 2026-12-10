@@ -301,16 +301,16 @@ fn draw_one(
     }
 
     let half = [ctx.canvas_w as f32 / 2.0, ctx.canvas_h as f32 / 2.0];
-    let points: Vec<[f32; 2]> = poly
-        .iter()
-        .map(|p| {
-            let [sx, sy] = matrix.apply(*p);
-            [
-                half[0] + (sx - ctx.scene_center[0]) * ctx.scale,
-                half[1] + (sy - ctx.scene_center[1]) * ctx.scale,
-            ]
-        })
-        .collect();
+    // Layer-local to canvas pixels: the transform's scene units, then the
+    // preview's own scale and centring.
+    let to_canvas = |p: [f32; 2]| {
+        let [sx, sy] = matrix.apply(p);
+        [
+            half[0] + (sx - ctx.scene_center[0]) * ctx.scale,
+            half[1] + (sy - ctx.scene_center[1]) * ctx.scale,
+        ]
+    };
+    let points: Vec<[f32; 2]> = poly.iter().map(|p| to_canvas(*p)).collect();
 
     let chain = pixel_effects(layer, t, true);
     let bounds = bbox(&poly);
@@ -335,7 +335,7 @@ fn draw_one(
             // before it is stacked: a blur must not smear what is underneath.
             let mut layer_frame = Frame::new(ctx.canvas_w, ctx.canvas_h);
             draw(&mut layer_frame);
-            let bounds = layer_box(&points, ctx.canvas_w, ctx.canvas_h);
+            let bounds = layer_box(&poly, to_canvas, ctx.canvas_w, ctx.canvas_h);
             // The backdrop is the canvas as it stands, which is exactly what
             // sits below this layer — nothing has been stacked on top yet.
             let comp = chain
@@ -492,22 +492,38 @@ fn draw_gradient(
 
 /// The drawn polygon's bounding box in 0..1 UV. Effects that measure from the
 /// layer's centre — vignette, pixelate — need to know where the layer is.
-fn layer_box(points: &[[f32; 2]], canvas_w: u32, canvas_h: u32) -> LayerBox {
-    let mut min = [f32::INFINITY; 2];
-    let mut max = [f32::NEG_INFINITY; 2];
-    for p in points {
-        for i in 0..2 {
-            min[i] = min[i].min(p[i]);
-            max[i] = max[i].max(p[i]);
-        }
-    }
-    if !min[0].is_finite() || !max[0].is_finite() {
+/// The layer's own box, mapped by its transform.
+///
+/// This is the original's `acLayerToScreen` pair: the effects that measure from
+/// the layer's centre need the box in layer space, carried through the
+/// transform, not the axis-aligned bounds of the drawn polygon. The two agree
+/// while the layer is upright and diverge as soon as it rotates — the bounds
+/// grow with the rotation, so a vignette on a rotated layer fades in the wrong
+/// place and a pixelate gets the wrong cell size.
+fn layer_box(
+    local: &[[f32; 2]],
+    to_canvas: impl Fn([f32; 2]) -> [f32; 2],
+    canvas_w: u32,
+    canvas_h: u32,
+) -> LayerBox {
+    let b = bbox(local);
+    let [x0, y0, x1, y1] = b;
+    if x1 <= x0 || y1 <= y0 {
         return LayerBox::default();
     }
     let (w, h) = (canvas_w.max(1) as f32, canvas_h.max(1) as f32);
+    let c_local = [(x0 + x1) * 0.5, (y0 + y1) * 0.5];
+    let (hx, hy) = ((x1 - x0) * 0.5, (y1 - y0) * 0.5);
+
+    let center = to_canvas(c_local);
+    let ex = to_canvas([c_local[0] + hx, c_local[1]]);
+    let ey = to_canvas([c_local[0], c_local[1] + hy]);
     LayerBox {
-        center: [(min[0] + max[0]) * 0.5 / w, (min[1] + max[1]) * 0.5 / h],
-        size: [(max[0] - min[0]) / w, (max[1] - min[1]) / h],
+        center: [center[0] / w, center[1] / h],
+        // Differences, so the translation cancels and the layer's own axes
+        // come through the rotation and scale intact.
+        ex: [(ex[0] - center[0]) / w, (ex[1] - center[1]) / h],
+        ey: [(ey[0] - center[0]) / w, (ey[1] - center[1]) / h],
     }
 }
 
@@ -1143,6 +1159,97 @@ mod tests {
         );
     }
 
+    // ------------------------------------------------------------- layer box
+
+    /// The box an effect measures from has to be the layer's own, carried
+    /// through the transform. A bounding box of the drawn polygon would be a
+    /// square here, because a 240x60 rectangle at 45 degrees has square bounds —
+    /// which is exactly the bug this test exists to catch.
+    #[test]
+    fn layer_box_follows_the_layer_through_rotation() {
+        let angle = std::f32::consts::FRAC_PI_4;
+        let (c, s) = (angle.cos(), angle.sin());
+        // Rotate by 45 degrees about the canvas centre.
+        let mat = Mat([c, s, -c, s, 200.0, 200.0]);
+        let local = vec![
+            [-120.0, -30.0],
+            [120.0, -30.0],
+            [120.0, 30.0],
+            [-120.0, 30.0],
+        ];
+        let box_ = layer_box(&local, |p| mat.apply(p), 400, 400);
+
+        let len = |v: [f32; 2]| (v[0] * v[0] + v[1] * v[1]).sqrt();
+        // 120 px half-width and 30 px half-height, normalised by 400.
+        assert!(
+            (len(box_.ex) - 120.0 / 400.0).abs() < 1e-3,
+            "ex should be half the long side: {:?}",
+            box_.ex
+        );
+        assert!(
+            (len(box_.ey) - 30.0 / 400.0).abs() < 1e-3,
+            "ey should be half the short side: {:?}",
+            box_.ey
+        );
+        // The axes must be perpendicular and at 45 degrees, i.e. carried by the
+        // rotation rather than left axis-aligned.
+        assert!(box_.ex[0].abs() > 0.2 && box_.ey[1].abs() > 0.05);
+        assert!(
+            (box_.ex[0].abs() - box_.ex[1].abs()).abs() < 1e-3,
+            "ex should sit on the diagonal: {:?}",
+            box_.ex
+        );
+        assert!((box_.size()[0] / box_.size()[1] - 4.0).abs() < 0.05);
+    }
+
+    /// The falloff has to use the layer's own box. A 240x60 layer at 45
+    /// degrees has square *bounds*, so an axis-aligned box makes the vignette
+    /// fade by screen position instead of by the layer's shape. Two points at
+    /// the same fraction of their own axis must therefore come out the same
+    /// colour, and the same points under an axis-aligned box would not.
+    #[test]
+    fn vignette_measures_the_rotated_layer_not_its_bounds() {
+        let scene = am_import::parse_scene(
+            r##"<scene width="400" height="400" totalTime="1000" fps="30">
+  <shape id="1" startTime="0" endTime="1000" fillType="color">
+    <transform>
+      <location value="200,200"/><rotation value="45"/><scale value="1,1"/><anchor value="0,0"/>
+    </transform>
+    <fillColor value="#FFFFFFFF"/>
+    <path d="M -120 -30L 120 -30L 120 30L -120 30Z"/>
+    <effect id="com.alightcreative.effects.vignette" locallyApplied="true">
+      <property name="scale" type="float" value="1.0"/>
+      <property name="roundness" type="float" value="0.0"/>
+      <property name="feather" type="float" value="0.2"/>
+      <property name="strength" type="float" value="1.0"/>
+    </effect>
+  </shape>
+</scene>"##,
+        )
+        .expect("parses");
+        let frame = render_with(&scene, 500.0, Some(gpu()), None);
+        let lum = |c: [u8; 3]| c[0] as u32 + c[1] as u32 + c[2] as u32;
+
+        // 110 px along the long axis (s = 110/120) and 27.5 px along the short
+        // one (t = 27.5/30) — both at the same 0.92 of their half-extent, both
+        // well inside the shape.
+        let along_the_length = corner(&frame, 278, 278);
+        let across_the_width = corner(&frame, 181, 219);
+
+        assert!(
+            lum(along_the_length) > 0 && lum(across_the_width) > 0,
+            "both samples must be inside the layer: {along_the_length:?} {across_the_width:?}"
+        );
+        assert!(
+            lum(along_the_length).abs_diff(lum(across_the_width)) < 24,
+            "the same fraction of each axis should shade the same, got              {} along the length and {} across the width",
+            lum(along_the_length),
+            lum(across_the_width)
+        );
+        // ...and the effect has to have done something at all.
+        assert!(lum(along_the_length) < 3 * 255);
+    }
+
     // -------------------------------------------------------------- gradient
 
     /// A square layer filling the middle of the canvas, with a gradient fill.
@@ -1505,10 +1612,7 @@ mod tests {
 
     fn through(effect: PixelEffect) -> Frame {
         let g = gpu();
-        let box_ = LayerBox {
-            center: [0.5, 0.5],
-            size: [1.0, 1.0],
-        };
+        let box_ = LayerBox::default();
         let out = am_render::apply_chain(g, g.upload(&two_tone()), &[effect], box_, None);
         g.read(&out)
     }

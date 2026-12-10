@@ -93,24 +93,35 @@ impl ColorKind {
 
 /// Where the layer sits on the canvas, in 0..1 UV.
 ///
-/// Effects that fade or tile around the layer need this: the original calls it
-/// `acLayerNorm` and derives it from the layer's own bounds. Using the bounding
-/// box of the drawn polygon is not identical for a rotated or sheared layer —
-/// the original keeps the box in layer space and maps each sample through
-/// `acLayerToScreen`. Approximation, stated rather than hidden: for an upright
-/// layer the two agree exactly, and for a rotated one the falloff is measured
-/// against the axis-aligned box instead of the rotated one.
+/// `ex` and `ey` are the layer's own half-axes, already mapped through the
+/// layer transform: the box spans `center ± ex` and `center ± ey`. An oriented
+/// box rather than a centre and a size, because the effects that measure from
+/// the layer's centre (vignette, pixelate, kaleidoscope, offset) sample through
+/// `acLayerNorm`, and the original keeps that box in layer space. A bounding
+/// box of the drawn polygon agrees only while the layer is upright; rotated 45
+/// degrees it grows by sqrt(2) and the falloff moves.
 #[derive(Clone, Copy, Debug)]
 pub struct LayerBox {
     pub center: [f32; 2],
-    pub size: [f32; 2],
+    pub ex: [f32; 2],
+    pub ey: [f32; 2],
+}
+
+impl LayerBox {
+    /// Width and height, in the same normalised units. Used where an effect
+    /// only wants the aspect ratio.
+    pub fn size(&self) -> [f32; 2] {
+        let len = |v: [f32; 2]| (v[0] * v[0] + v[1] * v[1]).sqrt() * 2.0;
+        [len(self.ex), len(self.ey)]
+    }
 }
 
 impl Default for LayerBox {
     fn default() -> Self {
         Self {
             center: [0.5, 0.5],
-            size: [1.0, 1.0],
+            ex: [0.5, 0.0],
+            ey: [0.0, 0.5],
         }
     }
 }
@@ -125,7 +136,8 @@ pub struct ColorParams {
     /// no effect here needs more than one toggle and `a` and `b` are full.
     pub color: [f32; 4],
     pub layer_center: [f32; 2],
-    pub layer_size: [f32; 2],
+    pub layer_ex: [f32; 2],
+    pub layer_ey: [f32; 2],
 }
 
 /// The derived version would leave `layer_size` at zero, and every effect that
@@ -138,7 +150,8 @@ impl Default for ColorParams {
             b: [0.0; 4],
             color: [0.0; 4],
             layer_center: layer.center,
-            layer_size: layer.size,
+            layer_ex: layer.ex,
+            layer_ey: layer.ey,
         }
     }
 }
@@ -163,8 +176,17 @@ impl ColorParams {
 
     pub fn with_layer(mut self, layer: LayerBox) -> Self {
         self.layer_center = layer.center;
-        // Clamped so a degenerate box cannot divide by zero in the shader.
-        self.layer_size = [layer.size[0].max(1.0e-6), layer.size[1].max(1.0e-6)];
+        // Clamped so a degenerate axis cannot divide by zero in the shader.
+        let clamp = |v: [f32; 2]| {
+            let len = (v[0] * v[0] + v[1] * v[1]).sqrt();
+            if len < 1.0e-6 {
+                [1.0e-6, 0.0]
+            } else {
+                v
+            }
+        };
+        self.layer_ex = clamp(layer.ex);
+        self.layer_ey = clamp(layer.ey);
         self
     }
 }
@@ -178,7 +200,10 @@ struct Params {
     b: [f32; 4],
     color: [f32; 4],
     layer_center: [f32; 2],
-    layer_size: [f32; 2],
+    layer_ex: [f32; 2],
+    layer_ey: [f32; 2],
+    /// Pads the struct to the 16-byte multiple a uniform buffer requires.
+    _tail: [f32; 2],
 }
 
 const WGSL: &str = r#"
@@ -191,7 +216,9 @@ struct Params {
     b: vec4<f32>,
     color: vec4<f32>,
     layer_center: vec2<f32>,
-    layer_size: vec2<f32>,
+    layer_ex: vec2<f32>,
+    layer_ey: vec2<f32>,
+    _tail: vec2<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Params;
@@ -260,17 +287,25 @@ fn fmod1(v: f32, y: f32) -> f32 {
 }
 
 /// Screen UV to layer-normalised UV — the original's `acLayerNorm`.
+///
+/// Solves `d = ex*s + ey*t` for the half-extents, so it is exact for a rotated
+/// (or mirrored, or non-uniformly scaled) layer: the box is the layer's own,
+/// carried through its transform, not an axis-aligned stand-in.
 fn layer_norm(uv: vec2<f32>) -> vec2<f32> {
-    let origin = u.layer_center - u.layer_size * 0.5;
-    return (uv - origin) / u.layer_size;
+    let d = uv - u.layer_center;
+    let det = u.layer_ex.x * u.layer_ey.y - u.layer_ex.y * u.layer_ey.x;
+    // A collapsed box is already clamped on the host; this is the belt to that
+    // brace, so a bad value cannot turn the whole layer into NaN.
+    let safe = select(det, 1.0e-6, abs(det) < 1.0e-9);
+    let s = (d.x * u.layer_ey.y - d.y * u.layer_ey.x) / safe;
+    let t = (-d.x * u.layer_ex.y + d.y * u.layer_ex.x) / safe;
+    return vec2<f32>(s, t) * 0.5 + vec2<f32>(0.5, 0.5);
 }
 
-/// The inverse of `layer_norm`, standing in for the original's
-/// `acLayerToScreen`. That is a full matrix there, so this is exact for an
-/// upright layer and an approximation once it is rotated — the same trade the
-/// layer box already makes for `vignette` and `pixelate`.
+/// The inverse of `layer_norm` — the original's `acLayerToScreen`.
 fn layer_to_screen(p: vec2<f32>) -> vec2<f32> {
-    return p * u.layer_size + (u.layer_center - u.layer_size * 0.5);
+    let q = (p - vec2<f32>(0.5, 0.5)) * 2.0;
+    return u.layer_center + u.layer_ex * q.x + u.layer_ey * q.y;
 }
 
 // The usual branchless rgb<->hsv from the original's blend shaders, kept as it
@@ -668,7 +703,7 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
             let rad = seg * 0.0174533;
             let offset_rad = u.a.y * 0.0174533;
             let origin = vec2<f32>(u.b.x, -u.b.y) / 1000.0 + vec2<f32>(0.5);
-            let aspect = u.layer_size.x / max(u.layer_size.y, 0.000001);
+            let aspect = length(u.layer_ex) / max(length(u.layer_ey), 0.000001);
 
             var pos = layer_norm(v.uv) - origin;
             pos.x = pos.x * aspect;
@@ -809,7 +844,9 @@ pub fn apply_color(
         b: params.b,
         color: params.color,
         layer_center: params.layer_center,
-        layer_size: params.layer_size,
+        layer_ex: params.layer_ex,
+        layer_ey: params.layer_ey,
+        _tail: [0.0; 2],
     };
     let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("color_effect params"),

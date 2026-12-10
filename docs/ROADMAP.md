@@ -105,6 +105,13 @@ Cheap wins first, ordered by (value × certainty) / cost.
   `vibrance-saturation`, `rgb-gamma`, `highlight-shadow`, `threshold`,
   `sharpen`, `kaleidoscope`, `offset`. Remaining easy ones: `gradientmap`,
   `dblur`, `zoomblur2`, `pixelate2`, `dissolve`, `palette-map`.
+- **`acLayerToScreen` — done.** Effects that measure from the layer's centre
+  (vignette, pixelate, kaleidoscope, offset) sample through the layer's own
+  box carried through its transform, as an oriented box (`center`, `ex`, `ey`)
+  rather than axis-aligned bounds. The bounds agreed only while the layer was
+  upright: at 45 degrees a 240x60 layer has square bounds, so the falloff and
+  the cell size came out wrong, silently.
+
 - **Gradient fills — done.** `linear`, `radial` and `sweep` sampled per pixel
   through the layer's inverse transform, so the ramp rotates and scales with
   the layer instead of staying axis-aligned. `start`/`end` are normalised in
