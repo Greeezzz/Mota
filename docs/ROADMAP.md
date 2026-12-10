@@ -124,6 +124,13 @@ Cheap wins first, ordered by (value × certainty) / cost.
   keys its noise on the layer's *axis-aligned* size, as the original does, so
   the pattern does not turn with a rotated layer — the one place here where not
   using the oriented box is the faithful choice.
+- **Clipping masks — done.** `clippingMask="true"` on an element keeps it only
+  where the element below it shows. The mask source is that element rendered on
+  its own — its transform, its children, its effects — rather than the composite
+  underneath, because clipping to the composite would also clip to the backdrop
+  and to anything further back. A hidden mask source masks everything out, which
+  follows from it being the rendered appearance rather than the outline.
+
 - **`acLayerToScreen` — done.** Effects that measure from the layer's centre
   (vignette, pixelate, kaleidoscope, offset) sample through the layer's own
   box carried through its transform, as an oriented box (`center`, `ex`, `ey`)

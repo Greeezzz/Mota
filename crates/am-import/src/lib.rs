@@ -397,6 +397,9 @@ fn layer_from_attrs(e: &BytesStart<'_>, tag: &str) -> Layer {
         effects: Vec::new(),
         children: Vec::new(),
         hidden: attr(e, "hidden").map(|v| v == "true").unwrap_or(false),
+        clipping_mask: attr(e, "clippingMask")
+            .map(|v| v == "true")
+            .unwrap_or(false),
     }
 }
 
@@ -806,6 +809,17 @@ mod tests {
         assert_eq!(s.layers.len(), 1);
         assert_eq!(s.layers[0].children.len(), 2);
         assert_eq!(s.all_layers().len(), 3);
+    }
+
+    #[test]
+    fn clipping_mask_is_read_only_when_present() {
+        let xml = r##"<scene width="100" height="100" totalTime="1000" fps="30">
+  <shape id="1" startTime="0" endTime="1000" fillType="color"/>
+  <shape id="2" startTime="0" endTime="1000" fillType="color" clippingMask="true"/>
+</scene>"##;
+        let s = parse_scene(xml).unwrap();
+        assert!(!s.layers[0].clipping_mask, "absent means off");
+        assert!(s.layers[1].clipping_mask);
     }
 
     #[test]

@@ -93,7 +93,7 @@ fn draw_layers(
     parent: Mat,
     parent_opacity: f32,
 ) {
-    for layer in layers {
+    for (index, layer) in layers.iter().enumerate() {
         let local = layer.local_time(playhead_ms);
         let t = local.unwrap_or(0.0);
 
@@ -109,18 +109,57 @@ fn draw_layers(
             // Video starts at the layer's own start, like the original: a layer
             // that begins halfway through the scene plays from its first frame.
             let time_s = ((playhead_ms - layer.start_time as f64) / 1000.0).max(0.0);
-            draw_one(
-                canvas,
-                layer,
-                ctx,
-                matrix,
-                &xf,
-                t,
-                time_s,
-                parent_opacity,
-                gpu,
-                media,
-            );
+            let below = index
+                .checked_sub(1)
+                .and_then(|previous| layers.get(previous));
+            match (layer.clipping_mask, below) {
+                (true, Some(below)) => {
+                    // The mask is the layer underneath on its own, drawn the
+                    // same way it would be for real — its transform, its
+                    // children, its effects. Clipping to the composite instead
+                    // would also clip to anything further back, and to the
+                    // backdrop, which is not what the format says.
+                    let mut mask = Frame::new(ctx.canvas_w, ctx.canvas_h);
+                    draw_layers(
+                        &mut mask,
+                        std::slice::from_ref(below),
+                        ctx,
+                        scene,
+                        playhead_ms,
+                        gpu,
+                        media,
+                        parent,
+                        parent_opacity,
+                    );
+                    let mut own = Frame::new(ctx.canvas_w, ctx.canvas_h);
+                    draw_one(
+                        &mut own,
+                        layer,
+                        ctx,
+                        matrix,
+                        &xf,
+                        t,
+                        time_s,
+                        parent_opacity,
+                        gpu,
+                        media,
+                    );
+                    clip_by_alpha(&mut own, &mask);
+                    composite(canvas, &own);
+                }
+                _ => draw_one(
+                    canvas,
+                    layer,
+                    ctx,
+                    matrix,
+                    &xf,
+                    t,
+                    time_s,
+                    parent_opacity,
+                    gpu,
+                    media,
+                ),
+            }
         }
 
         // Children are drawn even when the group has no shape of its own.
@@ -902,6 +941,27 @@ fn blend_premultiplied(frame: &mut Frame, x: u32, y: u32, src: &[f32; 4], covera
 }
 
 /// Stacking one premultiplied image over another: straight source-over.
+/// Keeps `dst` only where `mask` has coverage, which is what a clipping mask
+/// does. Both frames are premultiplied, so scaling every channel by the mask's
+/// alpha keeps that invariant.
+fn clip_by_alpha(dst: &mut Frame, mask: &Frame) {
+    for (d, m) in dst
+        .data
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(mask.data.as_chunks::<4>().0)
+    {
+        let a = m[3] as f32 / 255.0;
+        if a >= 1.0 {
+            continue;
+        }
+        for c in d.iter_mut() {
+            *c = (*c as f32 * a).round() as u8;
+        }
+    }
+}
+
 fn composite(dst: &mut Frame, src: &Frame) {
     let n = dst.data.len().min(src.data.len());
     for i in (0..n).step_by(4) {
@@ -1585,6 +1645,78 @@ mod tests {
             c[0] > 120 && c[2] > 40 && (c[0] as i32 - c[2] as i32).abs() < 200,
             "grey through red-to-navy should be a mix of the two: {c:?}"
         );
+    }
+
+    // ------------------------------------------------------- clipping masks
+
+    fn clip_scene(masked: bool, hide_below: bool) -> am_core::scene::Scene {
+        let clip = if masked {
+            r#" clippingMask="true""#
+        } else {
+            ""
+        };
+        let hidden = if hide_below { r#" hidden="true""# } else { "" };
+        am_import::parse_scene(&format!(
+            r##"<scene width="200" height="200" totalTime="1000" fps="30">
+  <shape id="1" startTime="0" endTime="1000" fillType="color"{hidden}>
+    <transform><location value="100,100"/><scale value="1,1"/><anchor value="0,0"/></transform>
+    <fillColor value="#FFFFFFFF"/>
+    <path d="M -100 -100L 0 -100L 0 100L -100 100Z"/>
+  </shape>
+  <shape id="2" startTime="0" endTime="1000" fillType="color"{clip}>
+    <transform><location value="100,100"/><scale value="1,1"/><anchor value="0,0"/></transform>
+    <fillColor value="#FFFF0000"/>
+    <path d="M -100 -100L 100 -100L 100 100L -100 100Z"/>
+  </shape>
+</scene>"##
+        ))
+        .expect("parses")
+    }
+
+    /// The clipped layer covers the whole frame, so without the mask it paints
+    /// everywhere. With it, only the half where the layer below shows.
+    #[test]
+    fn a_clipping_mask_keeps_only_what_the_layer_below_covers() {
+        let unmasked = render_with(&clip_scene(false, false), 500.0, None, None);
+        assert_eq!(
+            corner(&unmasked, 50, 100),
+            [255, 0, 0],
+            "control: red on the left"
+        );
+        assert_eq!(
+            corner(&unmasked, 150, 100),
+            [255, 0, 0],
+            "control: red on the right"
+        );
+
+        let masked = render_with(&clip_scene(true, false), 500.0, None, None);
+        assert_eq!(
+            corner(&masked, 50, 100),
+            [255, 0, 0],
+            "kept where the mask is"
+        );
+        let right = corner(&masked, 150, 100);
+        assert!(
+            right[0] < 40,
+            "clipped away where the layer below is absent, got {right:?}"
+        );
+    }
+
+    /// The mask is the layer *rendered*, not its outline: hiding it leaves the
+    /// clipped layer with nothing to show through.
+    #[test]
+    fn a_clipping_mask_follows_a_hidden_layer_and_hides_the_result() {
+        let frame = render_with(&clip_scene(true, true), 500.0, None, None);
+        // Red specifically: the backdrop is opaque too, so a coverage count
+        // would just be counting the whole frame.
+        let red = frame
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0] > 40)
+            .count();
+        assert_eq!(red, 0, "nothing should survive, got {red} red pixels");
     }
 
     // ------------------------------------------------------- colour effects

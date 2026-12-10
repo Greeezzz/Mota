@@ -35,6 +35,7 @@ is in [`docs/ROADMAP.md`](docs/ROADMAP.md).
 | Backdrop effects | all 24 `blend-*`, plus `locallyApplied="false"` stack passes |
 | Remaining effects | not started |
 | Gradient fills (linear, radial, sweep) | done, tested |
+| Clipping masks (`clippingMask`) | done, tested |
 | Text (fonts, shaping, layout, drawn into the layer) | done, tested |
 | Media decoding | images in-process, video frames through ffmpeg |
 | Export | not started |

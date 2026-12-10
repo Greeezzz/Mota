@@ -281,6 +281,10 @@ pub struct Layer {
     pub effects: Vec<Effect>,
     pub children: Vec<Layer>,
     pub hidden: bool,
+    /// `clippingMask="true"`: this layer only shows where the layer below it
+    /// shows. The original applies it to the element underneath, i.e. the
+    /// previous sibling in z-order, not to the whole composite.
+    pub clipping_mask: bool,
 }
 
 impl Layer {
@@ -418,6 +422,7 @@ mod tests {
             effects: Vec::new(),
             children: Vec::new(),
             hidden: false,
+            clipping_mask: false,
         }
     }
 
