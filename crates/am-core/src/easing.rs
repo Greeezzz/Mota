@@ -542,9 +542,120 @@ pub fn simplex_noise(x: f32, y: f64) -> f64 {
     70.0 * n
 }
 
+/// 3D simplex noise, the form `randomdisplace` calls.
+///
+/// The 2D version above folds the third argument away, which is fine for
+/// `shake2` (it passes a fixed seed as `y`) but not here: `randomdisplace`
+/// animates through its third argument, so a 2D approximation would make the
+/// effect stand still. Same reimplementation-not-clone rule as above — smooth
+/// and repeatable, not bit-exact.
+pub fn simplex_noise3(x: f64, y: f64, z: f64) -> f64 {
+    const F3: f64 = 1.0 / 3.0;
+    const G3: f64 = 1.0 / 6.0;
+    // The twelve edge midpoints of a cube: the classic 3D gradient set.
+    const GRAD: [(f64, f64, f64); 12] = [
+        (1.0, 1.0, 0.0),
+        (-1.0, 1.0, 0.0),
+        (1.0, -1.0, 0.0),
+        (-1.0, -1.0, 0.0),
+        (1.0, 0.0, 1.0),
+        (-1.0, 0.0, 1.0),
+        (1.0, 0.0, -1.0),
+        (-1.0, 0.0, -1.0),
+        (0.0, 1.0, 1.0),
+        (0.0, -1.0, 1.0),
+        (0.0, 1.0, -1.0),
+        (0.0, -1.0, -1.0),
+    ];
+
+    let s = (x + y + z) * F3;
+    let i = (x + s).floor();
+    let j = (y + s).floor();
+    let k = (z + s).floor();
+    let t = (i + j + k) * G3;
+    let x0 = x - (i - t);
+    let y0 = y - (j - t);
+    let z0 = z - (k - t);
+
+    // Which of the four tetrahedral corners this point is in.
+    let (i1, j1, k1, i2, j2, k2) = if x0 >= y0 {
+        if y0 >= z0 {
+            (1.0, 0.0, 0.0, 1.0, 1.0, 0.0)
+        } else if x0 >= z0 {
+            (1.0, 0.0, 0.0, 1.0, 0.0, 1.0)
+        } else {
+            (0.0, 0.0, 1.0, 1.0, 0.0, 1.0)
+        }
+    } else if y0 < z0 {
+        (0.0, 0.0, 1.0, 0.0, 1.0, 1.0)
+    } else if x0 < z0 {
+        (0.0, 1.0, 0.0, 0.0, 1.0, 1.0)
+    } else {
+        (0.0, 1.0, 0.0, 1.0, 1.0, 0.0)
+    };
+
+    let x1 = x0 - i1 + G3;
+    let y1 = y0 - j1 + G3;
+    let z1 = z0 - k1 + G3;
+    let x2 = x0 - i2 + 2.0 * G3;
+    let y2 = y0 - j2 + 2.0 * G3;
+    let z2 = z0 - k2 + 2.0 * G3;
+    let x3 = x0 - 1.0 + 3.0 * G3;
+    let y3 = y0 - 1.0 + 3.0 * G3;
+    let z3 = z0 - 1.0 + 3.0 * G3;
+
+    let hash = |a: f64, b: f64, c: f64| -> usize {
+        let h = (a as i64).wrapping_mul(374_761_393)
+            ^ (b as i64).wrapping_mul(668_265_263)
+            ^ (c as i64).wrapping_mul(1_274_126_177)
+            ^ 0x5bd1_e995;
+        ((h ^ (h >> 13)) & 0x7fff_ffff) as usize % 12
+    };
+    let corner = |xx: f64, yy: f64, zz: f64, gi: usize| -> f64 {
+        let mut u = 0.6 - xx * xx - yy * yy - zz * zz;
+        if u < 0.0 {
+            0.0
+        } else {
+            u *= u;
+            let (gx, gy, gz) = GRAD[gi];
+            u * u * (gx * xx + gy * yy + gz * zz)
+        }
+    };
+
+    let n = corner(x0, y0, z0, hash(i, j, k))
+        + corner(x1, y1, z1, hash(i + i1, j + j1, k + k1))
+        + corner(x2, y2, z2, hash(i + i2, j + j2, k + k2))
+        + corner(x3, y3, z3, hash(i + 1.0, j + 1.0, k + 1.0));
+    32.0 * n
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `randomdisplace` animates through its third argument, so the noise has to
+    /// care about it — a 2D version folds it away and the effect freezes.
+    #[test]
+    fn simplex_noise3_moves_in_all_three_axes() {
+        // Not half-integers: on a lattice vertex simplex noise is exactly zero,
+        // so a test built from them compares 0 with 0 and passes for the wrong
+        // reason.
+        let base = simplex_noise3(1.3, 2.7, 3.1);
+        assert!(
+            (simplex_noise3(3.9, 2.7, 3.1) - base).abs() > 1e-3,
+            "x matters"
+        );
+        assert!(
+            (simplex_noise3(1.3, 6.1, 3.1) - base).abs() > 1e-3,
+            "y matters"
+        );
+        assert!(
+            (simplex_noise3(1.3, 2.7, 7.4) - base).abs() > 1e-3,
+            "z matters"
+        );
+        assert_eq!(simplex_noise3(1.3, 2.7, 3.1), base, "deterministic");
+        assert!(base.abs() <= 1.05, "in range, got {base}");
+    }
 
     #[test]
     fn linear_is_identity() {

@@ -7,12 +7,16 @@
 //! plainly does not animate, the deviation is called out at the function — see
 //! [`shake2`] in particular.
 
-use crate::easing::simplex_noise;
+use crate::easing::{simplex_noise, simplex_noise3};
 use crate::scene::{Effect, PropValue, TransformSample};
 
 /// What the host hands a script as `env`.
 pub struct Env {
-    /// Position in the layer's own window, 0.0 ..= 1.0.
+    /// Position in the layer's own window, as a fraction 0.0 ..= 1.0.
+    ///
+    /// The scripts use time two ways and need both: `swing2` writes
+    /// `env.time * env.duration` (seconds), `fade` writes `env.time` (fraction).
+    /// The layer clock hands us seconds, so the fraction is computed here.
     pub time: f64,
     /// The layer's window length in seconds.
     pub duration: f64,
@@ -21,12 +25,18 @@ pub struct Env {
 }
 
 impl Env {
-    pub fn new(time: f64, duration: f64, fps: f64) -> Self {
+    /// `seconds` is elapsed time on the layer's own clock.
+    pub fn new(seconds: f64, duration: f64, fps: f64) -> Self {
         let fps = if fps > 0.0 { fps } else { 30.0 };
+        let time = if duration > 0.0 {
+            (seconds / duration).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         Self {
             time,
             duration,
-            frame: time * duration * fps,
+            frame: seconds * fps,
             fps,
         }
     }
@@ -41,9 +51,14 @@ pub const SHAKE2: &str = "com.alightcreative.effects.shake2";
 pub const SWING2: &str = "com.alightcreative.effects.swing2";
 pub const OSCILLATE3: &str = "com.alightcreative.effects.oscillate3";
 pub const SCALE_ASSIST: &str = "com.alightcreative.effects.scaleassist";
+pub const FADE: &str = "com.alightcreative.effects.fade";
+pub const RANDOM_DISPLACE: &str = "com.alightcreative.effects.randomdisplace";
 
 pub fn is_transform_effect(id: &str) -> bool {
-    matches!(id, SHAKE2 | SWING2 | OSCILLATE3 | SCALE_ASSIST)
+    matches!(
+        id,
+        SHAKE2 | SWING2 | OSCILLATE3 | SCALE_ASSIST | FADE | RANDOM_DISPLACE
+    )
 }
 
 /// Applies every transform effect on a layer, in order, to `xf`.
@@ -54,6 +69,8 @@ pub fn apply(effects: &[Effect], xf: &mut TransformSample, env: &Env, t: f32) {
             SWING2 => swing2(effect, xf, env, t),
             OSCILLATE3 => oscillate3(effect, xf, env, t),
             SCALE_ASSIST => scale_assist(effect, xf, t),
+            RANDOM_DISPLACE => random_displace(effect, xf, t),
+            FADE => fade(effect, xf, env, t),
             _ => {}
         }
     }
@@ -76,6 +93,40 @@ fn number(effect: &Effect, name: &str, default: f32, t: f32) -> f32 {
 /// phase they pass to `sin` (`sin(x*pi)` and `triangle(x/2)` share a period).
 fn triangle(x: f64) -> f64 {
     (std::f64::consts::TAU * x).sin().asin() * 2.0 / std::f64::consts::PI
+}
+
+/// `easeInOutQuad`, the curve the opacity scripts use.
+fn ease_in_out_quad(t: f64) -> f64 {
+    if t < 0.5 {
+        2.0 * t * t
+    } else {
+        -1.0 + (4.0 - 2.0 * t) * t
+    }
+}
+
+/// `fade` — the app's own opacity ramp, a script effect with no shader.
+///
+/// `inTime`/`outTime` are seconds; the script converts them to fractions of the
+/// layer's window and eases with `easeInOutQuad`, multiplying the layer's alpha.
+/// Two ramps can overlap on a short layer, and then both apply — which is what
+/// the original does, since it multiplies twice rather than choosing.
+fn fade(effect: &Effect, xf: &mut TransformSample, env: &Env, t: f32) {
+    if env.duration <= 0.0 {
+        return;
+    }
+    let in_secs = number(effect, "inTime", 0.5, t) as f64;
+    let out_secs = number(effect, "outTime", 0.5, t) as f64;
+    let fade_in = in_secs / env.duration;
+    let fade_out = out_secs / env.duration;
+
+    let mut alpha = 1.0;
+    if fade_in > 0.0 && env.time < fade_in {
+        alpha *= ease_in_out_quad(env.time / fade_in);
+    }
+    if fade_out > 0.0 && env.time > 1.0 - fade_out {
+        alpha *= ease_in_out_quad((1.0 - env.time) / fade_out);
+    }
+    xf.opacity = (xf.opacity as f64 * alpha) as f32;
 }
 
 /// `shake2` — noise-driven positional wobble.
@@ -109,6 +160,36 @@ fn shake2(effect: &Effect, xf: &mut TransformSample, env: &Env, t: f32) {
 
     xf.location[0] += rx as f32;
     xf.location[1] += ry as f32;
+}
+
+/// `randomdisplace` — noise offsets the layer's position, sampled at its own
+/// location.
+///
+/// Unlike `shake2` this is a *position-keyed* field: where the layer sits decides
+/// the offset, which is what makes a still layer sit still and a moving one
+/// swim. The original writes three-argument `AM.simplexNoise(x, y, z)` with
+/// `evolution` in `z`, and the two axes use different divisors (50 and 500), so
+/// the field is stretched vertically on purpose.
+fn random_displace(effect: &Effect, xf: &mut TransformSample, t: f32) {
+    let mag = number(effect, "mag", 50.0, t) as f64;
+    let evolution = number(effect, "evolution", 0.0, t) as f64;
+    let seed = number(effect, "seed", 0.0, t) as f64;
+    let scatter = number(effect, "scatter", 0.5, t) as f64;
+
+    let (x, y) = (xf.location[0] as f64, xf.location[1] as f64);
+    let dx = simplex_noise3(
+        x * scatter / 50.0 + seed * 54623.245,
+        y * scatter / 500.0,
+        evolution + seed * 49235.319798,
+    );
+    let dy = simplex_noise3(
+        x * scatter / 50.0,
+        y * scatter / 500.0 + seed * 8723.5647,
+        evolution + 7468.329 + seed * 19337.940385,
+    );
+
+    xf.location[0] += (dx * mag) as f32;
+    xf.location[1] += (dy * mag) as f32;
 }
 
 /// `swing2` — rocks the layer between two angles.
@@ -252,7 +333,7 @@ mod tests {
     #[test]
     fn shake_moves_over_time() {
         let env_early = Env::new(0.0, 2.0, 30.0);
-        let env_late = Env::new(0.6, 2.0, 30.0);
+        let env_late = Env::new(1.2, 2.0, 30.0);
         let fx = [effect(SHAKE2, &[("mag", 80.0), ("freq", 2.0)])];
 
         let mut a = identity();
@@ -273,7 +354,7 @@ mod tests {
     #[test]
     fn shake_with_zero_magnitude_does_nothing() {
         let mut xf = identity();
-        let env = Env::new(0.5, 2.0, 30.0);
+        let env = Env::new(1.0, 2.0, 30.0);
         apply(&[effect(SHAKE2, &[("mag", 0.0)])], &mut xf, &env, 0.5);
         assert_eq!(xf.location, [0.0, 0.0]);
     }
@@ -285,9 +366,9 @@ mod tests {
             &[("freq", 1.0), ("a1", -30.0), ("a2", 30.0), ("phase", 0.0)],
         )];
         let mut a = identity();
-        apply(&fx, &mut a, &Env::new(0.25, 2.0, 30.0), 0.25);
+        apply(&fx, &mut a, &Env::new(0.5, 2.0, 30.0), 0.5);
         let mut b = identity();
-        apply(&fx, &mut b, &Env::new(0.75, 2.0, 30.0), 0.75);
+        apply(&fx, &mut b, &Env::new(1.5, 2.0, 30.0), 1.5);
 
         assert_ne!(a.rotation, b.rotation, "swing must animate");
         // The mapping is (a2-a1)*((m+1)/2) + a1, so it never leaves [a1, a2].
@@ -307,9 +388,87 @@ mod tests {
             &[("mag", 100.0), ("freq", 1.0), ("angle", 0.0)],
         )];
         let mut xf = identity();
-        apply(&fx, &mut xf, &Env::new(0.25, 2.0, 30.0), 0.25);
+        apply(&fx, &mut xf, &Env::new(0.5, 2.0, 30.0), 0.5);
         let moved = (xf.location[0].powi(2) + xf.location[1].powi(2)).sqrt();
         assert!(moved > 0.0 && moved <= 100.0 + 1e-3, "moved {moved}");
+    }
+
+    /// `fade` ramps the layer's own alpha on the layer's clock. On a 2 s layer
+    /// with a 1 s fade-in, half way through the fade the curve is at 0.5
+    /// (`easeInOutQuad(0.5)` is `2t²`), and after the fade-in it is back to 1.
+    #[test]
+    fn fade_ramps_opacity_at_the_edges_of_the_layer() {
+        let fx = [effect(FADE, &[("inTime", 1.0), ("outTime", 0.5)])];
+
+        let mut mid_fade_in = identity();
+        apply(&fx, &mut mid_fade_in, &Env::new(0.5, 2.0, 30.0), 0.5);
+        assert!(
+            (mid_fade_in.opacity - 0.5).abs() < 1e-6,
+            "halfway through a 1 s fade-in should be 0.5, got {}",
+            mid_fade_in.opacity
+        );
+
+        let mut settled = identity();
+        apply(&fx, &mut settled, &Env::new(1.2, 2.0, 30.0), 1.2);
+        assert_eq!(settled.opacity, 1.0, "past the fade-in the layer is solid");
+
+        let mut fading_out = identity();
+        apply(&fx, &mut fading_out, &Env::new(1.9, 2.0, 30.0), 1.9);
+        assert!(
+            fading_out.opacity < 0.5 && fading_out.opacity > 0.0,
+            "inside the 0.5 s fade-out the layer is on its way out, got {}",
+            fading_out.opacity
+        );
+    }
+
+    /// The layer clock hands `Env` seconds; the scripts read a fraction.
+    #[test]
+    fn env_converts_seconds_to_a_fraction_of_the_window() {
+        let env = Env::new(0.5, 2.0, 30.0);
+        assert!(
+            (env.time - 0.25).abs() < 1e-9,
+            "half a second of two is a quarter"
+        );
+        assert!((env.seconds() - 0.5).abs() < 1e-9);
+        assert!(
+            (env.frame - 15.0).abs() < 1e-9,
+            "0.5 s at 30 fps is frame 15"
+        );
+    }
+
+    /// `randomdisplace` keys its noise on the layer's position, so `mag` scales
+    /// the offset and a still layer stays still while moving one swims.
+    #[test]
+    fn random_displace_scales_with_magnitude_and_reads_position() {
+        let fx = [effect(
+            RANDOM_DISPLACE,
+            &[("mag", 100.0), ("scatter", 0.5), ("evolution", 3.0)],
+        )];
+
+        let mut here = identity();
+        apply(&fx, &mut here, &Env::new(0.0, 1.0, 30.0), 0.0);
+        let moved = (here.location[0].powi(2) + here.location[1].powi(2)).sqrt();
+        assert!(moved <= 100.0 * 1.5, "bounded by mag, got {moved}");
+
+        let mut elsewhere = identity();
+        elsewhere.location = [400.0, 900.0];
+        apply(&fx, &mut elsewhere, &Env::new(0.0, 1.0, 30.0), 0.0);
+        assert_ne!(
+            (elsewhere.location[0], elsewhere.location[1]),
+            (400.0, 900.0),
+            "the field moves this spot too"
+        );
+        assert!(
+            (elsewhere.location[0].powi(2) + elsewhere.location[1].powi(2)).sqrt() > moved,
+            "a different position gives a different offset"
+        );
+
+        // Zero magnitude is a no-op whatever the position.
+        let still = [effect(RANDOM_DISPLACE, &[("mag", 0.0)])];
+        let mut untouched = identity();
+        untouched.location = [123.0, 456.0];
+        apply(&still, &mut untouched, &Env::new(0.0, 1.0, 30.0), 0.0);
+        assert_eq!(untouched.location, [123.0, 456.0]);
     }
 
     #[test]

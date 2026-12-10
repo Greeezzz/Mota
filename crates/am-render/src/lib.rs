@@ -164,6 +164,8 @@ pub fn classify(effect_id: &str) -> EffectKind {
         "com.alightcreative.effects.colortint" => EffectKind::ColorTint,
         "com.alightcreative.effects.exposure" => EffectKind::Exposure,
         "com.alightcreative.effects.vibrance-saturation" => EffectKind::VibranceSaturation,
+        // The shipped definition carries both ids; presets use `satvib`.
+        "com.alightcreative.effects.satvib" => EffectKind::VibranceSaturation,
         "com.alightcreative.effects.rgb-gamma" => EffectKind::RgbGamma,
         "com.alightcreative.effects.highlight-shadow" => EffectKind::HighlightShadow,
         "com.alightcreative.effects.threshold" => EffectKind::Threshold,
