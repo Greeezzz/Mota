@@ -77,6 +77,11 @@ pub enum ColorKind {
     Pixelate2,
     /// `a`: palette index, blend amount. `palette-map`.
     PaletteMap,
+    /// `a.x`: fill 0..1. `lift`, which copies the backdrop into the layer —
+    /// weighted by the layer's own coverage — so a full-canvas rect with
+    /// `fill=0` is a pass-through of everything beneath it, and the effects
+    /// after it grade the whole frame.
+    Lift,
 }
 
 impl ColorKind {
@@ -107,6 +112,7 @@ impl ColorKind {
             ColorKind::ZoomBlur => 22,
             ColorKind::Pixelate2 => 23,
             ColorKind::PaletteMap => 24,
+            ColorKind::Lift => 25,
         }
     }
 }
@@ -969,6 +975,13 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
             }
             return mix(mid, vec4<f32>(best, 1.0) * a, clamp(u.a.y, 0.0, 1.0));
         }
+        case 25u: {                                                      // lift
+            // Original: mix(comp * texColor.a, texColor, fill) — the backdrop
+            // enters premultiplied by the layer's coverage, so where the layer
+            // is transparent the backdrop is too.
+            let below = textureSampleLevel(t_comp, samp, v.uv, 0.0);
+            return mix(below * mid.a, mid, clamp(u.a.x, 0.0, 1.0));
+        }
         default: {
             return mid;
         }
@@ -1147,6 +1160,37 @@ mod tests {
     use crate::gpu::test_gpu as gpu;
 
     // ------------------------------------------------------------- tier A #2
+
+    /// `lift` at `fill=0` must reproduce the backdrop exactly — that is the
+    /// whole point of the effect, and how a preset grades a frame from a layer
+    /// that has no colour of its own.
+    #[test]
+    fn lift_at_zero_fill_returns_the_backdrop() {
+        let gpu = gpu();
+        let n = 32;
+        let mut above = Frame::new(n, n);
+        let mut below = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                above.set(x, y, [200, 40, 40, 255]);
+                below.set(x, y, [20, 60, 220, 255]);
+            }
+        }
+        let input = gpu.upload(&above);
+        let comp = gpu.upload(&below);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::Lift,
+            ColorParams::new([0.0, 0.0, 0.0, 0.0]),
+            Some(&comp),
+        ));
+        assert_eq!(
+            out.get(16, 16),
+            [20, 60, 220, 255],
+            "fill=0 is the backdrop"
+        );
+    }
 
     /// A duotone: luminance picks a point between the two colours, so black
     /// and white must land exactly on the ends.

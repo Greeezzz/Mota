@@ -99,6 +99,9 @@ pub fn parse_scene(xml: &str) -> Result<Scene, ImportError> {
     let mut stack: Vec<Layer> = Vec::new();
     let mut text_buf = String::new();
     let mut in_text_content = false;
+    // `<property>` means a shape parameter at layer level and an effect setting
+    // inside `<effect>`; the two are told apart by this flag.
+    let mut in_effect = false;
     let mut sink = KfSink::None;
 
     loop {
@@ -154,7 +157,10 @@ pub fn parse_scene(xml: &str) -> Result<Scene, ImportError> {
                             }
                         }
                     }
-                    "effect" => push_effect(&mut stack, &e),
+                    "effect" => {
+                        in_effect = true;
+                        push_effect(&mut stack, &e);
+                    }
                     "property" => {
                         if let Some(l) = stack.last_mut() {
                             if let Some(eff) = l.effects.last_mut() {
@@ -173,9 +179,22 @@ pub fn parse_scene(xml: &str) -> Result<Scene, ImportError> {
                     }
                     "size" => {
                         if let Some(l) = stack.last_mut() {
-                            if let LayerKind::Text(t) = &mut l.kind {
-                                if let Some(v) = attr_f32(&e, "value") {
-                                    t.size = Animated::Static(v);
+                            match &mut l.kind {
+                                LayerKind::Text(t) => {
+                                    if let Some(v) = attr_f32(&e, "value") {
+                                        t.size = Animated::Static(v);
+                                    }
+                                }
+                                // An intrinsic shape's `size` is its half-extent
+                                // (see `rect.xml`: the path is `[-w,-h]..[w,h]`).
+                                // Animated sizes arrive as `<kf>` children, which
+                                // this arm does not see; those keep the fallback
+                                // box.
+                                _ => {
+                                    let n = split_nums(&attr(&e, "value").unwrap_or_default());
+                                    if n.len() >= 2 {
+                                        l.shape_size = Some([n[0], n[1]]);
+                                    }
                                 }
                             }
                         }
@@ -187,7 +206,10 @@ pub fn parse_scene(xml: &str) -> Result<Scene, ImportError> {
             Event::Empty(e) => {
                 let name = tag_name(e.name().as_ref());
                 match name.as_str() {
-                    "effect" => push_effect(&mut stack, &e),
+                    "effect" => {
+                        in_effect = true;
+                        push_effect(&mut stack, &e);
+                    }
                     "media" => {
                         if let Some(s) = scene.as_mut() {
                             s.media.push(media_from_attrs(&e));
@@ -218,13 +240,25 @@ pub fn parse_scene(xml: &str) -> Result<Scene, ImportError> {
                         }
                     }
                     "property" => {
+                        let pname = attr(&e, "name").unwrap_or_default();
+                        let ptype = attr(&e, "type").unwrap_or_else(|| "float".into());
+                        let raw = attr(&e, "value").unwrap_or_default();
                         if let Some(l) = stack.last_mut() {
-                            if let Some(eff) = l.effects.last_mut() {
-                                let pname = attr(&e, "name").unwrap_or_default();
-                                let ptype = attr(&e, "type").unwrap_or_else(|| "float".into());
-                                let raw = attr(&e, "value").unwrap_or_default();
-                                eff.properties
-                                    .push((pname, prop_from(ptype_of(&ptype), &raw)));
+                            if in_effect {
+                                if let Some(eff) = l.effects.last_mut() {
+                                    eff.properties
+                                        .push((pname.clone(), prop_from(ptype_of(&ptype), &raw)));
+                                }
+                            } else if pname == "size" {
+                                // An intrinsic shape's `size` is its half-extent
+                                // (`rect.xml`: the path is `[-w,-h]..[w,h]`). Only
+                                // `size` is read; the other params of each built-in
+                                // shape are not needed until its script is written
+                                // out as a path.
+                                let n = split_nums(&raw);
+                                if n.len() >= 2 {
+                                    l.shape_size = Some([n[0], n[1]]);
+                                }
                             }
                         }
                     }
@@ -259,6 +293,7 @@ pub fn parse_scene(xml: &str) -> Result<Scene, ImportError> {
                         }
                         in_text_content = false;
                     }
+                    "effect" => in_effect = false,
                     "shape" | "text" | "group" | "brush" | "solid" | "image" | "embedScene" => {
                         if let Some(done) = stack.pop() {
                             attach_layer(&mut stack, &mut scene, &mut nesting, done);
@@ -424,6 +459,7 @@ fn layer_from_attrs(e: &BytesStart<'_>, tag: &str) -> Layer {
         end_time: attr_i64(e, "endTime").unwrap_or(0),
         kind,
         shape_ref: attr(e, "s"),
+        shape_size: None,
         path: None,
         transform: Transform::default(),
         fill,
@@ -926,6 +962,31 @@ mod tests {
         assert_eq!(s.layers[0].effects[0].id, "com.example.brand.new");
         assert!(!s.layers[0].effects[0].locally_applied);
         assert!((s.layers[0].effects[0].float_at("thing", 0.0).unwrap() - 3.0).abs() < 1e-6);
+    }
+
+    /// Layers in a real preset rarely carry a `<path>`: they name a built-in
+    /// shape and give it a `size`. Reading neither leaves the renderer with a
+    /// placeholder box a fifth of the frame wide, so the whole preset draws as
+    /// small tiles instead of full-screen pictures.
+    #[test]
+    fn a_built_in_shape_keeps_its_size_parameter() {
+        const XML: &str = r#"<scene width="1080" height="1920" totalTime="1000" fps="60">
+  <shape id="1" label="pic" startTime="0" endTime="1000" fillType="media" s=".rect">
+    <effect id="com.alightcreative.effects.lift" locallyApplied="false">
+      <property name="fill" type="float" value="0.0"/>
+    </effect>
+    <property name="size" type="vec2" value="540.000000,960.000000"/>
+  </shape>
+</scene>"#;
+        let scene = parse_scene(XML).expect("parses");
+        let layer = &scene.layers[0];
+        assert_eq!(layer.shape_ref.as_deref(), Some(".rect"));
+        // Half-extents: the rect spans -size..+size, i.e. the whole 1080x1920.
+        assert_eq!(layer.shape_size, Some([540.0, 960.0]));
+        // A `<property>` inside `<effect>` is still an effect setting, not a
+        // shape parameter — the two share a tag name.
+        assert_eq!(layer.effects[0].properties.len(), 1);
+        assert_eq!(layer.effects[0].properties[0].0, "fill");
     }
 
     #[test]

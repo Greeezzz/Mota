@@ -105,6 +105,13 @@ fn draw_layers(
 
         let matrix = parent.mul(Mat::from_transform(&xf));
 
+        // Non-local effects act on the composite, so they run last. The ones
+        // that read the backdrop (`lift`) need the canvas as it was *before*
+        // this layer touched it, so it is snapshotted here.
+        let stack = pixel_effects(layer, t, false);
+        let backdrop =
+            (gpu.is_some() && stack.iter().any(am_render::needs_backdrop)).then(|| canvas.clone());
+
         if local.is_some() && !layer.hidden {
             // Video starts at the layer's own start, like the original: a layer
             // that begins halfway through the scene plays from its first frame.
@@ -185,8 +192,10 @@ fn draw_layers(
         let stack = pixel_effects(layer, t, false);
         if !stack.is_empty() {
             if let Some(gpu) = gpu {
+                let comp = backdrop.as_ref().map(|frame| gpu.upload(frame));
                 let src = gpu.upload(canvas);
-                let out = am_render::apply_chain(gpu, src, &stack, LayerBox::default(), None);
+                let out =
+                    am_render::apply_chain(gpu, src, &stack, LayerBox::default(), comp.as_ref());
                 *canvas = gpu.read(&out);
             }
         }
@@ -740,6 +749,12 @@ fn pixel_effects(layer: &Layer, t: f32, local: bool) -> Vec<PixelEffect> {
                     brightness: float("brightness", 0.0),
                     contrast: float("contrast", 0.0),
                 },
+                // `lift` copies the backdrop into the layer, weighted by the
+                // layer's coverage; the effects after it then grade the whole
+                // frame. `fill=0` is the common case and means pass-through.
+                EffectKind::Lift => PixelEffect::Lift {
+                    fill: float("fill", 0.0),
+                },
                 EffectKind::Posterize => PixelEffect::Posterize {
                     steps: float("stepCount", 10.0),
                     offset: float("offset", 0.0),
@@ -1095,7 +1110,13 @@ fn layer_polygon(layer: &Layer, ctx: &Ctx) -> Option<Vec<[f32; 2]>> {
     let scene_h = ctx.canvas_h as f32 / ctx.scale;
     let half = match &layer.kind {
         LayerKind::Text(_) => [scene_w * 0.18, scene_h * 0.035],
-        LayerKind::Shape | LayerKind::Solid => [scene_w * 0.09, scene_h * 0.09],
+        LayerKind::Shape | LayerKind::Solid => match (&layer.shape_ref, layer.shape_size) {
+            // Only `.rect` is transcribed so far; every other built-in shape
+            // has its own script (`star`, `poly`, `roundrect`, ...) and keeps
+            // the placeholder box until that script is written out as a path.
+            (Some(r), Some(size)) if r.trim_start_matches('.').eq_ignore_ascii_case("rect") => size,
+            _ => [scene_w * 0.09, scene_h * 0.09],
+        },
         LayerKind::Group | LayerKind::Brush | LayerKind::Nested(_) => return None,
     };
     Some(vec![
@@ -1144,6 +1165,41 @@ mod tests {
     fn gpu() -> &'static Gpu {
         static GPU: std::sync::OnceLock<Gpu> = std::sync::OnceLock::new();
         GPU.get_or_init(|| Gpu::new().expect("no GPU adapter available"))
+    }
+
+    /// `lift` copies the backdrop into the layer, so a full-canvas rect with
+    /// `fill=0` must leave the frame exactly as it found it. Before the
+    /// backdrop was handed to the stack pass it got a 1x1 transparent stand-in
+    /// instead, and `lift` mixed the whole canvas down to nothing — one preset
+    /// rendered pure transparent black because its last two layers did this.
+    #[test]
+    fn lift_at_zero_fill_lets_the_backdrop_through() {
+        const XML: &str = r##"<scene width="100" height="100" totalTime="1000" fps="30">
+  <shape id="1" label="red" startTime="0" endTime="1000" fillType="color" s=".rect">
+    <transform><location value="50,50"/></transform>
+    <fillColor value="#FFFF0000"/>
+    <property name="size" type="vec2" value="50,50"/>
+  </shape>
+  <shape id="2" label="grade" startTime="0" endTime="1000" fillType="color" s=".rect">
+    <transform><location value="50,50"/></transform>
+    <fillColor value="#FF00FF00"/>
+    <property name="size" type="vec2" value="50,50"/>
+    <effect id="com.alightcreative.effects.lift" locallyApplied="false">
+      <property name="fill" type="float" value="0.0"/>
+    </effect>
+  </shape>
+</scene>"##;
+        let scene = parse_scene(XML).expect("parses");
+        let frame = render_with(&scene, 500.0, Some(gpu()), None);
+        assert_eq!(
+            frame.get(50, 50),
+            [255, 0, 0, 255],
+            "the grade passes the frame through"
+        );
+        assert!(
+            frame.data.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
+            "nothing erased"
+        );
     }
 
     #[test]

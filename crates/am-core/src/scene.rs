@@ -275,6 +275,12 @@ pub struct Layer {
     /// Short shape reference such as `".star"`; also carries a blend-mode
     /// integer for non-shape layers, which is why it stays a string.
     pub shape_ref: Option<String>,
+    /// `size` param of an intrinsic shape (`s=".rect"`), in scene units.
+    /// The path of every built-in shape is written in terms of half-extents —
+    /// `.rect` is `[-w,-h] .. [w,h]` — so a 540x960 rect covers a 1080x1920
+    /// canvas exactly. `None` when the shape carries no size or draws its own
+    /// `<path>` instead.
+    pub shape_size: Option<[f32; 2]>,
     pub path: Option<String>,
     pub transform: Transform,
     pub fill: Fill,
@@ -417,6 +423,7 @@ mod tests {
             end_time: end,
             kind: LayerKind::Shape,
             shape_ref: None,
+            shape_size: None,
             path: None,
             transform: Transform::default(),
             fill: Fill::None,

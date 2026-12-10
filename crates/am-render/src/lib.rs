@@ -130,6 +130,8 @@ pub enum EffectKind {
     Sharpen,
     Kaleidoscope,
     Offset,
+    /// `com.alightcreative.effects.lift` — copies the backdrop in.
+    Lift,
     Pixelate2,
     PaletteMap,
     GradientMap,
@@ -168,6 +170,7 @@ pub fn classify(effect_id: &str) -> EffectKind {
         "com.alightcreative.effects.sharpen" => EffectKind::Sharpen,
         "com.alightcreative.effects.kaleidoscope" => EffectKind::Kaleidoscope,
         "com.alightcreative.effects.offset" => EffectKind::Offset,
+        "com.alightcreative.effects.lift" => EffectKind::Lift,
         "com.alightcreative.gradientmap" => EffectKind::GradientMap,
         "com.alightcreative.effects.gradientmap" => EffectKind::GradientMap,
         "com.alightcreative.effects.dissolve" => EffectKind::Dissolve,
@@ -281,6 +284,10 @@ pub enum PixelEffect {
         feather: f32,
         mask: bool,
     },
+    /// `fill`: 0 keeps only the backdrop, 1 keeps only the layer.
+    Lift {
+        fill: f32,
+    },
     Pixelate2 {
         size: f32,
         /// Per-axis cell multiplier, as the newer effect stores it.
@@ -323,7 +330,7 @@ pub enum PixelEffect {
 pub fn needs_backdrop(effect: &PixelEffect) -> bool {
     matches!(
         effect,
-        PixelEffect::Blend { .. } | PixelEffect::BlendMultiply
+        PixelEffect::Blend { .. } | PixelEffect::BlendMultiply | PixelEffect::Lift { .. }
     )
 }
 
@@ -603,6 +610,13 @@ pub fn apply_one(
             ColorParams::new([offset[0], offset[1], feather, 0.0])
                 .with_color([flag(mask), 0.0, 0.0, 0.0])
                 .with_layer(layer),
+            comp,
+        ),
+        PixelEffect::Lift { fill } => apply_color(
+            gpu,
+            input,
+            ColorKind::Lift,
+            ColorParams::new([fill, 0.0, 0.0, 0.0]),
             comp,
         ),
     }
