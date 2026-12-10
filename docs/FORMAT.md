@@ -75,7 +75,7 @@ Any of these can instead carry `<kf t v e>` children.
 </property>
 ```
 
-* `t` is **normalized to the layer's own `[startTime, endTime]` window**, not to
+* `t` is **seconds on the layer's own clock**, counted from `startTime`, not to
   the scene. Two layers starting at different times both use `t=0` for their own
   first frame.
 * `t` may be outside 0..1. Real presets ship `t="-0.090741"` and `t="1.008206"`.

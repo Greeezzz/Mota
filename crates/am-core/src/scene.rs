@@ -292,20 +292,21 @@ impl Layer {
         (self.end_time - self.start_time).max(0)
     }
 
-    /// Layer-local normalized time for an absolute scene time in milliseconds.
+    /// Layer-local time in **seconds** since the layer started, for an absolute
+    /// scene time in milliseconds.
     ///
-    /// Keyframe `t` values are normalized to the layer's own window, so this is
-    /// the conversion every sample goes through. Returns `None` when the layer
-    /// is not visible at that instant.
+    /// Keyframe `t` values are seconds on the layer's own clock — a trimmed
+    /// layer keeps the keyframes it was authored with, so they routinely run
+    /// past `endTime` (a 232 ms layer in a real preset carries keyframes out to
+    /// 6 s). Normalising to the window instead would clamp every one of those
+    /// to the last value and the layer would stand still, which is what a
+    /// 15-second preset full of keyframes looked like: one static frame.
+    /// Returns `None` when the layer is not visible at that instant.
     pub fn local_time(&self, scene_ms: f64) -> Option<f32> {
         if scene_ms < self.start_time as f64 || scene_ms > self.end_time as f64 {
             return None;
         }
-        let dur = self.duration_ms() as f64;
-        if dur <= 0.0 {
-            return Some(0.0);
-        }
-        Some(((scene_ms - self.start_time as f64) / dur) as f32)
+        Some(((scene_ms - self.start_time as f64) / 1000.0) as f32)
     }
 
     /// Walks this layer and all descendants.
@@ -427,13 +428,16 @@ mod tests {
     }
 
     #[test]
-    fn local_time_is_normalized_to_the_layer_window() {
+    fn local_time_is_seconds_since_the_layer_started() {
         let l = layer(2000, 4000);
         assert_eq!(l.local_time(1500.0), None);
         assert_eq!(l.local_time(2000.0), Some(0.0));
-        assert_eq!(l.local_time(3000.0), Some(0.5));
-        assert_eq!(l.local_time(4000.0), Some(1.0));
+        assert_eq!(l.local_time(3000.0), Some(1.0));
+        assert_eq!(l.local_time(4000.0), Some(2.0));
         assert_eq!(l.local_time(4001.0), None);
+        // A layer trimmed shorter than its keyframes still reads those
+        // keyframes: 250 ms in is a quarter second, not a quarter of the window.
+        assert_eq!(layer(0, 250).local_time(250.0), Some(0.25));
     }
 
     #[test]
