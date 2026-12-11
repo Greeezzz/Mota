@@ -337,25 +337,33 @@ fn text_cache(
 /// frame would cost more than the compositing it feeds.
 fn text_picture(text: &TextContent, t: f32, style: TextStyle) -> Option<std::sync::Arc<Image>> {
     let size = text.size.sample(t);
-    if size.is_nan() || size <= 0.5 || text.content.trim().is_empty() {
+    let source = style.content.as_deref().unwrap_or(&text.content);
+    if size.is_nan() || size <= 0.5 || source.trim().is_empty() {
         return None;
     }
 
     // `textprogress` reveals the string from its start; the cursor styles are a
     // separate drawn mark and are not modelled here.
     let content = if style.visible < 0.999 {
-        let keep = (text.content.chars().count() as f32 * style.visible).round() as usize;
-        text.content.chars().take(keep).collect::<String>()
+        let keep = (source.chars().count() as f32 * style.visible).round() as usize;
+        source.chars().take(keep).collect::<String>()
     } else {
-        text.content.clone()
+        source.to_string()
     };
     if content.trim().is_empty() {
         return None;
     }
 
     let key = format!(
-        "{:?}|{}|{:.2}|{:?}|{:?}|{:.3}|{:.3}",
-        text.font, content, size, text.wrap_width, text.align, style.tracking, style.line_spacing
+        "{:?}|{}|{:.2}|{:?}|{:?}|{:.3}|{:.3}|{:?}",
+        text.font,
+        content,
+        size,
+        text.wrap_width,
+        text.align,
+        style.tracking,
+        style.line_spacing,
+        style.chars
     );
     if let Some(hit) = text_cache().lock().ok()?.get(&key) {
         return Some(hit.clone());
@@ -375,7 +383,7 @@ fn text_picture(text: &TextContent, t: f32, style: TextStyle) -> Option<std::syn
         size * style.tracking,
         style.line_spacing,
     )?;
-    let mask = am_text::rasterize_block(&bytes, &block, 2)?;
+    let mask = am_text::rasterize_block_styled(&bytes, &block, 2, style.chars.as_ref())?;
 
     // White premultiplied with the coverage: the layer's own fill colour is
     // applied when the picture is sampled, so one mask serves any colour.
@@ -399,13 +407,18 @@ fn text_picture(text: &TextContent, t: f32, style: TextStyle) -> Option<std::syn
 }
 
 /// What the text-shaped effects on a layer ask of the layout.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct TextStyle {
     /// Extra advance per glyph, as a fraction of the type size.
     tracking: f32,
     line_spacing: f32,
     /// How much of the string is shown, 0..1.
     visible: f32,
+    /// Set when a text effect rewrites the string — a counter, a timecode, a
+    /// scramble. The layer's own `content` is only the seed then.
+    content: Option<String>,
+    /// Set when characters arrive one at a time, which is `texttransform`.
+    chars: Option<am_text::CharStyle>,
 }
 
 impl Default for TextStyle {
@@ -414,17 +427,54 @@ impl Default for TextStyle {
             tracking: 0.0,
             line_spacing: 1.0,
             visible: 1.0,
+            content: None,
+            chars: None,
         }
     }
 }
 
-fn text_style(layer: &Layer, t: f32) -> TextStyle {
+fn text_style(layer: &Layer, t: f32, playhead_ms: f64) -> TextStyle {
     let mut style = TextStyle::default();
+    if let LayerKind::Text(text) = &layer.kind {
+        // String effects first: they decide what the layer says, and the
+        // style effects below only decide how it is drawn.
+        let written = am_core::textfx::content_of(layer, &text.content, t, playhead_ms / 1000.0);
+        if written != text.content {
+            style.content = Some(written);
+        }
+    }
     for effect in &layer.effects {
         match classify(&effect.id) {
             EffectKind::TextSpacing => {
                 style.tracking = effect.float_at("letterspacing", t).unwrap_or(0.0);
                 style.line_spacing = effect.float_at("linespacing", t).unwrap_or(1.0);
+            }
+            EffectKind::TextTransform => {
+                // One range across the string, applied per character; the
+                // defaults put every character in it.
+                style.chars = Some(am_text::CharStyle {
+                    start: effect.float_at("start", t).unwrap_or(0.0),
+                    end: effect.float_at("end", t).unwrap_or(1.0),
+                    phase: effect.float_at("phase", t).unwrap_or(0.0),
+                    offset: effect
+                        .point_at("offset", t)
+                        .map(|p| [p[0], p[1]])
+                        .unwrap_or([0.0, 0.0]),
+                    angle: effect.float_at("angle", t).unwrap_or(0.0).to_radians(),
+                    scale: effect.float_at("scale", t).unwrap_or(0.0),
+                    stretch: effect.float_at("stretch", t).unwrap_or(0.0),
+                    alpha: effect.float_at("alpha", t).unwrap_or(0.0),
+                    seed: effect.float_at("seed", t).unwrap_or(0.0),
+                    random_order: effect.float_at("randomOrder", t).unwrap_or(0.0) > 0.5,
+                    ease_in: effect.float_at("easeIn", t).unwrap_or(0.0),
+                    ease_out: effect.float_at("easeOut", t).unwrap_or(0.0),
+                });
+            }
+            EffectKind::Counter
+            | EffectKind::Timecode
+            | EffectKind::TimeQuant
+            | EffectKind::TextRand => {
+                // Already applied when the string was read, above.
             }
             EffectKind::TextProgress => {
                 let start = effect.float_at("start", t).unwrap_or(0.0);
@@ -575,7 +625,7 @@ fn draw_one(
         }
     }
     if let LayerKind::Text(text) = &layer.kind {
-        if let Some(image) = text_picture(text, t, text_style(layer, t)) {
+        if let Some(image) = text_picture(text, t, text_style(layer, t, playhead_ms)) {
             if let Some(color) = fill_color(layer, t) {
                 // The mask is white; the preset's `fillColor` colours it.
                 tint = Some([color.r, color.g, color.b, color.a]);
@@ -1166,7 +1216,15 @@ fn pixel_effects(
                     angle: float("angle", 0.0),
                     mirror: float("mirror", 0.0) > 0.5,
                 },
-                EffectKind::TextSpacing | EffectKind::TextProgress => return None,
+                // Text effects are not pixels: they change the string or the
+                // layout before anything is rasterised.
+                EffectKind::TextSpacing
+                | EffectKind::TextProgress
+                | EffectKind::TextTransform
+                | EffectKind::Counter
+                | EffectKind::Timecode
+                | EffectKind::TimeQuant
+                | EffectKind::TextRand => return None,
                 EffectKind::ChannelMap => PixelEffect::ChannelMap {
                     red: float("red", 0.0),
                     green: float("green", 1.0),
@@ -2942,7 +3000,7 @@ mod tests {
   </text>
 </scene>"##;
         let scene = parse_scene(XML).expect("parses");
-        let style = text_style(&scene.layers[0], 0.0);
+        let style = text_style(&scene.layers[0], 0.0, 0.0);
         assert!(
             (style.tracking - 0.2).abs() < 1.0e-4,
             "tracking {}",
@@ -2960,6 +3018,77 @@ mod tests {
         );
     }
 
+    /// A counter rewrites the string before layout, so the style carries a
+    /// number instead of the layer's placeholder text.
+    #[test]
+    fn a_counter_replaces_the_string_with_a_number() {
+        const XML: &str = r##"<scene width="100" height="100" totalTime="4000" fps="30">
+  <text id="1" label="title" startTime="0" endTime="4000" fillType="color"
+        size="40.0" font="googlefonts?name=Inter&amp;weight=400">
+    <transform><location value="50,50"/></transform>
+    <fillColor value="#FFFFFFFF"/>
+    <content>x</content>
+    <effect id="com.alightcreative.effects.counter">
+      <property name="offset" type="float" value="0.0"/>
+      <property name="scale" type="float" value="3.0"/>
+    </effect>
+  </text>
+</scene>"##;
+        let scene = parse_scene(XML).expect("parses");
+        let at = |t: f32| text_style(&scene.layers[0], t, 0.0).content;
+        assert_eq!(at(0.0).as_deref(), Some("0"));
+        assert_eq!(at(2.0).as_deref(), Some("6"));
+    }
+
+    /// An absolute timecode reads the playhead.
+    #[test]
+    fn a_timecode_reads_the_playhead() {
+        const XML: &str = r##"<scene width="100" height="100" totalTime="4000" fps="30">
+  <text id="1" label="tc" startTime="1000" endTime="4000" fillType="color"
+        size="40.0" font="googlefonts?name=Inter&amp;weight=400">
+    <transform><location value="50,50"/></transform>
+    <fillColor value="#FFFFFFFF"/>
+    <content>x</content>
+    <effect id="com.alightcreative.effects.timecode">
+      <property name="rel" type="boolean" value="false"/>
+      <property name="frames" type="boolean" value="false"/>
+    </effect>
+  </text>
+</scene>"##;
+        let scene = parse_scene(XML).expect("parses");
+        let style = text_style(&scene.layers[0], 0.0, 65_000.0);
+        assert_eq!(style.content.as_deref(), Some("01:05"));
+    }
+
+    /// `texttransform` does not change the string: it changes how each glyph is
+    /// drawn, and the style has to carry that through to the rasteriser.
+    #[test]
+    fn text_transform_asks_for_a_per_character_style() {
+        const XML: &str = r##"<scene width="100" height="100" totalTime="1000" fps="30">
+  <text id="1" label="title" startTime="0" endTime="1000" fillType="color"
+        size="40.0" font="googlefonts?name=Inter&amp;weight=400">
+    <transform><location value="50,50"/></transform>
+    <fillColor value="#FFFFFFFF"/>
+    <content>ARRIVE</content>
+    <effect id="com.alightcreative.effects.texttransform">
+      <property name="start" type="float" value="0.0"/>
+      <property name="end" type="float" value="1.0"/>
+      <property name="alpha" type="float" value="0.0"/>
+      <property name="scale" type="float" value="-0.5"/>
+      <property name="angle" type="float" value="90.0"/>
+      <property name="offset" type="point" value="0.0,40.0"/>
+    </effect>
+  </text>
+</scene>"##;
+        let scene = parse_scene(XML).expect("parses");
+        let style = text_style(&scene.layers[0], 0.0, 0.0);
+        let chars = style.chars.expect("the transform reaches the rasteriser");
+        assert_eq!(style.content, None, "the string is untouched");
+        assert!(chars.alpha < 0.001, "characters start invisible");
+        assert!((chars.angle - 90f32.to_radians()).abs() < 1.0e-4);
+        assert!(chars.offset[1] > 30.0);
+    }
+
     /// A text layer with neither effect has to lay out exactly as before: the
     /// neutral style is what every other preset relies on.
     #[test]
@@ -2970,7 +3099,7 @@ mod tests {
             .iter()
             .find(|layer| matches!(layer.kind, LayerKind::Text(_)))
             .expect("the synthetic preset has a text layer");
-        let style = text_style(text, 0.0);
+        let style = text_style(text, 0.0, 0.0);
         assert_eq!(style.tracking, 0.0);
         assert_eq!(style.line_spacing, 1.0);
         assert_eq!(style.visible, 1.0);

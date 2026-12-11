@@ -15,8 +15,8 @@
 pub mod shape;
 
 pub use shape::{
-    layout, layout_styled, rasterize, rasterize_block, shape as shape_text, LaidOut, PlacedGlyph,
-    Shaped, TextLine, TextMask,
+    layout, layout_styled, rasterize, rasterize_block, rasterize_block_styled, shape as shape_text,
+    CharStyle, LaidOut, PlacedGlyph, Shaped, TextLine, TextMask,
 };
 
 use std::collections::HashMap;

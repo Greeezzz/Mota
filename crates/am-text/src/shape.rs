@@ -309,20 +309,40 @@ pub fn layout_styled(
 
 /// Rasterises a whole block: every line at its own offset, sharing one mask.
 pub fn rasterize_block(bytes: &[u8], block: &LaidOut, pad: u32) -> Option<TextMask> {
+    rasterize_block_styled(bytes, block, pad, None)
+}
+
+/// `rasterize_block` with per-character animation.
+///
+/// A glyph that has not arrived yet is drawn smaller, turned, moved — and at
+/// partial alpha, which is why this can need a scratch buffer: coverage is
+/// summed, so a faded glyph has to be rasterised on its own and added at its
+/// weight rather than written into the shared buffer.
+pub fn rasterize_block_styled(
+    bytes: &[u8],
+    block: &LaidOut,
+    pad: u32,
+    style: Option<&CharStyle>,
+) -> Option<TextMask> {
     let width = (block.width.ceil() as u32).max(1) + pad * 2;
     let height = (block.height.ceil() as u32).max(1) + pad * 2;
     let mut acc = vec![0.0f32; (width as usize) * (height as usize)];
+    let style = style.filter(|s| !s.is_identity());
+    let mut scratch = style.map(|_| vec![0.0f32; acc.len()]);
 
     for (index, line) in block.lines.iter().enumerate() {
         let baseline = pad as f32 + index as f32 * block.line_height + line.shaped.baseline;
-        draw_line(
+        draw_line_styled(
             &mut acc,
+            scratch.as_mut(),
             width,
             height,
             bytes,
             &line.shaped,
+            &line.text,
             pad as f32 + line.x,
             baseline,
+            style,
         );
     }
 
@@ -335,6 +355,126 @@ pub fn rasterize_block(bytes: &[u8], block: &LaidOut, pad: u32) -> Option<TextMa
         height,
         coverage,
     })
+}
+
+/// `draw_line` with per-character animation.
+///
+/// `text` is the line's own string, which is what the cluster offsets in the
+/// glyphs index into: the character index is what decides how far along a glyph
+/// is, and it has to be counted in characters, not bytes.
+fn draw_line_styled(
+    acc: &mut [f32],
+    mut scratch: Option<&mut Vec<f32>>,
+    width: u32,
+    height: u32,
+    bytes: &[u8],
+    shaped: &Shaped,
+    text: &str,
+    left: f32,
+    baseline: f32,
+    style: Option<&CharStyle>,
+) {
+    let Some(face) = OutlineFace::parse(bytes, 0).ok() else {
+        return;
+    };
+    let upem = face.units_per_em() as f32;
+    if upem <= 0.0 {
+        return;
+    }
+    let scale = shaped.ascent / face.ascender().max(1) as f32;
+    let total = text.chars().count();
+
+    for glyph in &shaped.glyphs {
+        // Where this glyph's character sits in the string. `cluster` is a byte
+        // offset, so counting characters up to it is the only correct answer.
+        let index = text
+            .get(..glyph.cluster)
+            .map(|s| s.chars().count())
+            .unwrap_or(0);
+        let amount = style.map(|s| s.amount(index, total)).unwrap_or(1.0);
+
+        let (s_scale, s_stretch, s_angle, s_offset, alpha) = match style {
+            Some(s) => (
+                1.0 + s.scale * amount,
+                1.0 + s.stretch * amount,
+                s.angle * amount,
+                [s.offset[0] * amount, s.offset[1] * amount],
+                1.0 + (s.alpha - 1.0) * amount,
+            ),
+            None => (1.0, 1.0, 0.0, [0.0, 0.0], 1.0),
+        };
+        if alpha <= 0.001 {
+            continue;
+        }
+
+        let (sin, cos) = s_angle.sin_cos();
+        // Everything turns about a point a little above the baseline, inside
+        // the glyph's own box: that is where a letter looks like it is
+        // spinning, rather than being flung around the origin.
+        let pivot = -shaped.ascent * 0.32;
+        let mut polys: Vec<Vec<(f32, f32)>> = Vec::new();
+        let mut builder = PathBuilder {
+            polys: &mut polys,
+            current: Vec::new(),
+            map: |x: f32, y: f32| {
+                let lx = (x * scale) * s_scale * s_stretch;
+                let dy = (y * scale) * s_scale - pivot;
+                let rx = lx * cos - dy * sin;
+                let ry = lx * sin + dy * cos;
+                (
+                    left + glyph.x + rx + s_offset[0],
+                    baseline - (glyph.y + ry + pivot) - s_offset[1],
+                )
+            },
+        };
+        if face
+            .outline_glyph(ttf_parser::GlyphId(glyph.id), &mut builder)
+            .is_none()
+        {
+            continue;
+        }
+        builder.flush();
+
+        if alpha >= 0.999 {
+            fill_nonzero_polys(acc, width, height, &polys);
+            continue;
+        }
+        // Faded: rasterise the glyph alone, then add its weight. Only the box
+        // the outlines cover needs clearing, so a page of text stays cheap.
+        let Some(buffer) = scratch.as_deref_mut() else {
+            continue;
+        };
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for poly in &polys {
+            for (px, py) in poly {
+                x0 = x0.min(*px);
+                y0 = y0.min(*py);
+                x1 = x1.max(*px);
+                y1 = y1.max(*py);
+            }
+        }
+        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+            continue;
+        }
+        let (cx0, cy0) = (x0.floor().max(0.0) as u32, y0.floor().max(0.0) as u32);
+        let (cx1, cy1) = (
+            (x1.ceil().max(0.0) as u32).min(width),
+            (y1.ceil().max(0.0) as u32).min(height),
+        );
+        for y in cy0..cy1.min(height) {
+            let row = (y as usize) * (width as usize);
+            for x in cx0..cx1.min(width) {
+                buffer[row + x as usize] = 0.0;
+            }
+        }
+        fill_nonzero_polys(buffer, width, height, &polys);
+        for y in cy0..cy1.min(height) {
+            let row = (y as usize) * (width as usize);
+            for x in cx0..cx1.min(width) {
+                acc[row + x as usize] += buffer[row + x as usize] * alpha;
+            }
+        }
+    }
 }
 
 /// Draws one shaped line into an accumulated coverage buffer.
@@ -431,6 +571,91 @@ pub fn rasterize(bytes: &[u8], shaped: &Shaped, pad: u32) -> Option<TextMask> {
         line_height: shaped.height().max(1.0),
     };
     rasterize_block(bytes, &block, pad)
+}
+
+/// Per-character animation, which is what `texttransform` is: each character
+/// carries a place in a range, and the ones that have arrived are moved,
+/// turned, stretched and faded by however far along they are.
+///
+/// All of it happens inside the glyph mapper, so the outlines are transformed
+/// before they are filled and nothing is resampled.
+#[derive(Clone, Copy, Debug)]
+pub struct CharStyle {
+    /// The range of the string that animates, 0..1 left to right.
+    pub start: f32,
+    pub end: f32,
+    /// Shifts the whole range earlier (negative) or later.
+    pub phase: f32,
+    pub offset: [f32; 2],
+    pub angle: f32,
+    pub scale: f32,
+    pub stretch: f32,
+    /// The alpha a character starts at; 1 means no fade.
+    pub alpha: f32,
+    pub seed: f32,
+    pub random_order: bool,
+    pub ease_in: f32,
+    pub ease_out: f32,
+}
+
+impl Default for CharStyle {
+    fn default() -> Self {
+        Self {
+            start: 0.0,
+            end: 1.0,
+            phase: 0.0,
+            offset: [0.0, 0.0],
+            angle: 0.0,
+            scale: 0.0,
+            stretch: 0.0,
+            alpha: 1.0,
+            seed: 0.0,
+            random_order: false,
+            ease_in: 0.0,
+            ease_out: 0.0,
+        }
+    }
+}
+
+impl CharStyle {
+    /// Whether this style would change anything at all — the renderer skips the
+    /// whole per-glyph path when it would not.
+    pub fn is_identity(&self) -> bool {
+        self.offset == [0.0, 0.0]
+            && self.angle == 0.0
+            && self.scale == 0.0
+            && self.stretch == 0.0
+            && self.alpha >= 1.0
+    }
+
+    /// How far along character `index` of `total` is, 0..1.
+    fn amount(&self, index: usize, total: usize) -> f32 {
+        let mut u = if total > 1 {
+            index as f32 / (total - 1) as f32
+        } else {
+            1.0
+        };
+        if self.random_order {
+            // A fixed scramble of the order, so characters arrive in a scatter
+            // rather than left to right.
+            let mut h = (self.seed as u32)
+                .wrapping_mul(0x9E37_79B9)
+                .wrapping_add(index as u32 * 0x85EB_CA6B);
+            h ^= h >> 15;
+            u = (h % 10_000) as f32 / 10_000.0;
+        }
+        let span = (self.end - self.start).abs().max(1.0e-4);
+        let mut p = ((u + self.phase - self.start) / span).clamp(0.0, 1.0);
+        if self.ease_in > 0.0 {
+            let smooth = p * p * (3.0 - 2.0 * p);
+            p += (smooth - p) * self.ease_in.clamp(0.0, 1.0);
+        }
+        if self.ease_out > 0.0 {
+            let out = 1.0 - (1.0 - p) * (1.0 - p);
+            p += (out - p) * self.ease_out.clamp(0.0, 1.0);
+        }
+        p
+    }
 }
 
 /// Flattens quadratic and cubic segments into short lines as it goes, so the
@@ -603,6 +828,75 @@ mod tests {
         ["C:/Windows/Fonts/arial.ttf", "C:/Windows/Fonts/segoeui.ttf"]
             .iter()
             .find_map(|path| std::fs::read(path).ok())
+    }
+
+    #[test]
+    fn characters_arriving_one_at_a_time_move_and_fade() {
+        let Some(bytes) = font() else { return };
+        let block = layout(&bytes, "AWAY", 48.0, None, am_core::scene::TextAlign::Left).unwrap();
+        let plain = rasterize_block(&bytes, &block, 2).unwrap();
+
+        // Everything faded and pulled out of place: the whole mask must carry
+        // less ink than the same text drawn plainly.
+        let style = CharStyle {
+            start: 0.0,
+            end: 1.0,
+            alpha: 0.3,
+            scale: -0.4,
+            offset: [0.0, 20.0],
+            angle: 0.5,
+            ..Default::default()
+        };
+        let styled = rasterize_block_styled(&bytes, &block, 2, Some(&style)).unwrap();
+        assert!(styled.ink_pixels() > 20, "still ink");
+        assert!(
+            sum(&styled) < sum(&plain),
+            "faded characters carry less coverage"
+        );
+
+        // A style that changes nothing must land on the same pixels as none.
+        let identity = CharStyle::default();
+        let same = rasterize_block_styled(&bytes, &block, 2, Some(&identity)).unwrap();
+        assert_eq!(same, plain, "the identity style is a no-op");
+    }
+
+    #[test]
+    fn the_last_character_is_the_least_arrived() {
+        let Some(bytes) = font() else { return };
+        let block = layout(&bytes, "AB", 64.0, None, am_core::scene::TextAlign::Left).unwrap();
+        let style = CharStyle {
+            start: 0.0,
+            end: 1.0,
+            scale: -0.95,
+            ..Default::default()
+        };
+        let plain = rasterize_block(&bytes, &block, 2).unwrap();
+        let mask = rasterize_block_styled(&bytes, &block, 2, Some(&style)).unwrap();
+        let (x0, _, x1, _) = plain.ink_bounds().expect("some ink");
+        let cut = (x0 + x1) / 2;
+        // Per half, how much ink the style cost. The B is further along the
+        // range than the A, so its half is the one that shrinks more.
+        let half = |m: &TextMask, left: bool| -> u64 {
+            let mut total = 0u64;
+            for y in 0..m.height {
+                for x in x0..=x1 {
+                    if (x < cut) == left {
+                        total += m.at(x, y) as u64;
+                    }
+                }
+            }
+            total
+        };
+        let lost_left = half(&plain, true).saturating_sub(half(&mask, true));
+        let lost_right = half(&plain, false).saturating_sub(half(&mask, false));
+        assert!(
+            lost_right > lost_left,
+            "the last character should shrink more: lost {lost_left} on the left, {lost_right} on the right"
+        );
+    }
+
+    fn sum(mask: &TextMask) -> u64 {
+        mask.coverage.iter().map(|c| *c as u64).sum()
     }
 
     /// Tracking has to widen the run, and add exactly `tracking` per gap: a

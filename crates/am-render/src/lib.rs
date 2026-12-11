@@ -216,6 +216,17 @@ pub enum EffectKind {
     TextSpacing,
     /// `textprogress`: reveals the string from its start.
     TextProgress,
+    /// `texttransform`: characters arriving one at a time. Not a shader
+    /// either — each glyph is moved, turned and faded where it is drawn.
+    TextTransform,
+    /// `counter`: the string becomes a number on the layer's clock.
+    Counter,
+    /// `timecode`: the string becomes a time.
+    Timecode,
+    /// `timequant`: how often a text effect above it updates.
+    TimeQuant,
+    /// `textrand`: characters scrambled, a step at a time.
+    TextRand,
     /// `flip`: turns the picture about an axis.
     Flip,
     /// `squeeze`: pulls the picture about a point, harder than a pinch.
@@ -458,6 +469,11 @@ pub fn classify(effect_id: &str) -> EffectKind {
         "com.alightcreative.effects.radialrays" => EffectKind::RadialRays,
         "com.alightcreative.effects.textspacing" => EffectKind::TextSpacing,
         "com.alightcreative.effects.textprogress" => EffectKind::TextProgress,
+        "com.alightcreative.effects.texttransform" => EffectKind::TextTransform,
+        "com.alightcreative.effects.counter" => EffectKind::Counter,
+        "com.alightcreative.effects.timecode" => EffectKind::Timecode,
+        "com.alightcreative.effects.timequant" => EffectKind::TimeQuant,
+        "com.alightcreative.effects.textrand" => EffectKind::TextRand,
         "com.alightcreative.effects.flip"
         | "com.alightcreative.effects.flip2"
         | "com.alightcreative.effects.flip3" => EffectKind::Flip,
