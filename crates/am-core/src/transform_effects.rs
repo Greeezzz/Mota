@@ -61,6 +61,8 @@ pub const PULSATE2: &str = "com.alightcreative.effects.pulsate2";
 pub const PULSE_OPACITY: &str = "com.alightcreative.effects.pulseopacity";
 pub const PULSE_OPACITY2: &str = "com.alightcreative.effects.pulseopacity2";
 pub const OSCILLATE2: &str = "com.alightcreative.effects.oscillate2";
+pub const PERLIN_DISPLACE: &str = "com.alightcreative.effects.perlindisplace";
+pub const JITTER: &str = "com.alightcreative.effects.jitter";
 pub const RANDOM_DISPLACE: &str = "com.alightcreative.effects.randomdisplace";
 
 pub fn is_transform_effect(id: &str) -> bool {
@@ -81,6 +83,8 @@ pub fn is_transform_effect(id: &str) -> bool {
             | PULSE_OPACITY
             | PULSE_OPACITY2
             | OSCILLATE2
+            | PERLIN_DISPLACE
+            | JITTER
     )
 }
 
@@ -101,6 +105,8 @@ pub fn apply(effects: &[Effect], xf: &mut TransformSample, env: &Env, t: f32) {
             PULSATE | PULSATE2 => pulsate(effect, xf, env, t),
             PULSE_OPACITY | PULSE_OPACITY2 => pulse_opacity(effect, xf, env, t),
             OSCILLATE2 => oscillate2(effect, xf, env, t),
+            PERLIN_DISPLACE => perlin_displace(effect, xf, env, t),
+            JITTER => jitter(effect, xf, env, t),
             _ => {}
         }
     }
@@ -239,6 +245,44 @@ fn pulse_opacity(effect: &Effect, xf: &mut TransformSample, env: &Env, t: f32) {
     let k = pulse01(kind, env.seconds() * freq + phase);
     let alpha = 1.0 - strength * (1.0 - k);
     xf.opacity = (xf.opacity as f64 * alpha.clamp(0.0, 1.0)) as f32;
+}
+
+/// `perlindisplace` — the layer wanders on two independent noise fields.
+///
+/// The catalogue files this as a transform, not a shader, so the whole layer
+/// moves as one: there is no per-pixel displacement to do here even though the
+/// name suggests one.
+fn perlin_displace(effect: &Effect, xf: &mut TransformSample, env: &Env, t: f32) {
+    let freq = number(effect, "freq", 2.0, t) as f64;
+    let mag = number(effect, "mag", 25.0, t) as f64;
+    let seed = number(effect, "seed", 0.0, t) as f64;
+    let phase = env.seconds() * freq * 0.25;
+    let nx = simplex_noise((phase + seed) as f32, seed * 1.7);
+    let ny = simplex_noise((phase + seed * 0.7 + 5.0) as f32, seed * 2.3);
+    xf.location = [
+        xf.location[0] + (mag * nx) as f32,
+        xf.location[1] + (mag * ny) as f32,
+    ];
+}
+
+/// `jitter` — a fresh random shove `freq` times a second, held between steps.
+fn jitter(effect: &Effect, xf: &mut TransformSample, env: &Env, t: f32) {
+    let freq = number(effect, "freq", 30.0, t) as f64;
+    let mag = number(effect, "mag", 25.0, t) as f64;
+    let angle = number(effect, "angle", 45.0, t) as f64;
+    let seed = number(effect, "seed", 0.0, t) as f64;
+    let slack = number(effect, "slack", 0.0, t) as f64;
+    // Quantising the clock is what makes it a jitter and not a tremor: the
+    // value holds until the next step.
+    let step = (env.seconds() * freq).floor();
+    let n = |salt: f64| simplex_noise((step * 0.37 + seed + salt) as f32, salt * 3.1 + seed);
+    let along = n(0.0) * mag;
+    let across = n(11.7) * mag * slack;
+    let rad = angle.to_radians();
+    xf.location = [
+        xf.location[0] + (along * rad.cos() - across * rad.sin()) as f32,
+        xf.location[1] + (along * rad.sin() + across * rad.cos()) as f32,
+    ];
 }
 
 /// `oscillate2` — a positional swing along `angle`, no noise involved.
@@ -549,6 +593,36 @@ mod tests {
             "blink2 should be half way down its ramp, got {}",
             half.opacity
         );
+    }
+
+    /// `perlindisplace` has to move the layer, and two calls at the same time
+    /// have to agree: a wandering layer that jitters per frame is a bug.
+    #[test]
+    fn perlin_displace_wanders_deterministically() {
+        let fx = [effect(PERLIN_DISPLACE, &[("freq", 2.0), ("mag", 40.0)])];
+        let at = |seconds: f64| {
+            let mut xf = identity();
+            apply(&fx, &mut xf, &Env::new(seconds, 2.0, 60.0), seconds as f32);
+            xf.location
+        };
+        let one = at(0.5);
+        assert_ne!(one, [0.0, 0.0], "the layer has to move");
+        assert_eq!(one, at(0.5), "the same moment gives the same place");
+        assert_ne!(one, at(1.5), "another moment gives another place");
+    }
+
+    /// `jitter` holds its shove between steps and redraws it at the next one.
+    #[test]
+    fn jitter_holds_still_between_its_steps() {
+        let fx = [effect(JITTER, &[("freq", 10.0), ("mag", 20.0)])];
+        let at = |seconds: f64| {
+            let mut xf = identity();
+            apply(&fx, &mut xf, &Env::new(seconds, 2.0, 60.0), seconds as f32);
+            xf.location
+        };
+        // Both moments sit inside the same tenth of a second.
+        assert_eq!(at(0.51), at(0.59), "one step, one place");
+        assert_ne!(at(0.51), at(0.71), "the next step moves");
     }
 
     /// The breath has to actually move: at two moments, two different scales.

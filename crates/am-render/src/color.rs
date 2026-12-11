@@ -139,6 +139,10 @@ pub enum ColorKind {
     SolidColor,
     /// `a.x`: block size; `a.yz`: phase; `b.xy`: canvas.
     Mosaic,
+    /// `a`: y spacing, y amplitude, x spacing, x amplitude; `b.x`: phase.
+    WaveWarp,
+    /// `a`: intensity, scale, evolution, octaves; `b.x`: stretch.
+    TurbulentDisplace,
     /// `a.x`: fill 0..1. `lift`, which copies the backdrop into the layer —
     /// weighted by the layer's own coverage — so a full-canvas rect with
     /// `fill=0` is a pass-through of everything beneath it, and the effects
@@ -204,6 +208,8 @@ impl ColorKind {
             ColorKind::SpotColor => 52,
             ColorKind::SolidColor => 53,
             ColorKind::Mosaic => 54,
+            ColorKind::WaveWarp => 55,
+            ColorKind::TurbulentDisplace => 56,
         }
     }
 }
@@ -459,6 +465,35 @@ fn rgb2hsv(c: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);
 }
 
+/// Value noise on `rand2`'s lattice, smoothed with the usual Hermite ramp.
+fn vnoise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = p - i;
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = rand2(i);
+    let b = rand2(i + vec2<f32>(1.0, 0.0));
+    let c = rand2(i + vec2<f32>(0.0, 1.0));
+    let d = rand2(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn fbm2(p: vec2<f32>, octaves: i32) -> f32 {
+    var sum = 0.0;
+    var amp = 0.5;
+    var norm = 0.0;
+    var q = p;
+    for (var i = 0; i < 8; i = i + 1) {
+        if (i >= octaves) {
+            break;
+        }
+        sum = sum + vnoise(q) * amp;
+        norm = norm + amp;
+        q = q * 2.0;
+        amp = amp * 0.5;
+    }
+    return sum / max(norm, 1.0e-4);
+}
+
 fn hsv2rgb(c: vec3<f32>) -> vec3<f32> {
     let K = vec4<f32>(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
     let p = abs(fract(vec3<f32>(c.x) + K.xyz) * 6.0 - vec3<f32>(K.w));
@@ -608,6 +643,24 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     let mid = textureSampleLevel(t_input, samp, v.uv, 0.0);
 
     switch u.kind {
+        case 55u: {                                                      // wavewarp
+            let px = 1.0 / max(u.b.yz, vec2<f32>(1.0, 1.0));
+            let yoff = sin(v.uv.y * u.a.x + u.b.x) * u.a.y;
+            let xoff = sin(v.uv.x * u.a.z + u.b.x) * u.a.w;
+            let uv = v.uv + vec2<f32>(xoff, yoff) * px;
+            return textureSampleLevel(t_input, samp, uv, 0.0);
+        }
+        case 56u: {                                                      // turbulentdisplace
+            let oct = i32(clamp(u.a.w, 1.0, 8.0));
+            let s = max(u.a.y, 1.0e-3) * 6.0;
+            let base = v.uv * s + vec2<f32>(u.a.z * 0.7, u.a.z * 0.3);
+            let nx = fbm2(base, oct) - 0.5;
+            let ny = fbm2(base + vec2<f32>(13.1, 7.7), oct) - 0.5;
+            // `stretch` squashes the vertical half of the displacement, which is
+            // how the effect is used for horizontal tearing.
+            let off = vec2<f32>(nx, ny * (1.0 + u.b.x)) * u.a.x * 2.0;
+            return textureSampleLevel(t_input, samp, v.uv + off, 0.0);
+        }
         case 48u: {                                                      // coloradj
             var c = mid.rgb / max(mid.a, 1.0e-3);
             c = clamp(c + vec3<f32>(u.a.x), vec3<f32>(0.0), vec3<f32>(1.0));
@@ -1955,6 +2008,64 @@ mod tests {
             src.get(n - 3, 32),
             "a threshold above every edge turns the effect off"
         );
+    }
+
+    /// A wave warp has to displace the picture; a zero amplitude must not.
+    #[test]
+    fn wave_warp_displaces_only_when_it_has_amplitude() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = if x < n / 2 { 20 } else { 230 };
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |amp: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::WaveWarp,
+                ColorParams::new([20.0, amp, 20.0, amp]).with_b([0.0, n as f32, n as f32, 0.0]),
+                None,
+            ))
+            // Right at the seam: far from it the displacement has nothing to
+            // reveal, and the test would pass no matter what the shader did.
+            .get(33, 32)[0]
+        };
+        assert_eq!(at(0.0), src.get(33, 32)[0], "no amplitude, no displacement");
+        assert_ne!(at(8.0), src.get(33, 32)[0], "amplitude moves the sample");
+    }
+
+    /// The turbulence has to be smooth rather than per-pixel noise: two
+    /// neighbouring pixels displaced by very different amounts would look like
+    /// static, and that is the classic way to get this effect wrong.
+    #[test]
+    fn turbulent_displace_is_smooth_across_neighbours() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = (x * 4) as u8;
+                src.set(x, y, [v, 128, 128, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::TurbulentDisplace,
+            ColorParams::new([0.05, 1.0, 0.0, 4.0]).with_b([0.0, 0.0, 0.0, 0.0]),
+            None,
+        ));
+
+        let a = out.get(20, 32)[0] as i32;
+        let b = out.get(21, 32)[0] as i32;
+        assert!((a - b).abs() < 40, "neighbours must stay close: {a} vs {b}");
+        assert_ne!(out.get(20, 32), src.get(20, 32), "the sample moved");
     }
 
     /// Saturation at minus one has to leave grey; the grade cannot silently do

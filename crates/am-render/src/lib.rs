@@ -199,6 +199,10 @@ pub enum EffectKind {
     SolidColor,
     /// `mosaic`: blocky pixelation with a phase offset.
     Mosaic,
+    /// `wavewarp`: two sine waves pull the picture sideways.
+    WaveWarp,
+    /// `turbulentdisplace`: noise pushes each pixel about.
+    TurbulentDisplace,
     /// Recognised id, but no renderer yet. The layer is drawn unaltered so the
     /// preview stays usable instead of showing nothing.
     Unsupported,
@@ -292,6 +296,12 @@ pub fn classify(effect_id: &str) -> EffectKind {
         "com.alightcreative.spotcolor" | "com.alightcreative.spotcolor2" => EffectKind::SpotColor,
         "com.alightcreative.solidcolor" => EffectKind::SolidColor,
         "com.alightcreative.effects.mosaic" => EffectKind::Mosaic,
+        "com.alightcreative.effects.wavewarp" | "com.alightcreative.effects.wavewarp2" => {
+            EffectKind::WaveWarp
+        }
+        "com.alightcreative.effects.turbulentdisplace"
+        | "com.alightcreative.effects.turbulentdisplace2"
+        | "com.alightcreative.effects.turbulentdisplace3" => EffectKind::TurbulentDisplace,
         // The box-blur family ships three variants of the same box kernel. They
         // are mapped onto the gaussian already here: a box blur and a gaussian
         // of the same radius differ in the corners of the kernel, not in what
@@ -580,6 +590,24 @@ pub enum PixelEffect {
     SolidColor {
         color: [f32; 3],
         alpha: f32,
+    },
+    /// `a`: y spacing, y amplitude, x spacing, x amplitude; `b`: phase, then
+    /// canvas.
+    WaveWarp {
+        y_space: f32,
+        y_amp: f32,
+        x_space: f32,
+        x_amp: f32,
+        phase: f32,
+        pixels: [f32; 2],
+    },
+    /// `a`: intensity, scale, evolution (seconds), octaves; `b.x`: stretch.
+    TurbulentDisplace {
+        intensity: f32,
+        scale: f32,
+        evolution: f32,
+        octaves: f32,
+        stretch: f32,
     },
     /// `a`: block size in px, phase x, phase y, 0; `b.xy`: canvas.
     Mosaic {
@@ -982,6 +1010,35 @@ pub fn apply_one(
                 .with_b([paper[0], paper[1], paper[2], 0.0])
                 .with_color([ink[0], ink[1], ink[2], 0.0])
                 .with_layer(layer),
+            comp,
+        ),
+        PixelEffect::WaveWarp {
+            y_space,
+            y_amp,
+            x_space,
+            x_amp,
+            phase,
+            pixels,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::WaveWarp,
+            ColorParams::new([y_space, y_amp, x_space, x_amp])
+                .with_b([phase, pixels[0], pixels[1], 0.0]),
+            comp,
+        ),
+        PixelEffect::TurbulentDisplace {
+            intensity,
+            scale,
+            evolution,
+            octaves,
+            stretch,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::TurbulentDisplace,
+            ColorParams::new([intensity, scale, evolution, octaves])
+                .with_b([stretch, 0.0, 0.0, 0.0]),
             comp,
         ),
         PixelEffect::ColorAdj {

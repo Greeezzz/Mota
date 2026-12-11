@@ -977,6 +977,21 @@ fn pixel_effects(
                     angle: float("angle", 0.0),
                     mirror: float("mirror", 0.0) > 0.5,
                 },
+                EffectKind::WaveWarp => PixelEffect::WaveWarp {
+                    y_space: float("yspace", 20.0),
+                    y_amp: float("yamp", 10.0),
+                    x_space: float("xspace", 20.0),
+                    x_amp: float("xamp", 10.0),
+                    phase: float("phase", 0.0),
+                    pixels,
+                },
+                EffectKind::TurbulentDisplace => PixelEffect::TurbulentDisplace {
+                    intensity: float("intensity", 0.25),
+                    scale: float("scale", 1.0),
+                    evolution: float("evolution", 0.0) + seconds as f32,
+                    octaves: float("octaves", 6.0),
+                    stretch: float("stretch", 0.0),
+                },
                 EffectKind::ColorAdj => PixelEffect::ColorAdj {
                     brightness: float("brightness", 0.0),
                     contrast: float("contrast", 0.0),
