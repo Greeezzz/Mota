@@ -36,6 +36,9 @@ pub fn render(player: &mut Player, window: &mut Window, cx: &mut Context<Player>
     player.last_image = picture.clone();
 
     div()
+        // The import sheet is an absolute child of the shell, so the shell has
+        // to be the containing block.
+        .relative()
         .size_full()
         .flex()
         .flex_col()
@@ -72,6 +75,13 @@ pub fn render(player: &mut Player, window: &mut Window, cx: &mut Context<Player>
                 }
                 "down" => this.select_relative(1),
                 "up" => this.select_relative(-1),
+                "o" if ev.keystroke.modifiers.control => {
+                    this.url_open = true;
+                    this.url_error = None;
+                }
+                "escape" => {
+                    this.url_open = false;
+                }
                 _ => {}
             }
             cx.notify();
@@ -93,9 +103,10 @@ pub fn render(player: &mut Player, window: &mut Window, cx: &mut Context<Player>
                         .child(div().flex_1().min_h_0().child(canvas(player, picture)))
                         .child(transport(player, cx)),
                 )
-                .child(inspector(player)),
+                .child(inspector(player, cx)),
         )
         .child(timeline::render(player, cx))
+        .child(import_sheet(player, window, cx))
 }
 
 // ---------------------------------------------------------------- top bar
@@ -153,8 +164,26 @@ fn header(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
                 .flex()
                 .items_center()
                 .gap_3()
+                .child(notice_line(player))
                 .child(div().text_xs().text_color(t::muted()).child(fps))
-                .child(ghost_button("Import", cx))
+                .child(
+                    div()
+                        .id("import-open")
+                        .h(px(26.0))
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .border_1()
+                        .border_color(t::border())
+                        .text_color(t::muted())
+                        .text_xs()
+                        .child("Import")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.url_open = true;
+                            this.url_error = None;
+                            cx.notify();
+                        })),
+                )
                 .child(
                     div()
                         .id("export")
@@ -293,16 +322,14 @@ fn layers_panel(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
                 .border_b_1()
                 .border_color(t::hairline())
                 .child(div().text_xs().text_color(t::muted()).child("LAYERS"))
-                .child(
-                    div().text_xs().text_color(t::faint()).child(format!(
+                .child(div().text_xs().text_color(t::faint()).child(format!(
                         "{}",
                         player
                             .loaded
                             .as_ref()
                             .map(|l| l.scene.all_layers().len())
                             .unwrap_or(0)
-                    )),
-                ),
+                    ))),
         )
         .child(list)
 }
@@ -435,7 +462,7 @@ pub fn timecode(ms: f64, fps: f32) -> String {
 
 // ---------------------------------------------------------------- inspector
 
-fn inspector(player: &Player) -> gpui::Div {
+fn inspector(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
     let mut body = div().id("inspector").flex_1().min_h_0().overflow_y_scroll();
     let Some(loaded) = &player.loaded else {
         return panel_shell(body);
@@ -501,6 +528,30 @@ fn inspector(player: &Player) -> gpui::Div {
             &format!("{:.1} / {:.1}", xf.anchor[0], xf.anchor[1]),
         ))
         .child(prop_row("Opacity", &format!("{:.0}%", xf.opacity * 100.0)))
+        .child(
+            if matches!(layer.fill, am_core::scene::Fill::Media { .. }) {
+                let id = layer.id;
+                div()
+                    .id("relink")
+                    .mx_3()
+                    .mt_2()
+                    .h(px(26.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .border_1()
+                    .border_color(t::accent())
+                    .text_xs()
+                    .text_color(t::accent())
+                    .child("REPLACE PICTURE")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.begin_relink(id);
+                        cx.notify();
+                    }))
+            } else {
+                div().id("relink-none")
+            },
+        )
         .child(section("BLEND & TRIM"))
         .child(prop_row("Blend", &format!("{:?}", layer.blend)))
         .child(prop_row(
@@ -621,5 +672,150 @@ fn effect_row(effect: &am_core::scene::Effect, t_layer: f32) -> gpui::Div {
                 .font_family(t::MONO)
                 .text_color(t::faint())
                 .child(params.join("   ")),
+        )
+}
+
+/// One line of feedback, in the top bar where it cannot cover the canvas.
+fn notice_line(player: &Player) -> gpui::Div {
+    div()
+        .max_w(px(320.0))
+        .truncate()
+        .text_xs()
+        .text_color(t::muted())
+        .child(player.notice.clone().unwrap_or_default())
+}
+
+/// The import-from-link sheet: a backdrop, one field, one instruction.
+fn import_sheet(
+    player: &Player,
+    _window: &mut Window,
+    cx: &mut Context<Player>,
+) -> gpui::Stateful<gpui::Div> {
+    if !player.url_open {
+        return div().id("import-closed");
+    }
+    let error = player.url_error.clone();
+
+    div()
+        .id("import-sheet")
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .w_full()
+        .h_full()
+        .occlude()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(gpui::Hsla::from(gpui::rgba(0x0C0D10CC)))
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.url_open = false;
+                cx.notify();
+            }),
+        )
+        .child(
+            div()
+                .w(px(520.0))
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_4()
+                .bg(t::panel())
+                .border_1()
+                .border_color(t::border())
+                .occlude()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(t::muted())
+                        .child("IMPORT FROM A LINK"),
+                )
+                .child(
+                    div()
+                        .id("url-field")
+                        .h(px(34.0))
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .bg(t::bg())
+                        .border_1()
+                        .border_color(t::border())
+                        .font_family(t::MONO)
+                        .text_xs()
+                        .track_focus(&player.url_focus)
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.url_focus.focus(window);
+                                cx.notify();
+                            }),
+                        )
+                        .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                            let ks = &ev.keystroke;
+                            match ks.key.as_str() {
+                                "enter" => {
+                                    this.begin_url_import();
+                                    cx.notify();
+                                }
+                                "backspace" => {
+                                    this.url_text.pop();
+                                    cx.notify();
+                                }
+                                "escape" => {
+                                    this.url_open = false;
+                                    cx.notify();
+                                }
+                                "v" if ks.modifiers.control => {
+                                    if let Some(text) =
+                                        cx.read_from_clipboard().and_then(|i| i.text())
+                                    {
+                                        this.url_text.push_str(text.trim());
+                                        cx.notify();
+                                    }
+                                }
+                                _ => {
+                                    if ks.modifiers.control || ks.modifiers.alt {
+                                        return;
+                                    }
+                                    let ch = match ks.key_char.as_deref() {
+                                        Some(c) if !c.is_empty() => Some(c.to_string()),
+                                        _ if ks.key == "space" => Some(" ".to_string()),
+                                        _ if ks.key.len() == 1 => Some(ks.key.clone()),
+                                        _ => None,
+                                    };
+                                    if let Some(ch) = ch {
+                                        if !ch.chars().any(char::is_control) {
+                                            this.url_text.push_str(&ch);
+                                            cx.notify();
+                                        }
+                                    }
+                                }
+                            }
+                        }))
+                        .child(if player.url_text.is_empty() {
+                            div()
+                                .text_color(t::faint())
+                                .child("https://example.com/preset.alight")
+                        } else {
+                            div().text_color(t::text()).child(player.url_text.clone())
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(t::faint())
+                        .child("a .alight project or a preset .xml - Enter to fetch, Esc to close"),
+                )
+                .child(if let Some(error) = error {
+                    div().text_xs().text_color(t::danger()).child(error)
+                } else {
+                    div()
+                }),
         )
 }

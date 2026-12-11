@@ -3546,6 +3546,52 @@ fn fill_color(layer: &Layer, t: f32) -> Option<Color> {
 mod tests {
     use super::*;
     use am_core::scene::Scene;
+    /// A layer's picture can be swapped for someone else's, and the next frame
+    /// shows the new one — the cache in the media store is not allowed to win.
+    #[test]
+    fn a_layer_draws_the_picture_that_was_put_in_its_place() {
+        const XML: &str = r##"<scene width="100" height="100" totalTime="1000" fps="30">
+  <shape id="1" label="photo" startTime="0" endTime="1000" fillType="media"
+         fillImage="am-internal:///PHOTO.png">
+    <transform><location value="50,50"/></transform>
+    <path d="M -50 -50L 50 -50L 50 50L -50 50L -50 -50Z"/>
+  </shape>
+</scene>"##;
+        fn png(rgba: [u8; 4]) -> Vec<u8> {
+            let buffer = image::RgbaImage::from_raw(2, 2, rgba.repeat(4)).expect("buffer");
+            let mut bytes = Vec::new();
+            image::DynamicImage::ImageRgba8(buffer)
+                .write_to(
+                    &mut std::io::Cursor::new(&mut bytes),
+                    image::ImageFormat::Png,
+                )
+                .expect("encode png");
+            bytes
+        }
+
+        let scene = parse_scene(XML).expect("parses");
+        let mut media = MediaStore::new();
+        media.insert("PHOTO", Some("image/png"), png([255, 0, 0, 255]));
+
+        let before = render_with(&scene, 500.0, None, Some(&media));
+        assert_eq!(before.get(50, 50), [255, 0, 0, 255], "the preset's picture");
+
+        assert!(
+            media.replace(
+                "am-internal:///PHOTO.png",
+                Some("image/png"),
+                png([0, 0, 255, 255])
+            ),
+            "the layer's uri names media the store holds"
+        );
+        let after = render_with(&scene, 500.0, None, Some(&media));
+        assert_eq!(
+            after.get(50, 50),
+            [0, 0, 255, 255],
+            "the picture in its place"
+        );
+    }
+
     use am_import::parse_scene;
 
     fn scene() -> Scene {

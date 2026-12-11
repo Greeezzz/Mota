@@ -13,8 +13,8 @@ mod raster;
 mod ui;
 
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use am_core::scene::Scene;
 use am_import::{open_package, parse_scene};
@@ -24,6 +24,15 @@ use gpui::{
     px, size, App, AppContext, Application, Bounds, Context, IntoElement, Render, RenderImage,
     Window, WindowBounds, WindowOptions,
 };
+
+/// Something that had to run off the UI thread: a download, or a file picker.
+#[derive(Debug)]
+pub(crate) enum Work {
+    /// Open this project.
+    Load(PathBuf),
+    /// Put this picture in place of the one `u32` layer was authored with.
+    Relink(u32, PathBuf),
+}
 
 struct Loaded {
     scene: Scene,
@@ -91,6 +100,15 @@ struct Player {
     selected: Option<u32>,
     /// Window shortcuts need the root to hold focus.
     root_focus: gpui::FocusHandle,
+    /// Work finished by a worker thread, picked up by the poll loop.
+    job: Arc<Mutex<Option<Result<Work, String>>>>,
+    /// The import-from-link sheet, and what has been typed into it.
+    pub(crate) url_open: bool,
+    pub(crate) url_text: String,
+    pub(crate) url_error: Option<String>,
+    url_focus: gpui::FocusHandle,
+    /// One line of feedback after an import or a relink.
+    pub(crate) notice: Option<String>,
 }
 
 /// Hands the package's media bytes to a store, keyed by content hash, so the
@@ -102,6 +120,48 @@ struct Player {
 fn missing_fonts_in(scene: &Scene, fonts: &am_text::FontStore) -> Vec<String> {
     let specs = am_text::specs_in_scene(scene);
     fonts.missing(specs.iter())
+}
+
+/// Downloads a project link to a temporary file and returns where it landed.
+///
+/// `curl` rather than an HTTP client: it is present on Windows, follows the
+/// redirects file hosts hand out, and this runs once per import.
+pub(crate) fn fetch_project(url: &str) -> Result<PathBuf, String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err("a link starts with http:// or https://".into());
+    }
+    let ext = if trimmed.to_lowercase().contains(".xml") {
+        "xml"
+    } else {
+        "alight"
+    };
+    let out = std::env::temp_dir().join(format!("mota-import.{ext}"));
+    let output = std::process::Command::new("curl")
+        .args(["-L", "--fail", "-sS", "-o"])
+        .arg(&out)
+        .arg(trimmed)
+        .output()
+        .map_err(|e| format!("could not run curl: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "download failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+    if size == 0 {
+        return Err("the link returned an empty file".into());
+    }
+    Ok(out)
+}
+
+/// The media URI a layer draws with, if it draws a picture at all.
+fn media_uri_of(layer: &am_core::scene::Layer) -> Option<String> {
+    match &layer.fill {
+        am_core::scene::Fill::Media { uri, .. } => Some(uri.clone()),
+        _ => None,
+    }
 }
 
 fn media_store_for(pkg: &am_import::Package) -> MediaStore {
@@ -146,11 +206,136 @@ impl Player {
             last_image: None,
             selected: None,
             root_focus: cx.focus_handle(),
+            job: Arc::new(Mutex::new(None)),
+            // `MOTA_SHEET=1` opens the import sheet at launch: a way to see it
+            // without a pointer, and to prove it paints.
+            url_open: std::env::var("MOTA_SHEET").is_ok(),
+            url_text: String::new(),
+            url_error: None,
+            url_focus: cx.focus_handle(),
+            notice: None,
         };
+        player.start_polling(cx);
         if let Some(p) = source {
             player.load(&p);
         }
         player
+    }
+
+    /// Wakes up a few times a second to collect whatever a worker finished.
+    ///
+    /// Polling rather than an async callback because the UI state is not `Send`:
+    /// the worker owns the socket or the dialog, and only the path comes back.
+    fn start_polling(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            let alive = this
+                .update(cx, |this, cx| {
+                    if this.poll_job() {
+                        cx.notify();
+                    }
+                })
+                .is_ok();
+            if !alive {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn poll_job(&mut self) -> bool {
+        let job = self.job.lock().ok().and_then(|mut slot| slot.take());
+        let Some(job) = job else { return false };
+        match job {
+            Ok(Work::Load(path)) => {
+                self.load(&path);
+                self.notice = Some(format!(
+                    "opened {}",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                ));
+            }
+            Ok(Work::Relink(layer_id, path)) => self.relink(layer_id, &path),
+            Err(message) => {
+                self.notice = Some(message.clone());
+                self.url_error = Some(message);
+            }
+        }
+        true
+    }
+
+    /// Downloads a project from a link and opens it.
+    ///
+    /// `curl` rather than an HTTP client: Windows ships it, it follows the
+    /// redirects that file hosts hand out, and a project is fetched once.
+    pub(crate) fn begin_url_import(&mut self) {
+        let url = self.url_text.trim().to_string();
+        let job = self.job.clone();
+        self.url_error = None;
+        self.notice = Some("downloading...".into());
+        std::thread::spawn(move || {
+            let outcome = match fetch_project(&url) {
+                Ok(path) => Ok(Work::Load(path)),
+                Err(error) => Err(error),
+            };
+            if let Ok(mut slot) = job.lock() {
+                *slot = Some(outcome);
+            }
+        });
+    }
+
+    /// Asks for a picture and puts it where the preset had one.
+    pub(crate) fn begin_relink(&mut self, layer_id: u32) {
+        let job = self.job.clone();
+        self.notice = Some("choosing a picture...".into());
+        std::thread::spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .add_filter("image", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
+                .pick_file();
+            if let (Some(path), Ok(mut slot)) = (picked, job.lock()) {
+                *slot = Some(Ok(Work::Relink(layer_id, path)));
+            }
+        });
+    }
+
+    fn relink(&mut self, layer_id: u32, path: &std::path::Path) {
+        let Some(loaded) = self.loaded.as_mut() else {
+            return;
+        };
+        let Some(layer) = loaded
+            .scene
+            .all_layers()
+            .into_iter()
+            .find(|l| l.id == layer_id)
+        else {
+            self.notice = Some("that layer is gone".into());
+            return;
+        };
+        let Some(uri) = media_uri_of(layer) else {
+            self.notice = Some("this layer has no picture to replace".into());
+            return;
+        };
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.notice = Some(format!("could not read the picture: {e}"));
+                return;
+            }
+        };
+        let mime = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!("image/{}", e.to_lowercase()));
+        let replaced = loaded.media.replace(&uri, mime.as_deref(), bytes);
+        self.notice = Some(if replaced {
+            format!(
+                "replaced the picture with {}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            )
+        } else {
+            "this project never had that media; nothing to replace".into()
+        });
     }
 
     fn load(&mut self, path: &std::path::Path) {
@@ -341,12 +526,13 @@ impl Player {
 }
 
 fn main() {
-    let mut args = std::env::args().skip(1).peekable();
-    let source = args.next().map(PathBuf::from);
-    // `--export out.mp4 [--fps N] [--long-side PX] [--from MS] [--to MS]`
-    // renders instead of opening a window: the same pipeline, no window, so a
-    // headless machine can produce video.
+    // Flags anywhere, one positional project path. Reading the source with
+    // `args.next()` before parsing made `--import-url <link>` open a file called
+    // "--import-url".
+    let mut source: Option<PathBuf> = None;
     let mut options: Option<export::Options> = None;
+    let mut import_url: Option<String> = None;
+    let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         let mut value = || args.next().unwrap_or_default();
         match flag.as_str() {
@@ -379,21 +565,24 @@ fn main() {
                     o.to_ms = value().parse().ok();
                 }
             }
-            other => eprintln!("ignoring unknown flag {other}"),
+            "--import-url" => import_url = Some(value()),
+            other if other.starts_with("--") => eprintln!("ignoring unknown flag {other}"),
+            other => source = Some(PathBuf::from(other)),
         }
     }
-    if let (Some(source), Some(options)) = (&source, options) {
-        std::process::exit(match export_to(source, &options) {
-            Ok(frames) => {
-                println!("wrote {} frames to {}", frames, options.out);
-                0
+
+    // `--import-url <link>` fetches the project the way the sheet does, without
+    // a window: the same code path, provable from a terminal.
+    let source = match (import_url, source) {
+        (Some(url), _) => match fetch_project(&url) {
+            Ok(path) => Some(path),
+            Err(error) => {
+                eprintln!("import failed: {error}");
+                std::process::exit(1);
             }
-            Err(message) => {
-                eprintln!("export failed: {message}");
-                1
-            }
-        });
-    }
+        },
+        (None, source) => source,
+    };
 
     if let Some(p) = &source {
         println!("opening {}", p.display());
@@ -423,6 +612,21 @@ fn main() {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// A link has to be a link: guessing at `C:/...` or a bare host would hand
+    /// curl something it turns into a file name and then "download".
+    #[test]
+    fn an_import_link_must_say_how_to_reach_it() {
+        for bad in [
+            "",
+            "example.com/x.alight",
+            "ftp://example.com/x",
+            "C:/x.alight",
+        ] {
+            let error = fetch_project(bad).expect_err("refused");
+            assert!(error.contains("http"), "{bad}: {error}");
+        }
+    }
 
     const HASH: &str = "AAAABBBBCCCCDDDDEEEEFFFF00001111";
 

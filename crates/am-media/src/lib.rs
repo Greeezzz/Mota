@@ -150,6 +150,15 @@ impl MediaStore {
     /// missing mime falls back to the file extension.
     pub fn insert(&mut self, hash: &str, mime: Option<&str>, bytes: Vec<u8>) {
         let key = hash.to_uppercase();
+        // New bytes under an old key means every decoded frame of the old file
+        // is wrong. Dropping the entry (not caching a failure) makes the next
+        // `image` call decode the new bytes.
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.images.remove(&key);
+            cache
+                .frames
+                .retain(|(hash, _), _| !hash.eq_ignore_ascii_case(&key));
+        }
         let kind = classify(mime, bytes.get(..16).unwrap_or(&[]));
         self.kinds.insert(key.clone(), kind);
         self.bytes.insert(key, bytes);
@@ -170,9 +179,35 @@ impl MediaStore {
         self.names.insert(name.to_lowercase(), key.to_uppercase());
     }
 
+    /// Swaps the bytes behind a URI, for when someone puts their own picture
+    /// where the preset had one. The key is kept — a layer names the media it
+    /// was authored against, and that name does not change because the file did.
+    ///
+    /// Returns false when the URI names nothing this store ever held; there is
+    /// no key to overwrite in that case, and inventing one would leave the layer
+    /// pointing at a hash nobody asks for.
+    pub fn replace(&mut self, uri: &str, mime: Option<&str>, bytes: Vec<u8>) -> bool {
+        // `key_of` derives a key from any uri; replacing needs one the store
+        // actually holds, or the layer would keep pointing at bytes nobody can
+        // decode and the relink would look like it worked.
+        let Some(key) = self.key_of(uri).filter(|key| self.bytes.contains_key(key)) else {
+            return false;
+        };
+        // The decoded picture is stale the moment the bytes change; a cached
+        // frame of the old file showing over the new one is the worst outcome.
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.images.insert(key.clone(), None);
+            cache
+                .frames
+                .retain(|(hash, _), _| !hash.eq_ignore_ascii_case(&key));
+        }
+        self.insert(&key, mime, bytes);
+        true
+    }
+
     /// The hash a URI resolves to: by file name when the scene wrote one, by
     /// content hash otherwise.
-    fn key_of(&self, uri: &str) -> Option<String> {
+    pub fn key_of(&self, uri: &str) -> Option<String> {
         if let Some((_, name)) = uri.rsplit_once(':') {
             if let Some(key) = self.names.get(&name.to_lowercase()) {
                 return Some(key.clone());
@@ -387,6 +422,58 @@ fn temp_path(key: &str, extension: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An RGBA buffer encoded as a PNG, the way a picked file would arrive.
+    fn png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let buffer =
+            image::RgbaImage::from_raw(width, height, rgba.repeat((width * height) as usize))
+                .expect("buffer");
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(buffer)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode png");
+        bytes
+    }
+
+    /// Putting your own picture where the preset had one: the bytes change, the
+    /// key does not, and the decoded cache is not allowed to keep the old frame.
+    #[test]
+    fn a_picture_can_be_replaced_behind_its_own_uri() {
+        let mut store = MediaStore::new();
+        // An `am-internal:///` uri resolves to its stem, uppercased: that is the
+        // key the package filed the bytes under.
+        store.insert("PHOTO", Some("image/png"), png(2, 2, [255, 0, 0, 255]));
+        let uri = "am-internal:///photo.png";
+        assert_eq!(
+            store.image(uri).expect("decodes").sample(0.5, 0.5)[0],
+            1.0,
+            "red to start with"
+        );
+
+        assert!(
+            store.replace(uri, Some("image/png"), png(4, 4, [0, 255, 0, 255])),
+            "the uri resolves"
+        );
+        let replaced = store.image(uri).expect("re-decodes");
+        assert_eq!(replaced.width, 4, "the new file's size is what is decoded");
+        assert_eq!(
+            replaced.sample(0.5, 0.5)[1],
+            1.0,
+            "and it is the new picture, not the cached one"
+        );
+
+        assert!(
+            !store.replace(
+                "am-internal:///nobody.png",
+                Some("image/png"),
+                png(2, 2, [0, 0, 0, 255])
+            ),
+            "a uri the store never held cannot be replaced"
+        );
+    }
 
     fn solid(width: u32, height: u32, rgba: [u8; 4]) -> Image {
         Image::from_rgba(width, height, rgba.repeat((width * height) as usize))
