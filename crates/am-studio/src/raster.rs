@@ -1167,6 +1167,75 @@ fn pixel_effects(
                     mirror: float("mirror", 0.0) > 0.5,
                 },
                 EffectKind::TextSpacing | EffectKind::TextProgress => return None,
+                EffectKind::Wipe => PixelEffect::Wipe {
+                    start: float("start", 0.0),
+                    end: float("end", 100.0),
+                    angle: float("angle", 0.0),
+                    feather: float("feather", 0.0),
+                    reverse: float("reverse", 0.0) > 0.5,
+                },
+                EffectKind::RadialWipe => {
+                    let centre = effect
+                        .prop("centerPoint")
+                        .map(|p| p.as_point_at(t))
+                        .map(|p| [p[0] / 1000.0 + 0.5, p[1] / 1000.0 + 0.5])
+                        .unwrap_or([0.5, 0.5]);
+                    PixelEffect::RadialWipe {
+                        progress: float("progress", 45.0),
+                        offset: float("offset", 0.0),
+                        direction: float("direction", 0.0),
+                        feather: float("feather", 0.0),
+                        centre,
+                        reverse: float("reverse", 0.0) > 0.5,
+                    }
+                }
+                EffectKind::ChromaticZoom => {
+                    let centre = effect
+                        .prop("centerPoint")
+                        .map(|p| p.as_point_at(t))
+                        .map(|p| [p[0] / 1000.0 + 0.5, p[1] / 1000.0 + 0.5])
+                        .unwrap_or([0.5, 0.5]);
+                    PixelEffect::ChromaticZoom {
+                        strength: float("strength", 0.15),
+                        aberration: float("adaptive", 1.0) * 0.5,
+                        centre,
+                    }
+                }
+                EffectKind::ChromaticVortex => {
+                    let centre = effect
+                        .prop("centerPoint")
+                        .map(|p| p.as_point_at(t))
+                        .map(|p| [p[0] / 1000.0 + 0.5, p[1] / 1000.0 + 0.5])
+                        .unwrap_or([0.5, 0.5]);
+                    PixelEffect::ChromaticVortex {
+                        strength: float("strength", 0.1),
+                        radius: float("radius", 0.3),
+                        aberration: float("colorAberration", 0.15),
+                        centre,
+                    }
+                }
+                EffectKind::MagnifyBg => PixelEffect::MagnifyBg {
+                    scale: float("scale", 1.0),
+                    sample: float("sample", 1.0),
+                },
+                EffectKind::RadialShadow => {
+                    let light = effect
+                        .prop("light")
+                        .map(|p| p.as_point_at(t))
+                        .map(|p| [p[0] / 1000.0 + 0.5, p[1] / 1000.0 + 0.5])
+                        .unwrap_or([0.5, 0.4]);
+                    let colour = effect
+                        .prop("color")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(0.0, 0.0, 0.0, 1.0));
+                    PixelEffect::RadialShadow {
+                        size: float("size", 0.25),
+                        alpha: float("alpha", 0.1) * 4.0,
+                        softness: float("fade", 0.0),
+                        light,
+                        color: [colour.r, colour.g, colour.b],
+                    }
+                }
                 EffectKind::LightGlow => {
                     let tint = effect
                         .prop("color")

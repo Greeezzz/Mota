@@ -261,6 +261,24 @@ pub enum ColorKind {
     /// `mattefringe`: a band grown around the matte. `a`: thickness, feather,
     /// 0, 0; `b.z`: alpha; `color.rgb`: the band's colour.
     MatteFringe,
+    /// `wipe`: the layer revealed by a line across it. `a`: start, end, angle,
+    /// feather (all in the effect's own units); `b.x`: reverse.
+    Wipe,
+    /// `radialwipe`: revealed by a sweep about a point. `a`: progress, offset,
+    /// direction, feather; `b`: centre, reverse.
+    RadialWipe,
+    /// `chromaticzoomblur`: a zoom blur with the channels pulled apart.
+    /// `a`: strength, 0, aberration, 0; `b`: centre.
+    ChromaticZoom,
+    /// `chromaticvortexblur`: a swirl with the channels pulled apart.
+    /// `a`: strength, radius, aberration, 0; `b`: centre.
+    ChromaticVortex,
+    /// `magnifybg`: the backdrop magnified where the layer is.
+    /// `a`: scale; `b`: sample mode.
+    MagnifyBg,
+    /// `radialshadow2`: a shadow falling away from a light.
+    /// `a`: size, 0, alpha, softness; `b`: light xy; `color.rgb`: the shadow.
+    RadialShadow,
     /// A solid the layer is mapped onto. `a`: shape, rotation xyz in degrees;
     /// `b`: size xyz, camera distance; `c`: centre xyz, texture repeat x;
     /// `d`: repeat y, twirl, light intensity, ambient; `e`: light xy in points,
@@ -324,6 +342,12 @@ impl ColorKind {
             ColorKind::EdgeGlow => 102,
             ColorKind::RoughenEdges => 103,
             ColorKind::MatteFringe => 104,
+            ColorKind::Wipe => 105,
+            ColorKind::RadialWipe => 106,
+            ColorKind::ChromaticZoom => 107,
+            ColorKind::ChromaticVortex => 108,
+            ColorKind::MagnifyBg => 109,
+            ColorKind::RadialShadow => 110,
             ColorKind::Threshold => 15,
             ColorKind::Sharpen => 16,
             ColorKind::Kaleidoscope => 17,
@@ -1093,6 +1117,112 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     let mid = textureSampleLevel(t_input, samp, v.uv, 0.0);
 
     switch u.kind {
+        case 105u: {                                                     // wipe
+            // A line across the frame decides what stays: `start` and `end` are
+            // where it sits, in per cent of the frame, and `angle` turns it.
+            let start = clamp(u.a.x * 0.01, 0.0, 1.0);
+            let end = clamp(u.a.y * 0.01, 0.0, 1.0);
+            let lo = min(start, end);
+            let hi = max(start, end);
+            let dir = vec2<f32>(cos(u.a.z * 0.0174533), sin(u.a.z * 0.0174533));
+            let at = dot(v.uv - 0.5, dir) + 0.5;
+            let feather = max(u.a.w * 0.005, 0.0005);
+            var edge = smoothstep(lo - feather, lo + feather, at)
+                * (1.0 - smoothstep(hi - feather, hi + feather, at));
+            if (u.b.x > 0.5) {
+                edge = 1.0 - edge;
+            }
+            let cover = clamp(edge, 0.0, 1.0);
+            return vec4<f32>(mid.rgb * cover, mid.a * cover);
+        }
+        case 106u: {                                                     // radialwipe
+            let centre = u.b.xy;
+            let d = v.uv - centre;
+            var ang = atan2(d.y, d.x) / 6.2831853 + 0.5;
+            if (u.b.w > 0.5) {
+                ang = 1.0 - ang;
+            }
+            let progress = clamp(u.a.x * 0.01, 0.0, 1.0);
+            let offset = u.a.y * 0.01;
+            let feather = max(u.a.w * 0.004, 0.0008);
+            var edge = smoothstep(-feather, feather, ang - offset) * (1.0 - smoothstep(progress - feather, progress + feather, ang - offset));
+            if (u.a.z > 0.5) {
+                // `direction` other than zero runs the sweep the other way.
+                edge = 1.0 - edge;
+            }
+            let cover = clamp(edge, 0.0, 1.0) * mid.a;
+            return vec4<f32>(mid.rgb * clamp(edge, 0.0, 1.0), cover);
+        }
+        case 107u: {                                                     // chromaticzoom
+            let centre = u.b.xy;
+            let strength = max(u.a.x, 0.0);
+            // A per cent of the frame apart is where the split becomes visible.
+            let aberr = max(u.a.z, 0.0) * 0.1;
+            var acc = vec3<f32>(0.0);
+            var weight = 0.0;
+            for (var i = 0; i < 12; i = i + 1) {
+                let k = f32(i) / 11.0;
+                // A zoom blur is taps along the line to the centre; the
+                // aberration pushes red and blue apart along the same line.
+                let scale = 1.0 - strength * k;
+                let base = centre + (v.uv - centre) * max(scale, 0.05);
+                let r = textureSampleLevel(t_input, samp, clamp(centre + (base - centre) * (1.0 + aberr), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+                let g = textureSampleLevel(t_input, samp, base, 0.0);
+                let b = textureSampleLevel(t_input, samp, clamp(centre + (base - centre) * (1.0 - aberr), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+                acc = acc + vec3<f32>(r.r, g.g, b.b);
+                weight = weight + 1.0;
+            }
+            let mean = acc / max(weight, 1.0);
+            let alpha = mid.a;
+            return vec4<f32>(mean * alpha, alpha);
+        }
+        case 108u: {                                                     // chromaticvortex
+            let centre = u.b.xy;
+            let strength = max(u.a.x, 0.0);
+            let radius = max(u.a.y, 0.0);
+            let aberr = max(u.a.z, 0.0) * 0.02;
+            var acc = vec3<f32>(0.0);
+            var weight = 0.0;
+            for (var i = 0; i < 12; i = i + 1) {
+                let k = f32(i) / 11.0;
+                let d = v.uv - centre;
+                let falloff = 1.0 - clamp(length(d) / max(radius, 1.0e-3), 0.0, 1.0);
+                let turn = strength * falloff * k * 6.2831853 * 0.5;
+                let base = centre + rotate(d, turn);
+                let r = centre + rotate(d, turn * (1.0 + aberr));
+                let b = centre + rotate(d, turn * (1.0 - aberr));
+                acc = acc + vec3<f32>(
+                    textureSampleLevel(t_input, samp, clamp(r, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).r,
+                    textureSampleLevel(t_input, samp, clamp(base, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).g,
+                    textureSampleLevel(t_input, samp, clamp(b, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).b,
+                );
+                weight = weight + 1.0;
+            }
+            let mean = acc / max(weight, 1.0);
+            return vec4<f32>(mean * mid.a, mid.a);
+        }
+        case 109u: {                                                     // magnifybg
+            // The backdrop under the layer, magnified about the middle: the
+            // effect is for a mask layer that is meant to show the world bent.
+            let scale = max(u.a.x, 0.05);
+            let uv = (v.uv - 0.5) / scale + 0.5;
+            let under = textureSampleLevel(t_comp, samp, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+            let lit = under.rgb;
+            let cover = clamp(mid.a, 0.0, 1.0) * under.a;
+            return vec4<f32>(mix(mid.rgb, lit, cover), clamp(mid.a + under.a * (1.0 - mid.a), 0.0, 1.0));
+        }
+        case 110u: {                                                     // radialshadow
+            let light = u.b.xy;
+            let d = length(v.uv - light);
+            let size = max(u.a.x, 0.001);
+            let falloff = clamp(1.0 - d / size, 0.0, 1.0);
+            let soften = max(u.a.w, 0.0);
+            let shape = pow(falloff, mix(1.0, 6.0, clamp(soften, 0.0, 1.0)));
+            let amount = shape * clamp(u.a.z, 0.0, 1.0);
+            let rgb = mix(mid.rgb, u.color.rgb, amount);
+            return vec4<f32>(rgb, clamp(mid.a * (1.0 - amount * 0.0), 0.0, 1.0));
+        }
+
         case 100u: {                                                     // lightglow
             // A bloom: the parts above the threshold, blurred and laid back on
             // top additively. The blur is a disc of taps, which is what the
@@ -3434,6 +3564,147 @@ mod tests {
             ring
         );
         assert_eq!(out.get(4, 4)[3], 0, "far away stays empty");
+    }
+
+    /// A wipe keeps a band of the layer and drops the rest, and reversing it
+    /// swaps which is which.
+    #[test]
+    fn wipe_keeps_a_band_across_the_frame() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [255, 255, 255, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |reverse: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::Wipe,
+                ColorParams::new([30.0, 70.0, 0.0, 0.0]).with_b([reverse, 0.0, 0.0, 0.0]),
+                None,
+            ))
+        };
+        let band = at(0.0);
+        assert_eq!(band.get(32, 32)[3], 255, "the middle is kept");
+        assert_eq!(band.get(4, 32)[3], 0, "the left is dropped");
+        assert_eq!(band.get(60, 32)[3], 0, "so is the right");
+
+        let reversed = at(1.0);
+        assert_eq!(reversed.get(32, 32)[3], 0, "reversed, the middle goes");
+        assert_eq!(reversed.get(4, 32)[3], 255, "and the edges stay");
+    }
+
+    /// A radial wipe sweeps round a point: at half progress, half the angles are
+    /// still there.
+    #[test]
+    fn radial_wipe_sweeps_about_the_point() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [255, 255, 255, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::RadialWipe,
+            ColorParams::new([50.0, 0.0, 0.0, 0.0]).with_b([0.5, 0.5, 0.0, 0.0]),
+            None,
+        ));
+        let kept = (0..n)
+            .flat_map(|y| (0..n).map(move |x| (x, y)))
+            .filter(|&(x, y)| out.get(x, y)[3] > 128)
+            .count();
+        let total = (n * n) as usize;
+        assert!(
+            kept > total / 4 && kept < total * 3 / 4,
+            "half a sweep keeps about half, got {kept} of {total}"
+        );
+    }
+
+    /// The zoom blur leaves the point it zooms about alone and smears the rest.
+    #[test]
+    fn chromatic_zoom_blurs_away_from_its_centre() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = if (x / 4 + y / 4) % 2 == 0 { 20 } else { 230 };
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |strength: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::ChromaticZoom,
+                ColorParams::new([strength, 0.0, 0.0, 0.0]).with_b([0.5, 0.5, 0.0, 0.0]),
+                None,
+            ))
+        };
+        let still = at(0.0);
+        assert_eq!(still.get(32, 32), src.get(32, 32), "no strength, no blur");
+
+        let blurred = at(0.6);
+        let smeared = (0..n)
+            .flat_map(|y| (0..n).map(move |x| (x, y)))
+            .filter(|&(x, y)| blurred.get(x, y) != src.get(x, y))
+            .count();
+        assert!(smeared > 200, "the frame smears, got {smeared}");
+
+        // With an aberration, a red and a blue edge of the same block land on
+        // different pixels.
+        let split = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::ChromaticZoom,
+            ColorParams::new([0.6, 0.0, 2.0, 0.0]).with_b([0.5, 0.5, 0.0, 0.0]),
+            None,
+        ));
+        let tinted = (0..n)
+            .flat_map(|y| (0..n).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let p = split.get(x, y);
+                p[0].abs_diff(p[2]) > 40
+            })
+            .count();
+        assert!(tinted > 100, "the channels separate, got {tinted}");
+    }
+
+    /// The radial shadow is darkest at the light and clear far from it.
+    #[test]
+    fn radial_shadow_falls_away_from_the_light() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [200, 200, 200, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::RadialShadow,
+            ColorParams::new([0.25, 0.0, 1.0, 0.5])
+                .with_b([0.5, 0.5, 0.0, 0.0])
+                .with_color([0.0, 0.0, 0.0, 0.0]),
+            None,
+        ));
+        let centre = out.get(32, 32)[0];
+        let edge = out.get(62, 62)[0];
+        assert!(centre < 120, "the middle is in shadow, got {centre}");
+        assert!(edge > 150, "the corner is not, got {edge}");
     }
 
     /// The light glow spreads a bright spot outwards and leaves the dark field

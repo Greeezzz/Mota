@@ -298,6 +298,18 @@ pub enum EffectKind {
     RoughenEdges,
     /// `mattefringe`: a band grown around the matte.
     MatteFringe,
+    /// `wipe`: the layer revealed by a line across it.
+    Wipe,
+    /// `radialwipe`: revealed by a sweep about a point.
+    RadialWipe,
+    /// `chromaticzoomblur`: a zoom blur with the channels pulled apart.
+    ChromaticZoom,
+    /// `chromaticvortexblur`: a swirl with the channels pulled apart.
+    ChromaticVortex,
+    /// `magnifybg`: the backdrop magnified where the layer is.
+    MagnifyBg,
+    /// `radialshadow2`: a shadow falling away from a light.
+    RadialShadow,
     /// `cube`, `ellipsoid`, `torus`…: a solid the layer is mapped onto.
     Shape3D,
     /// Recognised id, but no renderer yet. The layer is drawn unaltered so the
@@ -513,6 +525,12 @@ pub fn classify(effect_id: &str) -> EffectKind {
         }
         "com.alightcreative.effects.roughenedges" => EffectKind::RoughenEdges,
         "com.alightcreative.effects.mattefringe" => EffectKind::MatteFringe,
+        "com.alightcreative.effects.wipe" | "com.alightcreative.effects.wipe2" => EffectKind::Wipe,
+        "com.alightcreative.effects.radialwipe" => EffectKind::RadialWipe,
+        "com.alightcreative.effects.chromaticzoomblur" => EffectKind::ChromaticZoom,
+        "com.alightcreative.effects.chromaticvortexblur" => EffectKind::ChromaticVortex,
+        "com.alightcreative.effects.magnifybg" => EffectKind::MagnifyBg,
+        "com.alightcreative.effects.radialshadow2" => EffectKind::RadialShadow,
         // The whole solid family shares one pass: the shape is a number in the
         // uniform, not a different shader.
         "com.alightcreative.effects.cube"
@@ -1203,6 +1221,49 @@ pub enum PixelEffect {
         color: [f32; 3],
         canvas: f32,
     },
+    /// `start`, `end`, `angle`, `feather`, `reverse`.
+    Wipe {
+        start: f32,
+        end: f32,
+        angle: f32,
+        feather: f32,
+        reverse: bool,
+    },
+    /// `progress`, `offset`, `direction`, `feather`, `centre`, `reverse`.
+    RadialWipe {
+        progress: f32,
+        offset: f32,
+        direction: f32,
+        feather: f32,
+        centre: [f32; 2],
+        reverse: bool,
+    },
+    /// `strength`, `aberration`, `centre`.
+    ChromaticZoom {
+        strength: f32,
+        aberration: f32,
+        centre: [f32; 2],
+    },
+    /// `strength`, `radius`, `aberration`, `centre`.
+    ChromaticVortex {
+        strength: f32,
+        radius: f32,
+        aberration: f32,
+        centre: [f32; 2],
+    },
+    /// `scale`, `sample`.
+    MagnifyBg {
+        scale: f32,
+        sample: f32,
+    },
+    /// `size`, `alpha`, `softness`, `light`, `colour`.
+    RadialShadow {
+        size: f32,
+        alpha: f32,
+        softness: f32,
+        light: [f32; 2],
+        color: [f32; 3],
+    },
     /// `shape` is the index the shader's distance field switches on; the rest
     /// is where it sits, how big it is, and how the layer wraps it.
     Shape3D {
@@ -1647,6 +1708,90 @@ pub fn apply_one(
                 .with_b([paper[0], paper[1], paper[2], 0.0])
                 .with_color([ink[0], ink[1], ink[2], 0.0])
                 .with_layer(layer),
+            comp,
+        ),
+        PixelEffect::Wipe {
+            start,
+            end,
+            angle,
+            feather,
+            reverse,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Wipe,
+            ColorParams::new([start, end, angle, feather]).with_b([
+                if reverse { 1.0 } else { 0.0 },
+                0.0,
+                0.0,
+                0.0,
+            ]),
+            comp,
+        ),
+        PixelEffect::RadialWipe {
+            progress,
+            offset,
+            direction,
+            feather,
+            centre,
+            reverse,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::RadialWipe,
+            ColorParams::new([progress, offset, direction, feather]).with_b([
+                centre[0],
+                centre[1],
+                0.0,
+                if reverse { 1.0 } else { 0.0 },
+            ]),
+            comp,
+        ),
+        PixelEffect::ChromaticZoom {
+            strength,
+            aberration,
+            centre,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::ChromaticZoom,
+            ColorParams::new([strength, 0.0, aberration, 0.0])
+                .with_b([centre[0], centre[1], 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::ChromaticVortex {
+            strength,
+            radius,
+            aberration,
+            centre,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::ChromaticVortex,
+            ColorParams::new([strength, radius, aberration, 0.0])
+                .with_b([centre[0], centre[1], 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::MagnifyBg { scale, sample } => apply_color(
+            gpu,
+            input,
+            ColorKind::MagnifyBg,
+            ColorParams::new([scale, 0.0, 0.0, 0.0]).with_b([sample, 0.0, 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::RadialShadow {
+            size,
+            alpha,
+            softness,
+            light,
+            color,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::RadialShadow,
+            ColorParams::new([size, 0.0, alpha, softness])
+                .with_b([light[0], light[1], 0.0, 0.0])
+                .with_color([color[0], color[1], color[2], 0.0]),
             comp,
         ),
         PixelEffect::LightGlow {
