@@ -18,6 +18,7 @@
 pub mod blend;
 pub mod easing;
 pub mod keyframe;
+pub mod path;
 pub mod scene;
 pub mod textfx;
 pub mod transform_effects;

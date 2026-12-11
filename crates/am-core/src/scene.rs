@@ -259,10 +259,26 @@ pub enum LayerKind {
     Shape,
     Text(TextContent),
     Group,
-    Brush,
+    /// A freehand drawing: one layer, many strokes. The strokes are what the
+    /// original calls `brushPath`s, each with its own width.
+    Brush(BrushContent),
     Solid,
     /// A nested scene embedded via `<embedScene>`.
     Nested(Box<Scene>),
+}
+
+/// The strokes of one brush layer.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct BrushContent {
+    pub strokes: Vec<BrushStroke>,
+}
+
+/// One stroke: a polyline in the layer's own coordinates, and how wide it was
+/// drawn. `width` is in the same units as the points.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrushStroke {
+    pub path: crate::path::PolyPath,
+    pub width: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]

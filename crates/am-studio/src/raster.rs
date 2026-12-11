@@ -436,8 +436,187 @@ impl Default for TextStyle {
     }
 }
 
+/// What the drawing effects ask of a brush layer.
+#[derive(Clone, Copy, Debug)]
+struct BrushStyle {
+    /// The part of every stroke that is drawn, 0..1.
+    from: f32,
+    to: f32,
+    /// Width at the two ends, as multiples of the stroke's own width.
+    width_from: f32,
+    width_to: f32,
+    /// `strokecolor` overrides the layer's fill.
+    color: Option<[f32; 4]>,
+}
+
+impl Default for BrushStyle {
+    fn default() -> Self {
+        Self {
+            from: 0.0,
+            to: 1.0,
+            width_from: 1.0,
+            width_to: 1.0,
+            color: None,
+        }
+    }
+}
+
+fn brush_style(layer: &Layer, t: f32) -> BrushStyle {
+    let mut style = BrushStyle::default();
+    for effect in &layer.effects {
+        match effect.id.as_str() {
+            "com.alightcreative.effects.drawing.progress" => {
+                style.from = (effect.float_at("start", t).unwrap_or(0.0) / 100.0).clamp(0.0, 1.0);
+                style.to = (effect.float_at("end", t).unwrap_or(100.0) / 100.0).clamp(0.0, 1.0);
+            }
+            "com.alightcreative.effects.drawing.strokecolor" => {
+                if let Some(c) = effect.prop("color").map(|p| p.as_color_at(t)) {
+                    style.color = Some([c.r, c.g, c.b, c.a]);
+                }
+            }
+            "com.alightcreative.effects.drawing.stroketaper" => {
+                style.width_from = effect.float_at("start", t).unwrap_or(0.0).max(0.0);
+                style.width_to = effect.float_at("end", t).unwrap_or(1.0).max(0.0);
+            }
+            _ => {}
+        }
+    }
+    style
+}
+
+/// A stroke as a filled outline: the path offset by half its width on each
+/// side. Widths taper along the length, which is what `stroketaper` changes.
+fn ribbon(points: &[[f32; 2]], width: f32, style: &BrushStyle) -> Vec<[f32; 2]> {
+    if points.len() < 2 {
+        return Vec::new();
+    }
+    let mut lengths = Vec::with_capacity(points.len());
+    let mut total = 0.0;
+    lengths.push(0.0);
+    for pair in points.windows(2) {
+        total += (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]);
+        lengths.push(total);
+    }
+    if total <= 0.0 {
+        return Vec::new();
+    }
+
+    let mut left: Vec<[f32; 2]> = Vec::with_capacity(points.len());
+    let mut right: Vec<[f32; 2]> = Vec::with_capacity(points.len());
+    for (i, point) in points.iter().enumerate() {
+        // The normal at a point comes from the segments either side of it, so a
+        // corner does not pinch the ribbon to nothing.
+        let before = if i > 0 {
+            [point[0] - points[i - 1][0], point[1] - points[i - 1][1]]
+        } else {
+            [points[1][0] - point[0], points[1][1] - point[1]]
+        };
+        let after = if i + 1 < points.len() {
+            [points[i + 1][0] - point[0], points[i + 1][1] - point[1]]
+        } else {
+            before
+        };
+        let mut dir = [before[0] + after[0], before[1] + after[1]];
+        let len = dir[0].hypot(dir[1]);
+        if len <= 1.0e-6 {
+            dir = after;
+            let len = dir[0].hypot(dir[1]);
+            if len <= 1.0e-6 {
+                continue;
+            }
+            dir = [dir[0] / len, dir[1] / len];
+        } else {
+            dir = [dir[0] / len, dir[1] / len];
+        }
+        let normal = [-dir[1], dir[0]];
+        let along = lengths[i] / total;
+        let half = width * 0.5 * (style.width_from + (style.width_to - style.width_from) * along);
+        left.push([point[0] + normal[0] * half, point[1] + normal[1] * half]);
+        right.push([point[0] - normal[0] * half, point[1] - normal[1] * half]);
+    }
+    if left.len() < 2 {
+        return Vec::new();
+    }
+    right.reverse();
+    left.extend(right);
+    left
+}
+
+/// Renders a brush layer into a picture, the way a text layer is rendered.
+///
+/// Going through the picture path rather than adding a fourth kind of draw
+/// means strokes get the whole effect chain for free: a blur on a drawing
+/// blurs the ink, because the ink is what the layer is made of.
+fn brush_picture(
+    layer: &Layer,
+    brush: &am_core::scene::BrushContent,
+    t: f32,
+    color: Option<Color>,
+) -> Option<(std::sync::Arc<Image>, Vec<[f32; 2]>)> {
+    let style = brush_style(layer, t);
+    let mut polys: Vec<Vec<[f32; 2]>> = Vec::new();
+    let mut min = [f32::INFINITY; 2];
+    let mut max = [f32::NEG_INFINITY; 2];
+    for stroke in &brush.strokes {
+        let piece = stroke.path.slice(style.from, style.to);
+        if piece.points.len() < 2 {
+            continue;
+        }
+        let poly = ribbon(&piece.points, stroke.width.max(0.1), &style);
+        if poly.len() < 3 {
+            continue;
+        }
+        for p in &poly {
+            for i in 0..2 {
+                min[i] = min[i].min(p[i]);
+                max[i] = max[i].max(p[i]);
+            }
+        }
+        polys.push(poly);
+    }
+    if polys.is_empty() || !min[0].is_finite() {
+        return None;
+    }
+
+    let pad = 2.0;
+    let width = ((max[0] - min[0]).ceil() + pad * 2.0).max(1.0) as u32;
+    let height = ((max[1] - min[1]).ceil() + pad * 2.0).max(1.0) as u32;
+    let mut frame = Frame::new(width, height);
+    let shift = [pad - min[0], pad - min[1]];
+    let white = Color::rgba(1.0, 1.0, 1.0, 1.0);
+    for poly in &polys {
+        let moved: Vec<[f32; 2]> = poly
+            .iter()
+            .map(|p| [p[0] + shift[0], p[1] + shift[1]])
+            .collect();
+        fill_polygon(&mut frame, &moved, white, 1.0);
+    }
+
+    // Coverage is the alpha the fill left behind; the mask itself is white, so
+    // the layer's colour is applied when the picture is sampled.
+    let mut rgba = Vec::with_capacity(frame.data.len());
+    for px in frame.data.chunks_exact(4) {
+        let a = px[3];
+        rgba.extend_from_slice(&[a, a, a, a]);
+    }
+    let image = std::sync::Arc::new(Image {
+        width,
+        height,
+        rgba,
+    });
+    let rect = vec![
+        [min[0] - pad, min[1] - pad],
+        [max[0] + pad, min[1] - pad],
+        [max[0] + pad, max[1] + pad],
+        [min[0] - pad, max[1] + pad],
+    ];
+    let _ = color;
+    Some((image, rect))
+}
+
 fn text_style(layer: &Layer, t: f32, playhead_ms: f64) -> TextStyle {
     let mut style = TextStyle::default();
+
     if let LayerKind::Text(text) = &layer.kind {
         // String effects first: they decide what the layer says, and the
         // style effects below only decide how it is drawn.
@@ -716,6 +895,19 @@ fn draw_one(
                 [half[0], half[1]],
                 [-half[0], half[1]],
             ]);
+            picture = Some(image);
+        }
+    }
+    if let LayerKind::Brush(brush) = &layer.kind {
+        let stroke_color = brush_style(layer, t)
+            .color
+            .map(|c| Color::rgba(c[0], c[1], c[2], c[3]));
+        if let Some((image, rect)) = brush_picture(layer, brush, t, stroke_color) {
+            let colour = stroke_color.or_else(|| fill_color(layer, t));
+            if let Some(c) = colour {
+                tint = Some([c.r, c.g, c.b, c.a]);
+            }
+            poly = Some(rect);
             picture = Some(image);
         }
     }
@@ -3184,7 +3376,7 @@ fn layer_polygon(layer: &Layer, ctx: &Ctx) -> Option<Vec<[f32; 2]>> {
             // out as a path.
             _ => [scene_w * 0.09, scene_h * 0.09],
         },
-        LayerKind::Group | LayerKind::Brush | LayerKind::Nested(_) => return None,
+        LayerKind::Group | LayerKind::Brush(_) | LayerKind::Nested(_) => return None,
     };
     Some(vec![
         [-half[0], -half[1]],
@@ -3429,6 +3621,61 @@ mod tests {
             "and turned onto the second leg, got {:?} path {:?}",
             xf.rotation,
             layer.path
+        );
+    }
+
+    /// A brush stroke draws as a band of its width, not a hairline.
+    #[test]
+    fn a_brush_stroke_draws_a_band() {
+        const XML: &str = r##"<scene width="100" height="100" totalTime="1000" fps="30">
+  <brush id="1" label="ink" startTime="0" endTime="1000" fillType="color">
+    <transform><location value="50,50"/></transform>
+    <fillColor value="#FFFF0000"/>
+    <brushStrokes>
+      <brushPath width="20.0">
+        <path d="M -30 0 L 30 0"/>
+      </brushPath>
+    </brushStrokes>
+  </brush>
+</scene>"##;
+        let scene = parse_scene(XML).expect("parses");
+        let frame = render_with(&scene, 500.0, Some(gpu()), None);
+        assert_eq!(frame.get(50, 50), [255, 0, 0, 255], "the middle is ink");
+        assert_eq!(frame.get(50, 58), [255, 0, 0, 255], "and it has its width");
+        // Away from the stroke the frame is the scene's own background, which
+        // is opaque black — so the question is the colour, not the alpha.
+        assert_eq!(frame.get(50, 30), [0, 0, 0, 255], "well away it is empty");
+        assert_eq!(frame.get(10, 50), [0, 0, 0, 255], "and so beyond its ends");
+    }
+
+    /// `drawing.progress` trims the stroke, and `strokecolor` recolours it.
+    #[test]
+    fn the_drawing_effects_trim_and_recolour() {
+        const XML: &str = r##"<scene width="100" height="100" totalTime="1000" fps="30">
+  <brush id="1" label="ink" startTime="0" endTime="1000" fillType="color">
+    <transform><location value="50,50"/></transform>
+    <fillColor value="#FFFF0000"/>
+    <brushStrokes>
+      <brushPath width="20.0">
+        <path d="M -30 0 L 30 0"/>
+      </brushPath>
+    </brushStrokes>
+    <effect id="com.alightcreative.effects.drawing.progress">
+      <property name="start" type="float" value="0.0"/>
+      <property name="end" type="float" value="50.0"/>
+    </effect>
+    <effect id="com.alightcreative.effects.drawing.strokecolor">
+      <property name="color" type="color" value="#FF00FF00"/>
+    </effect>
+  </brush>
+</scene>"##;
+        let scene = parse_scene(XML).expect("parses");
+        let frame = render_with(&scene, 500.0, Some(gpu()), None);
+        assert_eq!(frame.get(45, 50), [0, 255, 0, 255], "recoloured green");
+        assert_eq!(
+            frame.get(70, 50),
+            [0, 0, 0, 255],
+            "the second half is trimmed"
         );
     }
 

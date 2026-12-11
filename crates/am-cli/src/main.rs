@@ -188,7 +188,7 @@ fn print_scene(s: &Scene) {
             LayerKind::Shape => "shape",
             LayerKind::Text(_) => "text",
             LayerKind::Group => "group",
-            LayerKind::Brush => "brush",
+            LayerKind::Brush(_) => "brush",
             LayerKind::Solid => "solid",
             LayerKind::Nested(_) => "nested",
         };

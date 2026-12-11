@@ -13,8 +13,8 @@
 
 use am_core::keyframe::{Animated, Color, Keyframe};
 use am_core::scene::{
-    Effect, Fill, Gradient, GradientKind, Layer, LayerKind, MediaRef, PropValue, Scene, TextAlign,
-    TextContent, Transform,
+    BrushContent, BrushStroke, Effect, Fill, Gradient, GradientKind, Layer, LayerKind, MediaRef,
+    PropValue, Scene, TextAlign, TextContent, Transform,
 };
 use am_core::Easing;
 use quick_xml::events::{BytesStart, Event};
@@ -102,6 +102,9 @@ pub fn parse_scene(xml: &str) -> Result<Scene, ImportError> {
     // `<property>` means a shape parameter at layer level and an effect setting
     // inside `<effect>`; the two are told apart by this flag.
     let mut in_effect = false;
+    // The width a stroke inherits when it does not carry its own: the
+    // original writes it on the stroke's parent as often as on the path.
+    let mut brush_width = 1.0f32;
     let mut sink = KfSink::None;
 
     loop {
@@ -158,7 +161,34 @@ pub fn parse_scene(xml: &str) -> Result<Scene, ImportError> {
                     "path" => {
                         if let Some(l) = stack.last_mut() {
                             if let Some(d) = attr(&e, "d") {
-                                l.path = Some(d);
+                                // Inside a brush, a path is one stroke of the
+                                // drawing; anywhere else it is the layer's own
+                                // outline.
+                                if let LayerKind::Brush(brush) = &mut l.kind {
+                                    if let Some(poly) = am_core::path::parse(&d) {
+                                        brush.strokes.push(BrushStroke {
+                                            path: poly,
+                                            width: brush_width,
+                                        });
+                                    }
+                                } else {
+                                    l.path = Some(d);
+                                }
+                            }
+                        }
+                    }
+                    "brushStroke" | "brushPath" => {
+                        if let Some(w) = attr_f32(&e, "width") {
+                            brush_width = w;
+                        }
+                        if let (Some(l), Some(d)) = (stack.last_mut(), attr(&e, "d")) {
+                            if let LayerKind::Brush(brush) = &mut l.kind {
+                                if let Some(poly) = am_core::path::parse(&d) {
+                                    brush.strokes.push(BrushStroke {
+                                        path: poly,
+                                        width: attr_f32(&e, "width").unwrap_or(brush_width),
+                                    });
+                                }
                             }
                         }
                     }
@@ -242,7 +272,31 @@ pub fn parse_scene(xml: &str) -> Result<Scene, ImportError> {
                     "path" => {
                         if let Some(l) = stack.last_mut() {
                             if let Some(d) = attr(&e, "d") {
-                                l.path = Some(d);
+                                if let LayerKind::Brush(brush) = &mut l.kind {
+                                    if let Some(poly) = am_core::path::parse(&d) {
+                                        brush.strokes.push(BrushStroke {
+                                            path: poly,
+                                            width: attr_f32(&e, "width").unwrap_or(brush_width),
+                                        });
+                                    }
+                                } else {
+                                    l.path = Some(d);
+                                }
+                            }
+                        }
+                    }
+                    "brushStroke" | "brushPath" => {
+                        if let Some(w) = attr_f32(&e, "width") {
+                            brush_width = w;
+                        }
+                        if let (Some(l), Some(d)) = (stack.last_mut(), attr(&e, "d")) {
+                            if let LayerKind::Brush(brush) = &mut l.kind {
+                                if let Some(poly) = am_core::path::parse(&d) {
+                                    brush.strokes.push(BrushStroke {
+                                        path: poly,
+                                        width: attr_f32(&e, "width").unwrap_or(brush_width),
+                                    });
+                                }
                             }
                         }
                     }
@@ -451,7 +505,7 @@ fn layer_from_attrs(e: &BytesStart<'_>, tag: &str) -> Layer {
             },
         }),
         "group" => LayerKind::Group,
-        "brush" => LayerKind::Brush,
+        "brush" => LayerKind::Brush(BrushContent::default()),
         "solid" => LayerKind::Solid,
         _ => LayerKind::Shape,
     };
@@ -780,6 +834,35 @@ mod tests {
     <content>1000000</content>
   </text>
 </scene>"##;
+
+    /// A brush layer carries its strokes, each with the width it was drawn at,
+    /// and a brush's `<path>` is a stroke rather than the layer's outline.
+    #[test]
+    fn a_brush_layer_keeps_its_strokes() {
+        const XML: &str = r##"<scene width="100" height="100" totalTime="1000" fps="30">
+  <brush id="1" label="ink" startTime="0" endTime="1000" fillType="color">
+    <fillColor value="#FF112233"/>
+    <brushStrokes>
+      <brushPath width="6.0">
+        <path d="M -20 -10 L 20 -10"/>
+        <path d="M -20 10 L 20 10"/>
+      </brushPath>
+    </brushStrokes>
+  </brush>
+</scene>"##;
+        let scene = parse_scene(XML).expect("parses");
+        let LayerKind::Brush(brush) = &scene.layers[0].kind else {
+            panic!("not a brush layer");
+        };
+        assert_eq!(brush.strokes.len(), 2, "two paths, two strokes");
+        assert_eq!(
+            brush.strokes[0].width, 6.0,
+            "the width came from the parent"
+        );
+        assert_eq!(brush.strokes[0].path.points.len(), 2);
+        assert_eq!(brush.strokes[1].path.points[1], [20.0, 10.0]);
+        assert!(scene.layers[0].path.is_none(), "not the layer's outline");
+    }
 
     #[test]
     fn a_layer_carries_its_blend_mode() {
