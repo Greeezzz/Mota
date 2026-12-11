@@ -221,6 +221,19 @@ pub enum ColorKind {
     SolidMatte,
     /// `differencematte`: the matte kept only where it differs from the backdrop.
     DifferenceMatte,
+    /// `tunnel`: the layer wrapped into a tube. `a`: depth, phase, fog;
+    /// `b`: centre, fog amount; `color.rgb`: the fog's colour.
+    Tunnel,
+    /// `rays`: light pulled from the bright parts towards a point.
+    /// `a`: strength, intensity, threshold, 0; `b`: centre, quality, 0.
+    Rays,
+    /// `lightning`: a bolt between two points. `a`: start xy, intensity, glow;
+    /// `b`: end xy, core, alpha; `c`: evolution, seed, count, limit;
+    /// `color`/`c`/`d`: the three colours.
+    Lightning,
+    /// `pagecurl`: the sheet curled from one edge. `a`: progress, radius,
+    /// angle, alpha; `b`: back alpha, shine, shadow; `color`: back colour.
+    PageCurl,
     /// A solid the layer is mapped onto. `a`: shape, rotation xyz in degrees;
     /// `b`: size xyz, camera distance; `c`: centre xyz, texture repeat x;
     /// `d`: repeat y, twirl, light intensity, ambient; `e`: light xy in points,
@@ -272,6 +285,10 @@ impl ColorKind {
             ColorKind::MatteChoke => 89,
             ColorKind::SolidMatte => 90,
             ColorKind::DifferenceMatte => 91,
+            ColorKind::Tunnel => 92,
+            ColorKind::Rays => 93,
+            ColorKind::Lightning => 94,
+            ColorKind::PageCurl => 95,
             ColorKind::Threshold => 15,
             ColorKind::Sharpen => 16,
             ColorKind::Kaleidoscope => 17,
@@ -998,6 +1015,115 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     let mid = textureSampleLevel(t_input, samp, v.uv, 0.0);
 
     switch u.kind {
+        case 92u: {                                                      // tunnel
+            let centre = u.b.xy;
+            let d = v.uv - centre;
+            let r = max(length(d), 1.0e-4);
+            // Depth is the reciprocal of the distance: far from the middle the
+            // tube is close, so the texture repeats faster there.
+            let depth = max(u.a.x, 0.01);
+            let across = atan2(d.y, d.x) / 6.2831853 + 0.5;
+            let along = fract(depth / r * 0.35 + u.a.y * 0.1);
+            let tex = textureSampleLevel(t_input, samp, vec2<f32>(fract(across + u.a.y), along), 0.0);
+            // Fog: the middle of the tube is further away than its rim, so it
+            // fades towards the fog colour.
+            let fog = clamp(max(u.b.z, 0.0) * (1.0 - smoothstep(0.0, 0.6, r)), 0.0, 1.0);
+            let out = mix(tex.rgb, u.color.rgb, fog * tex.a);
+            return vec4<f32>(out, tex.a);
+        }
+        case 93u: {                                                      // rays
+            let centre = u.b.xy;
+            let quality = clamp(u.b.z, 4.0, 48.0);
+            let strength = max(u.a.x, 0.0);
+            let threshold = clamp(u.a.z, 0.0, 1.0);
+            var acc = vec3<f32>(0.0);
+            var weight = 0.0;
+            // God rays: walk towards the light and keep what is brighter than the
+            // threshold. The falloff makes the near taps count for more.
+            for (var i = 0; i < 48; i = i + 1) {
+                if (f32(i) >= quality) {
+                    break;
+                }
+                let k = f32(i) / quality;
+                let s = textureSampleLevel(t_input, samp, v.uv + (centre - v.uv) * k * strength, 0.0);
+                let luma = dot(s.rgb, vec3<f32>(0.299, 0.587, 0.114));
+                let lit = clamp((luma - threshold) / max(1.0 - threshold, 1.0e-3), 0.0, 1.0);
+                acc = acc + s.rgb * lit * (1.0 - k);
+                weight = weight + 1.0 - k;
+            }
+            let glow = acc / max(weight, 1.0e-4) * max(u.a.y, 0.0);
+            let add = glow * u.color.rgb;
+            let rgb = mid.rgb + add * (1.0 - mid.a);
+            return vec4<f32>(rgb, clamp(mid.a + dot(add, vec3<f32>(0.333)), 0.0, 1.0));
+        }
+        case 94u: {                                                      // lightning
+            let a = u.a.xy;
+            let b = u.b.xy;
+            let count = clamp(u.a.z, 1.0, 8.0);
+            let seg = vec2<f32>(b - a);
+            let len = max(length(seg), 1.0e-4);
+            let dir = seg / len;
+            let perp = vec2<f32>(-dir.y, dir.x);
+            let to_p = v.uv - a;
+            let along = clamp(dot(to_p, dir) / len, 0.0, 1.0);
+            let side = dot(to_p, perp) / len;
+            // A bolt is the segment, pushed sideways by noise that is different
+            // at each step along it — and it has to end exactly on its two ends.
+            var offset = 0.0;
+            for (var i = 0; i < 8; i = i + 1) {
+                if (f32(i) >= count) {
+                    break;
+                }
+                let freq = 2.0 + f32(i) * 3.0;
+                let n = vnoise(vec2<f32>(along * freq, u.c.z + f32(i) * 7.0)) - 0.5;
+                offset = offset + n / (1.0 + f32(i));
+            }
+            let taper = sin(along * 3.14159);
+            let bolt = abs(side - offset * 0.16 * taper);
+            let core = max(u.b.y, 0.0005);
+            let glow = max(u.a.w, 0.0005);
+            let core_mask = 1.0 - smoothstep(0.0, core, bolt);
+            let glow_mask = exp(-bolt / glow) * 0.6;
+            let t = clamp(along, 0.0, 1.0);
+            let tint = mix(u.color.rgb, u.c.rgb, t);
+            let lit = tint * (core_mask + glow_mask) * max(u.c.x, 0.0) * max(u.b.w, 0.0);
+            let cover = clamp(core_mask + glow_mask, 0.0, 1.0) * u.b.w;
+            return vec4<f32>(lit, cover);
+        }
+        case 95u: {                                                      // pagecurl
+            let centre = 0.5;
+            var q = v.uv - centre;
+            q = rotate(q, u.a.z * 0.0174533);
+            let p = clamp(u.a.x, 0.0, 1.0);
+            let radius = max(u.a.y, 0.05);
+            // The fold runs across the sheet at `p`; everything past it is curling
+            // away from the camera.
+            let x = q.x + centre - p;
+            var uv = q + centre;
+            var back = 0.0;
+            var shade = 1.0;
+            if (x < 0.0) {
+                let d = clamp(-x / radius, 0.0, 1.0);
+                // The sheet compresses towards the fold the way a rolled page does
+                // when seen from the side. It is not a full cylinder fold — the
+                // far side is faked with the back colour — but at preset speeds
+                // the difference reads as light, not as geometry.
+                uv.x = p - d * d * radius;
+                back = smoothstep(0.45, 1.0, d);
+                shade = 1.0 - 0.55 * (1.0 - smoothstep(0.0, 0.5, d));
+            }
+            let tex = textureSampleLevel(t_input, samp, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+            let front = tex.rgb * shade * tex.a;
+            let back_rgb = u.color.rgb * u.b.x;
+            var rgb = mix(front, back_rgb, back);
+            var alpha = mix(tex.a, u.b.x, back) * u.a.w;
+            // A soft shadow just inside the fold, then a shine along the crest.
+            let near_fold = 1.0 - smoothstep(0.0, radius * 0.6, abs(x));
+            rgb = rgb * (1.0 - near_fold * u.b.z * 0.7);
+            rgb = rgb + vec3<f32>(pow(near_fold, 6.0) * u.b.y * 0.6);
+            return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(alpha, 0.0, 1.0));
+        }
+
         case 86u: {                                                      // feather
             // A soft edge is the matte averaged over a disc: every tap counts,
             // so a hard boundary becomes a ramp the width of the radius.
@@ -3056,6 +3182,164 @@ mod tests {
             ring
         );
         assert_eq!(out.get(4, 4)[3], 0, "far away stays empty");
+    }
+
+    /// A tunnel repeats the layer round its middle, so a flat colour stays flat
+    /// and the fog takes over where the tube is furthest.
+    #[test]
+    fn tunnel_wraps_the_layer_and_fogs_the_middle() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = (x * 4) as u8;
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::Tunnel,
+            ColorParams::new([0.3, 0.0, 0.0, 0.0])
+                .with_b([0.5, 0.5, 0.0, 0.0])
+                .with_color([0.0, 0.0, 0.0, 0.0]),
+            None,
+        ));
+        // The tone of the source runs across the frame, so a tube wrapped round
+        // the middle has to repeat it round the ring instead of left to right.
+        let unalike = (0..64)
+            .flat_map(|y| (0..64).map(move |x| (x, y)))
+            .filter(|&(x, y)| out.get(x, y)[0] != src.get(x, y)[0])
+            .count();
+        assert!(
+            unalike > 1000,
+            "the wrap rearranges the frame, got {unalike}"
+        );
+
+        let fogged = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::Tunnel,
+            ColorParams::new([0.3, 0.0, 1.0, 0.0])
+                .with_b([0.5, 0.5, 1.0, 0.0])
+                .with_color([0.0, 0.0, 0.0, 0.0]),
+            None,
+        ));
+        assert!(
+            fogged.get(32, 32)[0] < out.get(32, 32)[0],
+            "the fog darkens the middle"
+        );
+    }
+
+    /// Rays add light where the picture is bright, and nothing where it is dark.
+    #[test]
+    fn rays_pull_light_from_the_bright_parts() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let lit = (28..36).contains(&x) && (28..36).contains(&y);
+                src.set(x, y, [255, 255, 255, if lit { 255 } else { 0 }]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |intensity: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::Rays,
+                ColorParams::new([0.6, intensity, 0.3, 0.0])
+                    .with_b([0.5, 0.5, 24.0, 0.0])
+                    .with_color([1.0, 1.0, 1.0, 0.0]),
+                None,
+            ))
+        };
+        let dim = at(0.0);
+        let bright = at(2.0);
+        // A pixel on the far side of the light source, where the ray passes
+        // through the bright block on its way to the centre.
+        let probe = (32, 50);
+        // In a dark area the effect leaves the source alone, so the pulled light
+        // shows in alpha: the probe's colour is white either way.
+        assert!(
+            bright.get(probe.0, probe.1)[3] > dim.get(probe.0, probe.1)[3] + 20,
+            "light is pulled along the ray, got {:?} and {:?}",
+            dim.get(probe.0, probe.1),
+            bright.get(probe.0, probe.1)
+        );
+    }
+
+    /// A bolt runs from its start to its end and nowhere else.
+    #[test]
+    fn lightning_draws_between_its_ends() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [0, 0, 0, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::Lightning,
+            ColorParams::new([0.2, 0.2, 6.0, 0.05])
+                .with_b([0.8, 0.8, 0.01, 1.0])
+                .with_c([1.0, 0.0, 0.0, 3.0])
+                .with_color([1.0, 1.0, 1.0, 0.0])
+                .with_d([1.0, 1.0, 1.0, 0.0]),
+            None,
+        ));
+        let lit = (0..n)
+            .flat_map(|y| (0..n).map(move |x| (x, y)))
+            .filter(|&(x, y)| out.get(x, y)[0] > 30)
+            .count();
+        assert!(lit > 20, "the bolt is there, got {lit}");
+        assert!(out.get(2, 60)[0] < 8, "and the corner is empty");
+    }
+
+    /// A page curl shows the sheet in front of the fold and the back colour
+    /// past it, and leaves zero progress alone.
+    #[test]
+    fn page_curl_reveals_the_back_past_the_fold() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [255, 255, 255, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |progress: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::PageCurl,
+                ColorParams::new([progress, 0.15, 0.0, 1.0])
+                    .with_b([1.0, 0.0, 0.0, 0.0])
+                    .with_color([1.0, 0.0, 0.0, 0.0]),
+                None,
+            ))
+        };
+        let flat = at(0.0);
+        assert_eq!(flat.get(2, 32), src.get(2, 32), "no curl, no change");
+
+        let curled = at(0.5);
+        let back = curled.get(2, 32);
+        assert!(
+            back[0] > back[1] + 40,
+            "the back is red past the fold, got {back:?}"
+        );
+        assert!(
+            curled.get(60, 32)[1] > 180,
+            "the sheet is still white in front"
+        );
     }
 
     /// A feather turns a hard edge into a ramp; without it the edge is one step.

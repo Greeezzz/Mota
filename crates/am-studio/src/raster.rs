@@ -1167,6 +1167,89 @@ fn pixel_effects(
                     mirror: float("mirror", 0.0) > 0.5,
                 },
                 EffectKind::TextSpacing | EffectKind::TextProgress => return None,
+                EffectKind::Tunnel => {
+                    let centre = effect
+                        .prop("center")
+                        .map(|p| p.as_point_at(t))
+                        .map(|p| [p[0] / 1000.0, p[1] / 1000.0])
+                        .unwrap_or([0.0, 0.0]);
+                    let fog_colour = effect
+                        .prop("fogColor")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(0.0, 0.0, 0.0, 1.0));
+                    PixelEffect::Tunnel {
+                        depth: float("depth", 0.3),
+                        phase: float("phase", 0.0) + seconds as f32,
+                        fog: float("fog", 1.0),
+                        centre,
+                        fog_color: [fog_colour.r, fog_colour.g, fog_colour.b],
+                    }
+                }
+                EffectKind::Rays => {
+                    let centre = effect
+                        .prop("centerPoint")
+                        .map(|p| p.as_point_at(t))
+                        .map(|p| [p[0] / 1000.0 + 0.5, p[1] / 1000.0 + 0.5])
+                        .unwrap_or([0.5, 0.5]);
+                    let tint = effect
+                        .prop("fillColor")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(0.18, 0.12, 0.96, 1.0));
+                    PixelEffect::Rays {
+                        strength: float("strength", 0.15),
+                        intensity: float("intensity", 1.0),
+                        threshold: float("threshold", 0.6),
+                        centre,
+                        quality: float("quality", 150.0),
+                        tint: [tint.r, tint.g, tint.b],
+                    }
+                }
+                EffectKind::Lightning => {
+                    let point = |name: &str, d: [f32; 2]| {
+                        effect
+                            .prop(name)
+                            .map(|p| p.as_point_at(t))
+                            .map(|p| [p[0] / 800.0 + 0.5, p[1] / 800.0 + 0.5])
+                            .unwrap_or(d)
+                    };
+                    let c1 = effect
+                        .prop("color1")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(0.0, 0.0, 1.0, 1.0));
+                    let c2 = effect
+                        .prop("color2")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(1.0, 0.0, 0.0, 1.0));
+                    PixelEffect::Lightning {
+                        start: point("start", [0.1, 0.1]),
+                        end: point("end", [0.9, 0.9]),
+                        intensity: float("intensity", 1.0),
+                        glow: float("glow", 1.0) * 0.03,
+                        core: float("core", 1.0) * 0.006,
+                        alpha: float("alpha", 1.0),
+                        evolution: float("evolution", 0.0) + seconds as f32,
+                        seed: float("seed", 0.0),
+                        count: float("count", 6.0),
+                        color1: [c1.r, c1.g, c1.b],
+                        color2: [c2.r, c2.g, c2.b],
+                    }
+                }
+                EffectKind::PageCurl => {
+                    let back = effect
+                        .prop("backColor")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(0.53, 0.53, 0.53, 1.0));
+                    PixelEffect::PageCurl {
+                        progress: float("progress", 0.4),
+                        radius: float("radius", 0.1),
+                        angle: float("angle", 38.0),
+                        alpha: float("alpha", 1.0),
+                        back_alpha: float("backAlpha", 1.0),
+                        shine: float("shineAlpha", 1.0),
+                        shadow: float("dropShadowAlpha", 0.8),
+                        back_color: [back.r, back.g, back.b],
+                    }
+                }
                 EffectKind::Feather => PixelEffect::Feather {
                     // `strength` is a fraction of the canvas, like the blur
                     // family's, so a feather keeps its look at any resolution.

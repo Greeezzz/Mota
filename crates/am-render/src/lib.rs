@@ -274,6 +274,14 @@ pub enum EffectKind {
     SolidMatte,
     /// `differencematte`: the matte kept where it differs from the backdrop.
     DifferenceMatte,
+    /// `tunnel`: the layer wrapped into a tube.
+    Tunnel,
+    /// `rays`: light pulled towards a point.
+    Rays,
+    /// `lightning`: a bolt between two points.
+    Lightning,
+    /// `pagecurl`: the sheet curled from one edge.
+    PageCurl,
     /// `cube`, `ellipsoid`, `torus`…: a solid the layer is mapped onto.
     Shape3D,
     /// Recognised id, but no renderer yet. The layer is drawn unaltered so the
@@ -471,6 +479,10 @@ pub fn classify(effect_id: &str) -> EffectKind {
         }
         "com.alightcreative.solidmatte" => EffectKind::SolidMatte,
         "com.alightcreative.effects.differencematte" => EffectKind::DifferenceMatte,
+        "com.alightcreative.effects.tunnel" => EffectKind::Tunnel,
+        "com.alightcreative.effects.rays" => EffectKind::Rays,
+        "com.alightcreative.effects.lightning" => EffectKind::Lightning,
+        "com.alightcreative.effects.pagecurl" => EffectKind::PageCurl,
         // The whole solid family shares one pass: the shape is a number in the
         // uniform, not a different shader.
         "com.alightcreative.effects.cube"
@@ -1039,6 +1051,50 @@ pub enum PixelEffect {
     },
     /// The matte kept where it differs from the composite behind it.
     DifferenceMatte,
+    /// `depth`, `phase`, `fog`, `centre`, `fog amount`, `fog colour`.
+    Tunnel {
+        depth: f32,
+        phase: f32,
+        fog: f32,
+        centre: [f32; 2],
+        fog_color: [f32; 3],
+    },
+    /// `strength`, `intensity`, `threshold`, `centre`, `quality`, `tint`.
+    Rays {
+        strength: f32,
+        intensity: f32,
+        threshold: f32,
+        centre: [f32; 2],
+        quality: f32,
+        tint: [f32; 3],
+    },
+    /// `start`, `end`, `intensity`, `glow`, `core`, `alpha`, `evolution`,
+    /// `seed`, `count`, and the three colours.
+    Lightning {
+        start: [f32; 2],
+        end: [f32; 2],
+        intensity: f32,
+        glow: f32,
+        core: f32,
+        alpha: f32,
+        evolution: f32,
+        seed: f32,
+        count: f32,
+        color1: [f32; 3],
+        color2: [f32; 3],
+    },
+    /// `progress`, `radius`, `angle`, `alpha`, `back alpha`, `shine`,
+    /// `shadow`, `back colour`.
+    PageCurl {
+        progress: f32,
+        radius: f32,
+        angle: f32,
+        alpha: f32,
+        back_alpha: f32,
+        shine: f32,
+        shadow: f32,
+        back_color: [f32; 3],
+    },
     /// `shape` is the index the shader's distance field switches on; the rest
     /// is where it sits, how big it is, and how the layer wraps it.
     Shape3D {
@@ -1483,6 +1539,78 @@ pub fn apply_one(
                 .with_b([paper[0], paper[1], paper[2], 0.0])
                 .with_color([ink[0], ink[1], ink[2], 0.0])
                 .with_layer(layer),
+            comp,
+        ),
+        PixelEffect::Tunnel {
+            depth,
+            phase,
+            fog,
+            centre,
+            fog_color,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Tunnel,
+            ColorParams::new([depth, phase, fog, 0.0])
+                .with_b([centre[0], centre[1], fog, 0.0])
+                .with_color([fog_color[0], fog_color[1], fog_color[2], 0.0]),
+            comp,
+        ),
+        PixelEffect::Rays {
+            strength,
+            intensity,
+            threshold,
+            centre,
+            quality,
+            tint,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Rays,
+            ColorParams::new([strength, intensity, threshold, 0.0])
+                .with_b([centre[0], centre[1], quality, 0.0])
+                .with_color([tint[0], tint[1], tint[2], 0.0]),
+            comp,
+        ),
+        PixelEffect::Lightning {
+            start,
+            end,
+            intensity,
+            glow,
+            core,
+            alpha,
+            evolution,
+            seed,
+            count,
+            color1,
+            color2,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Lightning,
+            ColorParams::new([start[0], start[1], count, glow])
+                .with_b([end[0], end[1], core, alpha])
+                .with_c([intensity, 0.0, evolution, seed])
+                .with_color([color1[0], color1[1], color1[2], 0.0])
+                .with_d([color2[0], color2[1], color2[2], 0.0]),
+            comp,
+        ),
+        PixelEffect::PageCurl {
+            progress,
+            radius,
+            angle,
+            alpha,
+            back_alpha,
+            shine,
+            shadow,
+            back_color,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::PageCurl,
+            ColorParams::new([progress, radius, angle, alpha])
+                .with_b([back_alpha, shine, shadow, 0.0])
+                .with_color([back_color[0], back_color[1], back_color[2], 0.0]),
             comp,
         ),
         PixelEffect::Feather {
