@@ -230,6 +230,10 @@ pub enum EffectKind {
     DarkGlow,
     /// `inner-glow`: a halo that lives inside the coverage.
     InnerGlow,
+    /// `gradientoverlay`: two colours blended across the layer.
+    GradientOverlay,
+    /// `fourcolorgradient`: four corners, interpolated.
+    FourColorGradient,
     /// Recognised id, but no renderer yet. The layer is drawn unaltered so the
     /// preview stays usable instead of showing nothing.
     Unsupported,
@@ -366,6 +370,10 @@ pub fn classify(effect_id: &str) -> EffectKind {
         "com.alightcreative.effects.inner-glow" | "com.alightcreative.effects.glowscan" => {
             EffectKind::InnerGlow
         }
+        "com.alightcreative.gradientoverlay" | "com.alightcreative.gradientoverlay2" => {
+            EffectKind::GradientOverlay
+        }
+        "com.alightcreative.fourcolorgradient" => EffectKind::FourColorGradient,
         // The box-blur family ships three variants of the same box kernel. They
         // are mapped onto the gaussian already here: a box blur and a gaussian
         // of the same radius differ in the corners of the kernel, not in what
@@ -751,6 +759,21 @@ pub enum PixelEffect {
         hardness: f32,
         tint: [f32; 3],
         pixels: [f32; 2],
+    },
+    /// `a`: angle, scale, alpha, type; `b.xy`: offset; `color.rgb`/`c.rgb`
+    /// are the gradient's ends.
+    GradientOverlay {
+        angle: f32,
+        scale: f32,
+        alpha: f32,
+        radial: bool,
+        offset: [f32; 2],
+        ends: [[f32; 3]; 2],
+    },
+    /// The four corners, and the overlay's alpha.
+    FourColorGradient {
+        corners: [[f32; 3]; 4],
+        alpha: f32,
     },
     /// `a`: intensity, scale, evolution (seconds), octaves; `b.x`: stretch.
     TurbulentDisplace {
@@ -1161,6 +1184,44 @@ pub fn apply_one(
                 .with_b([paper[0], paper[1], paper[2], 0.0])
                 .with_color([ink[0], ink[1], ink[2], 0.0])
                 .with_layer(layer),
+            comp,
+        ),
+        PixelEffect::GradientOverlay {
+            angle,
+            scale,
+            alpha,
+            radial,
+            offset,
+            ends,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::GradientOverlay,
+            ColorParams::new([angle, scale, alpha, flag(radial)])
+                .with_b([offset[0], offset[1], 0.0, 0.0])
+                .with_color([ends[0][0], ends[0][1], ends[0][2], 0.0])
+                .with_c([ends[1][0], ends[1][1], ends[1][2], 0.0]),
+            comp,
+        ),
+        PixelEffect::FourColorGradient { corners, alpha } => apply_color(
+            gpu,
+            input,
+            ColorKind::FourColorGradient,
+            ColorParams::new([alpha, 0.0, 0.0, 0.0])
+                .with_color([corners[0][0], corners[0][1], corners[0][2], 0.0])
+                .with_c([corners[1][0], corners[1][1], corners[1][2], 0.0])
+                .with_d([corners[2][0], corners[2][1], corners[2][2], 0.0])
+                .with_e([corners[3][0], corners[3][1], corners[3][2], 0.0]),
+            comp,
+        ),
+        PixelEffect::HighlightShadow {
+            highlights,
+            shadows,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::HighlightShadow,
+            ColorParams::new([highlights, shadows, 0.0, 0.0]),
             comp,
         ),
         PixelEffect::LensBlur {

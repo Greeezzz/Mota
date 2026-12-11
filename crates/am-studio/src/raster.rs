@@ -1037,6 +1037,47 @@ fn pixel_effects(
                     mirror: float("mirror", 0.0) > 0.5,
                 },
                 EffectKind::TextSpacing | EffectKind::TextProgress => return None,
+                EffectKind::GradientOverlay => {
+                    let end = |name: &str, fallback: Color| {
+                        let c = effect
+                            .prop(name)
+                            .map(|p| p.as_color_at(t))
+                            .unwrap_or(fallback);
+                        [c.r, c.g, c.b]
+                    };
+                    PixelEffect::GradientOverlay {
+                        angle: float("angle", 0.0),
+                        scale: float("scale", 1.0),
+                        alpha: float("alpha", 0.75),
+                        radial: float("gradType", 0.0) > 0.5,
+                        offset: effect
+                            .prop("offset")
+                            .map(|p| p.as_point_at(t))
+                            .unwrap_or([0.0, 0.0]),
+                        ends: [
+                            end("color1", Color::rgba(0.93, 0.33, 0.2, 1.0)),
+                            end("color2", Color::rgba(1.0, 0.93, 0.53, 1.0)),
+                        ],
+                    }
+                }
+                EffectKind::FourColorGradient => {
+                    let corner = |name: &str| {
+                        let c = effect
+                            .prop(name)
+                            .map(|p| p.as_color_at(t))
+                            .unwrap_or(Color::rgba(0.0, 0.0, 0.0, 1.0));
+                        [c.r, c.g, c.b]
+                    };
+                    PixelEffect::FourColorGradient {
+                        corners: [
+                            corner("color1"),
+                            corner("color2"),
+                            corner("color3"),
+                            corner("color4"),
+                        ],
+                        alpha: float("alpha", 0.75),
+                    }
+                }
                 EffectKind::LensBlur => {
                     let c = effect
                         .prop("centerPoint")

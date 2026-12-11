@@ -168,6 +168,11 @@ pub enum ColorKind {
     DarkGlow,
     /// `a`: radius, alpha, hardness; `color.rgb`: tint; `b.xy`: canvas.
     InnerGlow,
+    /// `a`: angle, scale, alpha, type (0 linear, 1 radial); `b.xy`: offset;
+    /// `color.rgb` and `c.rgb` are the ends.
+    GradientOverlay,
+    /// The four corners are `color`, `c`, `d`, `e`; `a.x`: alpha, `a.y`: mix.
+    FourColorGradient,
     /// `a.x`: fill 0..1. `lift`, which copies the backdrop into the layer —
     /// weighted by the layer's own coverage — so a full-canvas rect with
     /// `fill=0` is a pass-through of everything beneath it, and the effects
@@ -246,6 +251,8 @@ impl ColorKind {
             ColorKind::LensBlur => 65,
             ColorKind::DarkGlow => 66,
             ColorKind::InnerGlow => 67,
+            ColorKind::GradientOverlay => 68,
+            ColorKind::FourColorGradient => 69,
         }
     }
 }
@@ -298,6 +305,9 @@ pub struct ColorParams {
     /// (clouds, voronoi, dots) had been packing one of the pair into spare
     /// numeric slots, which only worked while the numbers happened to be free.
     pub c: [f32; 4],
+    /// The third and fourth colours, for gradients that have four corners.
+    pub d: [f32; 4],
+    pub e: [f32; 4],
     pub layer_center: [f32; 2],
     pub layer_ex: [f32; 2],
     pub layer_ey: [f32; 2],
@@ -313,6 +323,8 @@ impl Default for ColorParams {
             b: [0.0; 4],
             color: [0.0; 4],
             c: [0.0; 4],
+            d: [0.0; 4],
+            e: [0.0; 4],
             layer_center: layer.center,
             layer_ex: layer.ex,
             layer_ey: layer.ey,
@@ -324,6 +336,16 @@ impl ColorParams {
     /// The second colour slot, for effects that paint with two.
     pub fn with_c(mut self, c: [f32; 4]) -> Self {
         self.c = c;
+        self
+    }
+
+    pub fn with_d(mut self, d: [f32; 4]) -> Self {
+        self.d = d;
+        self
+    }
+
+    pub fn with_e(mut self, e: [f32; 4]) -> Self {
+        self.e = e;
         self
     }
 
@@ -370,6 +392,8 @@ struct Params {
     b: [f32; 4],
     color: [f32; 4],
     c: [f32; 4],
+    d: [f32; 4],
+    e: [f32; 4],
     layer_center: [f32; 2],
     layer_ex: [f32; 2],
     layer_ey: [f32; 2],
@@ -387,6 +411,8 @@ struct Params {
     b: vec4<f32>,
     color: vec4<f32>,
     c: vec4<f32>,
+    d: vec4<f32>,
+    e: vec4<f32>,
     layer_center: vec2<f32>,
     layer_ex: vec2<f32>,
     layer_ey: vec2<f32>,
@@ -692,6 +718,31 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     let mid = textureSampleLevel(t_input, samp, v.uv, 0.0);
 
     switch u.kind {
+        case 68u: {                                                      // gradientoverlay
+            let ang = u.a.x * 0.0174533;
+            let d = (v.uv - vec2<f32>(0.5, 0.5)) * max(u.a.y, 1.0e-3)
+                + vec2<f32>(u.b.x, u.b.y);
+            var t = 0.0;
+            if (u.a.w > 0.5) {
+                t = clamp(length(d) * 2.0, 0.0, 1.0);
+            } else {
+                t = clamp(dot(d, vec2<f32>(cos(ang), sin(ang))) + 0.5, 0.0, 1.0);
+            }
+            let grad = mix(u.color.rgb, u.c.rgb, t);
+            let a = clamp(u.a.z, 0.0, 1.0) * mid.a;
+            return vec4<f32>(mix(mid.rgb, grad * mid.a, a), mid.a);
+        }
+        case 69u: {                                                      // fourcolorgradient
+            // Bilinear across the two axes: the corners are the colours, and
+            // the effect's own `offset` points are not modelled, since presets
+            // leave them on the frame's corners.
+            let p = clamp(v.uv, vec2<f32>(0.0), vec2<f32>(1.0));
+            let top = mix(u.color.rgb, u.c.rgb, p.x);
+            let bottom = mix(u.d.rgb, u.e.rgb, p.x);
+            let grad = mix(top, bottom, p.y);
+            let a = clamp(u.a.x, 0.0, 1.0) * mid.a;
+            return vec4<f32>(mix(mid.rgb, grad * mid.a, a), mid.a);
+        }
         case 65u: {                                                      // lensblur
             // A disc kernel, not a gaussian: real lens bokeh has a hard edge, and
             // the shape of that edge is the whole look of the effect. Three rings
@@ -1963,6 +2014,8 @@ pub fn apply_color(
         b: params.b,
         color: params.color,
         c: params.c,
+        d: params.d,
+        e: params.e,
         layer_center: params.layer_center,
         layer_ex: params.layer_ex,
         layer_ey: params.layer_ey,
@@ -2260,6 +2313,75 @@ mod tests {
             gated.get(n - 3, 32),
             src.get(n - 3, 32),
             "a threshold above every edge turns the effect off"
+        );
+    }
+
+    /// The gradient overlay has to run from its first colour to its second
+    /// along the angle, and be fully replaceable at alpha one.
+    #[test]
+    fn gradient_overlay_runs_between_its_two_ends() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [128, 128, 128, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::GradientOverlay,
+            ColorParams::new([0.0, 1.0, 1.0, 0.0])
+                .with_b([0.0, 0.0, 0.0, 0.0])
+                .with_color([1.0, 0.0, 0.0, 0.0])
+                .with_c([0.0, 0.0, 1.0, 0.0]),
+            None,
+        ));
+
+        let left = out.get(2, 32);
+        let right = out.get(n - 3, 32);
+        assert!(
+            left[0] > 200 && left[2] < 60,
+            "left is the first colour, got {left:?}"
+        );
+        assert!(
+            right[2] > 200 && right[0] < 60,
+            "right is the second, got {right:?}"
+        );
+    }
+
+    /// Four corners, four colours: each corner of the frame has to take its own.
+    #[test]
+    fn four_corner_gradient_puts_each_colour_in_its_corner() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [128, 128, 128, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::FourColorGradient,
+            ColorParams::new([1.0, 0.0, 0.0, 0.0])
+                .with_color([1.0, 0.0, 0.0, 0.0])
+                .with_c([0.0, 1.0, 0.0, 0.0])
+                .with_d([0.0, 0.0, 1.0, 0.0])
+                .with_e([1.0, 1.0, 0.0, 0.0]),
+            None,
+        ));
+
+        let red = out.get(1, 1);
+        let blue = out.get(1, n - 2);
+        assert!(red[0] > 180 && red[1] < 80, "top left is red, got {red:?}");
+        assert!(
+            blue[2] > 180 && blue[0] < 80,
+            "bottom left is blue, got {blue:?}"
         );
     }
 
