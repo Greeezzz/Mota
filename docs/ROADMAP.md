@@ -50,6 +50,10 @@ app's own recording of the sample preset at 720p:
 * `mediaFillMode="fill"` crops to cover the box; the old code stretched every
   picture, which only bites when the media's shape differs from the layer's.
 
+Both together moved the full 1080x1920 export from 0.654 to 0.877 correlation
+against the app's own recording, with most of the middle of the clip above 0.95.
+Export now runs 0.408 s/frame.
+
 ### The gap that matters most
 
 The renderer draws one layer into its own buffer, runs the effect chain on it,
