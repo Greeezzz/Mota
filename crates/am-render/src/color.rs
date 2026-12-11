@@ -124,6 +124,21 @@ pub enum ColorKind {
     VortexBlur,
     /// `a`: radius px, canvas x, canvas y.
     Outline,
+    /// `a`: brightness, contrast, saturation, hue; `b.x`: vibrance.
+    ColorAdj,
+    /// `a.rgb` highlights, `b.rgb` midtones, `color.rgb` shadows, `color.a`
+    /// fixLum. Every triple is cr, mg, yb.
+    ColorBalance,
+    /// `color.rgb`: tint; `a.x`: gamma.
+    ColorHot,
+    /// `color.rgb` old, `b.rgb` new; `a`: threshold, feather, alpha, lockLum.
+    ReplaceColor,
+    /// `color.rgb`: keep; `a`: threshold, feather, saturation.
+    SpotColor,
+    /// `color.rgb`: flood; `a.x`: alpha.
+    SolidColor,
+    /// `a.x`: block size; `a.yz`: phase; `b.xy`: canvas.
+    Mosaic,
     /// `a.x`: fill 0..1. `lift`, which copies the backdrop into the layer —
     /// weighted by the layer's own coverage — so a full-canvas rect with
     /// `fill=0` is a pass-through of everything beneath it, and the effects
@@ -182,6 +197,13 @@ impl ColorKind {
             ColorKind::Grid => 45,
             ColorKind::VortexBlur => 46,
             ColorKind::Outline => 47,
+            ColorKind::ColorAdj => 48,
+            ColorKind::ColorBalance => 49,
+            ColorKind::ColorHot => 50,
+            ColorKind::ReplaceColor => 51,
+            ColorKind::SpotColor => 52,
+            ColorKind::SolidColor => 53,
+            ColorKind::Mosaic => 54,
         }
     }
 }
@@ -586,6 +608,110 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     let mid = textureSampleLevel(t_input, samp, v.uv, 0.0);
 
     switch u.kind {
+        case 48u: {                                                      // coloradj
+            var c = mid.rgb / max(mid.a, 1.0e-3);
+            c = clamp(c + vec3<f32>(u.a.x), vec3<f32>(0.0), vec3<f32>(1.0));
+            c = clamp((c - vec3<f32>(0.5)) * (1.0 + u.a.y) + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0));
+            let l = dot(LUMINANCE * c, vec3<f32>(1.0));
+            c = mix(vec3<f32>(l), c, 1.0 + u.a.z);
+            // Vibrance pushes the dull pixels harder than the already saturated
+            // ones, which is the whole difference from plain saturation.
+            let chroma = max(max(c.r, c.g), c.b) - min(min(c.r, c.g), c.b);
+            c = mix(vec3<f32>(l), c, 1.0 + u.b.x * (1.0 - clamp(chroma, 0.0, 1.0)));
+            if (abs(u.a.w) > 1.0e-4) {
+                // Hue rotation in YIQ: the cheapest turn that keeps luminance.
+                let ang = u.a.w * 0.0174533;
+                let y = dot(vec3<f32>(0.299, 0.587, 0.114), c);
+                let i = dot(vec3<f32>(0.596, -0.274, -0.322), c);
+                let q = dot(vec3<f32>(0.211, -0.523, 0.312), c);
+                let i2 = i * cos(ang) - q * sin(ang);
+                let q2 = i * sin(ang) + q * cos(ang);
+                c = clamp(
+                    vec3<f32>(
+                        y + 0.956 * i2 + 0.621 * q2,
+                        y - 0.272 * i2 - 0.647 * q2,
+                        y - 1.106 * i2 + 1.703 * q2,
+                    ),
+                    vec3<f32>(0.0),
+                    vec3<f32>(1.0),
+                );
+            }
+            c = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+            return vec4<f32>(c * mid.a, mid.a);
+        }
+        case 49u: {                                                      // colorbalance
+            let srgb = mid.rgb / max(mid.a, 1.0e-3);
+            let l = dot(LUMINANCE * srgb, vec3<f32>(1.0));
+            // Bands overlap so a midtone pixel still feels a little of both
+            // neighbours, which is how a colour wheel behaves.
+            let low = clamp(1.0 - l * 1.6, 0.0, 1.0);
+            let high = clamp(l * 1.6 - 0.6, 0.0, 1.0);
+            let mid_w = clamp(1.0 - low - high, 0.0, 1.0);
+            let cr = u.color.x * low + u.b.x * mid_w + u.a.x * high;
+            let mg = u.color.y * low + u.b.y * mid_w + u.a.y * high;
+            let yb = u.color.z * low + u.b.z * mid_w + u.a.z * high;
+            var c = vec3<f32>(
+                srgb.r + cr,
+                srgb.g + mg,
+                srgb.b - yb,
+            );
+            if (u.color.w > 0.5) {
+                // `fixLum` restores the pixel's own brightness so a colour push
+                // does not also change exposure.
+                let nl = dot(LUMINANCE * c, vec3<f32>(1.0));
+                c = c + vec3<f32>(l - nl);
+            }
+            c = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+            return vec4<f32>(c * mid.a, mid.a);
+        }
+        case 50u: {                                                      // colorhot
+            let srgb = mid.rgb / max(mid.a, 1.0e-3);
+            let g = max(u.a.x, 0.05);
+            let c = pow(clamp(srgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(g));
+            let l = dot(LUMINANCE * c, vec3<f32>(1.0));
+            // Most of the picture becomes the tint, scaled by its own brightness:
+            // that is what makes it an infrared sort of look rather than a wash.
+            let tinted = u.color.rgb * l;
+            let out = mix(c, tinted, 0.7);
+            return vec4<f32>(clamp(out, vec3<f32>(0.0), vec3<f32>(1.0)) * mid.a, mid.a);
+        }
+        case 51u: {                                                      // replacecolor
+            let srgb = mid.rgb / max(mid.a, 1.0e-3);
+            let d = length(srgb - u.color.rgb);
+            let m = 1.0 - smoothstep(u.a.x, u.a.x + max(u.a.y, 1.0e-3), d);
+            // `target` is a reserved word in WGSL, so the paint is called `paint`.
+            var paint = u.b.rgb;
+            if (u.a.w > 0.5) {
+                let l = dot(LUMINANCE * srgb, vec3<f32>(1.0));
+                let tl = dot(LUMINANCE * paint, vec3<f32>(1.0));
+                paint = clamp(paint * (l / max(tl, 1.0e-3)), vec3<f32>(0.0), vec3<f32>(1.0));
+            }
+            let c = mix(srgb, paint, m * u.a.z);
+            return vec4<f32>(c * mid.a, mid.a);
+        }
+        case 52u: {                                                      // spotcolor
+            let srgb = mid.rgb / max(mid.a, 1.0e-3);
+            let d = length(srgb - u.color.rgb);
+            // One minus the smoothstep: 1 on the colour that is being kept, 0 far
+            // away, and the feather is the width of the ramp between them.
+            let kept = 1.0 - smoothstep(u.a.x, u.a.x + max(u.a.y, 1.0e-3), d);
+            let l = dot(LUMINANCE * srgb, vec3<f32>(1.0));
+            // `saturation` is what the rest of the picture keeps: 0 drains it.
+            let drained = mix(vec3<f32>(l), srgb, clamp(u.a.z, 0.0, 1.0));
+            let c = mix(drained, srgb, kept);
+            return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)) * mid.a, mid.a);
+        }
+        case 53u: {                                                      // solidcolor
+            let alpha = clamp(u.a.x, 0.0, 1.0) * mid.a;
+            return vec4<f32>(u.color.rgb * alpha, alpha);
+        }
+        case 54u: {                                                      // mosaic
+            let block = max(u.a.x, 1.0);
+            let phase = vec2<f32>(u.a.y, u.a.z);
+            let px = v.uv * u.b.xy + phase;
+            let snapped = (floor(px / block) + vec2<f32>(0.5, 0.5)) * block;
+            return textureSampleLevel(t_input, samp, (snapped - phase) / u.b.xy, 0.0);
+        }
         case 43u: {                                                      // pinchbulge
             let c = vec2<f32>(u.a.z, u.a.w);
             let d = v.uv - c;
@@ -1451,7 +1577,6 @@ pub(crate) fn build_pipeline(gpu: &Gpu) -> crate::gpu::ColorPipeline {
             label: Some("color_effect"),
             source: wgpu::ShaderSource::Wgsl(WGSL.into()),
         });
-
     let bgl = gpu
         .device
         .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1611,6 +1736,15 @@ pub fn apply_color(
 
 #[cfg(test)]
 mod tests {
+    /// The shader has to be valid WGSL on its own, before any device sees it:
+    /// `create_shader_module` only says "parsing error", naga says where.
+    #[test]
+    fn the_effect_shader_parses() {
+        if let Err(e) = wgpu::naga::front::wgsl::parse_str(WGSL) {
+            panic!("{}", e.emit_to_string(WGSL));
+        }
+    }
+
     use super::*;
     use crate::frame::Frame;
 
@@ -1821,6 +1955,227 @@ mod tests {
             src.get(n - 3, 32),
             "a threshold above every edge turns the effect off"
         );
+    }
+
+    /// Saturation at minus one has to leave grey; the grade cannot silently do
+    /// nothing on a slider that reads as a full range.
+    #[test]
+    fn colour_adj_saturation_drains_to_grey() {
+        let gpu = gpu();
+        let mut src = Frame::new(16, 16);
+        for y in 0..16 {
+            for x in 0..16 {
+                src.set(x, y, [200, 40, 60, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::ColorAdj,
+            ColorParams::new([0.0, 0.0, -1.0, 0.0]).with_b([0.0, 0.0, 0.0, 0.0]),
+            None,
+        ));
+
+        let p = out.get(8, 8);
+        let spread = (p[0] as i32 - p[1] as i32)
+            .abs()
+            .max((p[1] as i32 - p[2] as i32).abs());
+        assert!(spread <= 2, "grey means equal channels, got {p:?}");
+    }
+
+    /// A colour balance push towards red in the shadows has to lift the red
+    /// channel of a dark pixel and, with `fixLum`, leave its brightness alone.
+    #[test]
+    fn colour_balance_pushes_the_band_it_is_told_to() {
+        let gpu = gpu();
+        let mut src = Frame::new(16, 16);
+        for y in 0..16 {
+            for x in 0..16 {
+                src.set(x, y, [40, 40, 40, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let read = |cr: f32, fix: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::ColorBalance,
+                ColorParams::new([0.0, 0.0, 0.0, 0.0])
+                    .with_b([0.0, 0.0, 0.0, 0.0])
+                    .with_color([cr, 0.0, 0.0, fix]),
+                None,
+            ))
+            .get(8, 8)
+        };
+        let pushed = read(0.25, 0.0);
+        assert!(pushed[0] > 40 + 30, "red should rise, got {pushed:?}");
+        let fixed = read(0.25, 1.0);
+        let lum = |p: [u8; 4]| 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+        assert!(
+            (lum(fixed) - 40.0).abs() < 6.0,
+            "fixLum keeps brightness, got {fixed:?}"
+        );
+    }
+
+    /// The tint has to dominate the picture, not sit under it.
+    #[test]
+    fn colour_hot_hands_the_picture_to_its_tint() {
+        let gpu = gpu();
+        let mut src = Frame::new(16, 16);
+        for y in 0..16 {
+            for x in 0..16 {
+                src.set(x, y, [60, 160, 220, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::ColorHot,
+            ColorParams::new([1.0, 0.0, 0.0, 0.0]).with_color([1.0, 0.2, 0.2, 0.0]),
+            None,
+        ));
+
+        let p = out.get(8, 8);
+        assert!(p[0] > 100, "the red tint has to show, got {p:?}");
+        assert!(p[0] > p[2] + 20, "and beat the blue it replaced, got {p:?}");
+    }
+
+    /// Only the named colour is swapped; a neighbour outside the threshold is
+    /// left exactly as it was.
+    #[test]
+    fn replace_colour_swaps_one_colour_and_leaves_the_rest() {
+        let gpu = gpu();
+        let n = 32;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = if x < n / 2 {
+                    [220, 20, 20, 255]
+                } else {
+                    [20, 200, 40, 255]
+                };
+                src.set(x, y, v);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::ReplaceColor,
+            ColorParams::new([0.2, 0.1, 1.0, 0.0])
+                .with_b([0.0, 0.0, 1.0, 0.0])
+                .with_color([1.0, 0.0, 0.0, 0.0]),
+            None,
+        ));
+
+        let swapped = out.get(4, 16);
+        assert!(
+            swapped[2] > 200 && swapped[0] < 60,
+            "red became blue, got {swapped:?}"
+        );
+        assert_eq!(out.get(n - 5, 16), src.get(n - 5, 16), "green untouched");
+    }
+
+    /// The spot colour keeps its colour and drains the rest, which is the whole
+    /// point of the effect.
+    #[test]
+    fn spot_colour_keeps_one_colour_and_drains_the_others() {
+        let gpu = gpu();
+        let n = 32;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = if x < n / 2 {
+                    [220, 20, 20, 255]
+                } else {
+                    [20, 20, 200, 255]
+                };
+                src.set(x, y, v);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::SpotColor,
+            ColorParams::new([0.2, 0.1, 0.0, 0.0]).with_color([1.0, 0.0, 0.0, 0.0]),
+            None,
+        ));
+
+        assert_eq!(
+            out.get(4, 16),
+            src.get(4, 16),
+            "the kept colour is untouched"
+        );
+        let drained = out.get(n - 5, 16);
+        let spread = (drained[0] as i32 - drained[2] as i32).abs();
+        assert!(spread < 12, "the other colour is grey, got {drained:?}");
+    }
+
+    /// A solid colour floods the layer at the alpha it is given.
+    #[test]
+    fn solid_colour_floods_the_layer() {
+        let gpu = gpu();
+        let mut src = Frame::new(16, 16);
+        for y in 0..16 {
+            for x in 0..16 {
+                src.set(x, y, [10, 20, 30, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::SolidColor,
+            ColorParams::new([0.5, 0.0, 0.0, 0.0]).with_color([1.0, 0.0, 0.0, 0.0]),
+            None,
+        ));
+
+        // The frame is read premultiplied, so half alpha on full red is
+        // (128, 0, 0, 128): the colour channel already carries the alpha.
+        let p = out.get(8, 8);
+        assert!(p[3] > 120 && p[3] < 140, "half alpha, got {p:?}");
+        assert!(p[0] > 120 && p[0] < 140, "premultiplied red, got {p:?}");
+
+        let full = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::SolidColor,
+            ColorParams::new([1.0, 0.0, 0.0, 0.0]).with_color([1.0, 0.0, 0.0, 0.0]),
+            None,
+        ));
+        let q = full.get(8, 8);
+        assert!(
+            q[0] > 250 && q[3] > 250,
+            "full alpha is solid red, got {q:?}"
+        );
+    }
+
+    /// A mosaic makes every pixel inside a block agree.
+    #[test]
+    fn mosaic_makes_blocks_of_one_colour() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = (x * 4) as u8;
+                src.set(x, y, [v, 40, 80, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::Mosaic,
+            ColorParams::new([8.0, 0.0, 0.0, 0.0]).with_b([n as f32, n as f32, 0.0, 0.0]),
+            None,
+        ));
+
+        assert_eq!(out.get(0, 8), out.get(7, 8), "one block, one colour");
+        assert_ne!(out.get(0, 8), out.get(8, 8), "the next block differs");
     }
 
     /// A bulge has to pull the picture towards the centre; a strength of zero

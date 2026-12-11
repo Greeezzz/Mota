@@ -977,6 +977,92 @@ fn pixel_effects(
                     angle: float("angle", 0.0),
                     mirror: float("mirror", 0.0) > 0.5,
                 },
+                EffectKind::ColorAdj => PixelEffect::ColorAdj {
+                    brightness: float("brightness", 0.0),
+                    contrast: float("contrast", 0.0),
+                    saturation: float("saturation", 0.0),
+                    vibrance: float("vib", 1.0),
+                    hue: float("hue", 0.0),
+                },
+                EffectKind::ColorBalance => PixelEffect::ColorBalance {
+                    shadows: [
+                        float("crLow", 0.0),
+                        float("mgLow", 0.0),
+                        float("ybLow", 0.0),
+                    ],
+                    midtones: [
+                        float("crMid", 0.0),
+                        float("mgMid", 0.0),
+                        float("ybMid", 0.0),
+                    ],
+                    highlights: [
+                        float("crHigh", 0.0),
+                        float("mgHigh", 0.0),
+                        float("ybHigh", 0.0),
+                    ],
+                    fix_luminance: float("fixLum", 1.0) > 0.5,
+                },
+                EffectKind::ColorHot => {
+                    let tint = effect
+                        .prop("tint")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(1.0, 0.33, 0.4, 1.0));
+                    PixelEffect::ColorHot {
+                        gamma: float("gamma", 1.0),
+                        tint: [tint.r, tint.g, tint.b],
+                    }
+                }
+                EffectKind::ReplaceColor => {
+                    let old = effect
+                        .prop("oldcolor")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(1.0, 0.0, 0.0, 1.0));
+                    let new = effect
+                        .prop("newcolor")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(0.0, 0.0, 1.0, 1.0));
+                    PixelEffect::ReplaceColor {
+                        old: [old.r, old.g, old.b],
+                        new: [new.r, new.g, new.b],
+                        threshold: float("threshold", 0.25),
+                        feather: float("feather", 0.25),
+                        alpha: float("alpha", 1.0),
+                        lock_luminance: float("lockLuminance", 0.0) > 0.5,
+                    }
+                }
+                EffectKind::SpotColor => {
+                    let keep = effect
+                        .prop("color")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(1.0, 0.0, 0.0, 1.0));
+                    PixelEffect::SpotColor {
+                        keep: [keep.r, keep.g, keep.b],
+                        threshold: float("threshold", 0.25),
+                        feather: float("feather", 0.25),
+                        saturation: float("saturation", 0.0),
+                    }
+                }
+                EffectKind::SolidColor => {
+                    let color = effect
+                        .prop("color")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(0.18, 0.12, 0.96, 1.0));
+                    PixelEffect::SolidColor {
+                        color: [color.r, color.g, color.b],
+                        alpha: float("alpha", 1.0),
+                    }
+                }
+                EffectKind::Mosaic => {
+                    let phase = effect
+                        .prop("phase")
+                        .map(|p| p.as_point_at(t))
+                        .unwrap_or([0.0, 0.0]);
+                    PixelEffect::Mosaic {
+                        size: float("size", 10.0),
+                        phase,
+                        pixels,
+                    }
+                }
                 EffectKind::PinchBulge => {
                     let c = effect
                         .prop("centerPoint")

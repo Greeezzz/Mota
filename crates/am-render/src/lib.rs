@@ -185,6 +185,20 @@ pub enum EffectKind {
     VortexBlur,
     /// `outline`: grows the layer's coverage by a radius.
     Outline,
+    /// `coloradj`: brightness, contrast, saturation, vibrance and a hue turn.
+    ColorAdj,
+    /// `colorbalance`: shadows, midtones and highlights pushed along cr/mg/yb.
+    ColorBalance,
+    /// `colorhot2`: a tint the picture is pushed into, with a gamma curve.
+    ColorHot,
+    /// `replacecolor`: swaps one colour for another.
+    ReplaceColor,
+    /// `spotcolor`: keeps one colour and drains the rest.
+    SpotColor,
+    /// `solidcolor`: floods the layer with one colour.
+    SolidColor,
+    /// `mosaic`: blocky pixelation with a phase offset.
+    Mosaic,
     /// Recognised id, but no renderer yet. The layer is drawn unaltered so the
     /// preview stays usable instead of showing nothing.
     Unsupported,
@@ -269,6 +283,15 @@ pub fn classify(effect_id: &str) -> EffectKind {
         "com.alightcreative.effects.outline"
         | "com.alightcreative.effects.outlinebasic"
         | "com.alightcreative.effects.outlinebad" => EffectKind::Outline,
+        "com.alightcreative.effects.coloradj" => EffectKind::ColorAdj,
+        "com.alightcreative.effects.colorbalance" => EffectKind::ColorBalance,
+        "com.alightcreative.effects.colorhot" | "com.alightcreative.effects.colorhot2" => {
+            EffectKind::ColorHot
+        }
+        "com.alightcreative.replacecolor" => EffectKind::ReplaceColor,
+        "com.alightcreative.spotcolor" | "com.alightcreative.spotcolor2" => EffectKind::SpotColor,
+        "com.alightcreative.solidcolor" => EffectKind::SolidColor,
+        "com.alightcreative.effects.mosaic" => EffectKind::Mosaic,
         // The box-blur family ships three variants of the same box kernel. They
         // are mapped onto the gaussian already here: a box blur and a gaussian
         // of the same radius differ in the corners of the kernel, not in what
@@ -514,6 +537,55 @@ pub enum PixelEffect {
         strength: f32,
         radius: f32,
         center: [f32; 2],
+    },
+    /// `a`: brightness, contrast, saturation, hue degrees; `b.x`: vibrance.
+    ColorAdj {
+        brightness: f32,
+        contrast: f32,
+        saturation: f32,
+        vibrance: f32,
+        hue: f32,
+    },
+    /// `a.rgb`: highlight offsets; `b.rgb`: midtone offsets; `color.rgb`:
+    /// shadow offsets; `color.a`: `fixLum`. Offsets are cr, mg, yb.
+    ColorBalance {
+        shadows: [f32; 3],
+        midtones: [f32; 3],
+        highlights: [f32; 3],
+        fix_luminance: bool,
+    },
+    /// `color.rgb`: the tint; `a.x`: gamma.
+    ColorHot {
+        gamma: f32,
+        tint: [f32; 3],
+    },
+    /// `color.rgb`: the colour to leave; `b.rgb`: the colour to paint;
+    /// `a`: threshold, feather, alpha, lockLuminance.
+    ReplaceColor {
+        old: [f32; 3],
+        new: [f32; 3],
+        threshold: f32,
+        feather: f32,
+        alpha: f32,
+        lock_luminance: bool,
+    },
+    /// `color.rgb`: the colour to keep; `a`: threshold, feather, saturation.
+    SpotColor {
+        keep: [f32; 3],
+        threshold: f32,
+        feather: f32,
+        saturation: f32,
+    },
+    /// `color.rgb`: the flood; `a.x`: alpha.
+    SolidColor {
+        color: [f32; 3],
+        alpha: f32,
+    },
+    /// `a`: block size in px, phase x, phase y, 0; `b.xy`: canvas.
+    Mosaic {
+        size: f32,
+        phase: [f32; 2],
+        pixels: [f32; 2],
     },
     /// `a`: radius in px; `pixels`: canvas.
     Outline {
@@ -910,6 +982,90 @@ pub fn apply_one(
                 .with_b([paper[0], paper[1], paper[2], 0.0])
                 .with_color([ink[0], ink[1], ink[2], 0.0])
                 .with_layer(layer),
+            comp,
+        ),
+        PixelEffect::ColorAdj {
+            brightness,
+            contrast,
+            saturation,
+            vibrance,
+            hue,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::ColorAdj,
+            ColorParams::new([brightness, contrast, saturation, hue])
+                .with_b([vibrance, 0.0, 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::ColorBalance {
+            shadows,
+            midtones,
+            highlights,
+            fix_luminance,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::ColorBalance,
+            ColorParams::new([highlights[0], highlights[1], highlights[2], 0.0])
+                .with_b([midtones[0], midtones[1], midtones[2], 0.0])
+                .with_color([shadows[0], shadows[1], shadows[2], flag(fix_luminance)]),
+            comp,
+        ),
+        PixelEffect::ColorHot { gamma, tint } => apply_color(
+            gpu,
+            input,
+            ColorKind::ColorHot,
+            ColorParams::new([gamma, 0.0, 0.0, 0.0]).with_color([tint[0], tint[1], tint[2], 0.0]),
+            comp,
+        ),
+        PixelEffect::ReplaceColor {
+            old,
+            new,
+            threshold,
+            feather,
+            alpha,
+            lock_luminance,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::ReplaceColor,
+            ColorParams::new([threshold, feather, alpha, flag(lock_luminance)])
+                .with_b([new[0], new[1], new[2], 0.0])
+                .with_color([old[0], old[1], old[2], 0.0]),
+            comp,
+        ),
+        PixelEffect::SpotColor {
+            keep,
+            threshold,
+            feather,
+            saturation,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::SpotColor,
+            ColorParams::new([threshold, feather, saturation, 0.0])
+                .with_color([keep[0], keep[1], keep[2], 0.0]),
+            comp,
+        ),
+        PixelEffect::SolidColor { color, alpha } => apply_color(
+            gpu,
+            input,
+            ColorKind::SolidColor,
+            ColorParams::new([alpha, 0.0, 0.0, 0.0])
+                .with_color([color[0], color[1], color[2], 0.0]),
+            comp,
+        ),
+        PixelEffect::Mosaic {
+            size,
+            phase,
+            pixels,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Mosaic,
+            ColorParams::new([size, phase[0], phase[1], 0.0])
+                .with_b([pixels[0], pixels[1], 0.0, 0.0]),
             comp,
         ),
         PixelEffect::PinchBulge {
