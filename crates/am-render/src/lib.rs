@@ -254,6 +254,14 @@ pub enum EffectKind {
     Streaks,
     /// `contour`: draws a ring around the layer's own edge.
     Contour,
+    /// `turbulence`: folded noise between two colours.
+    Turbulence,
+    /// `fractalwarp`: the layer pulled sideways by noise.
+    FractalWarp,
+    /// `displacemap`: the layer pushed by the composite's brightness.
+    DisplaceMap,
+    /// `bendwarp`, `curl`, `spherize`: the layer bent about a point or axis.
+    Warp,
     /// `cube`, `ellipsoid`, `torus`…: a solid the layer is mapped onto.
     Shape3D,
     /// Recognised id, but no renderer yet. The layer is drawn unaltered so the
@@ -425,6 +433,22 @@ pub fn classify(effect_id: &str) -> EffectKind {
         "com.alightcreative.contour"
         | "com.alightcreative.effects.contour"
         | "com.alightcreative.effects.contourgrad" => EffectKind::Contour,
+        "com.alightcreative.effects.turbulence" | "com.alightcreative.effects.turbulence2" => {
+            EffectKind::Turbulence
+        }
+        "com.alightcreative.effects.fractalwarp"
+        | "com.alightcreative.effects.fractalwarp2"
+        | "com.alightcreative.effects.fractalwarp3"
+        | "com.alightcreative.effects.fractalwarp4" => EffectKind::FractalWarp,
+        "com.alightcreative.effects.displacemap"
+        | "com.alightcreative.effects.displacemap2"
+        | "com.alightcreative.effects.displacemap3"
+        | "com.alightcreative.effects.displacemaprad"
+        | "com.alightcreative.effects.gradientdisplace" => EffectKind::DisplaceMap,
+        "com.alightcreative.effects.bendwarp"
+        | "com.alightcreative.effects.curl"
+        | "com.alightcreative.effects.spherize"
+        | "com.alightcreative.effects.spherize2" => EffectKind::Warp,
         // The whole solid family shares one pass: the shape is a number in the
         // uniform, not a different shader.
         "com.alightcreative.effects.cube"
@@ -924,6 +948,42 @@ pub enum PixelEffect {
         bias: f32,
         pixels: [f32; 2],
     },
+    /// `scale`, `intensity`, `octaves`, `evolution`, `stretch`, `seed`,
+    /// `seconds`, and the two colours.
+    Turbulence {
+        scale: f32,
+        intensity: f32,
+        octaves: f32,
+        evolution: f32,
+        stretch: f32,
+        seed: f32,
+        seconds: f32,
+        color1: [f32; 3],
+        color2: [f32; 3],
+    },
+    /// `gain`, `lacunarity`, `amp`, `freq`, `speed`, `luma`, `seconds`.
+    FractalWarp {
+        gain: f32,
+        lacunarity: f32,
+        amp: f32,
+        freq: f32,
+        speed: f32,
+        luma: f32,
+        seconds: f32,
+    },
+    /// `amount`, `from_centre`, `invert`.
+    DisplaceMap {
+        amount: [f32; 2],
+        from_centre: bool,
+        invert: bool,
+    },
+    /// `mode` 0 bend, 1 curl, 2 spherize; `amount`, `radius`, `centre` in uv.
+    Warp {
+        mode: f32,
+        amount: f32,
+        radius: f32,
+        centre: [f32; 2],
+    },
     /// `shape` is the index the shader's distance field switches on; the rest
     /// is where it sits, how big it is, and how the layer wraps it.
     Shape3D {
@@ -1368,6 +1428,70 @@ pub fn apply_one(
                 .with_b([paper[0], paper[1], paper[2], 0.0])
                 .with_color([ink[0], ink[1], ink[2], 0.0])
                 .with_layer(layer),
+            comp,
+        ),
+        PixelEffect::Turbulence {
+            scale,
+            intensity,
+            octaves,
+            evolution,
+            stretch,
+            seed,
+            seconds,
+            color1,
+            color2,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Turbulence,
+            ColorParams::new([scale, intensity, octaves, evolution])
+                .with_b([stretch, seed, seconds, 0.0])
+                .with_color([color1[0], color1[1], color1[2], 0.0])
+                .with_c([color2[0], color2[1], color2[2], 0.0]),
+            comp,
+        ),
+        PixelEffect::FractalWarp {
+            gain,
+            lacunarity,
+            amp,
+            freq,
+            speed,
+            luma,
+            seconds,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::FractalWarp,
+            ColorParams::new([gain, lacunarity, amp, freq]).with_b([speed, luma, seconds, 0.0]),
+            comp,
+        ),
+        PixelEffect::DisplaceMap {
+            amount,
+            from_centre,
+            invert,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::DisplaceMap,
+            ColorParams::new([
+                amount[0],
+                amount[1],
+                if from_centre { 1.0 } else { 0.0 },
+                0.0,
+            ])
+            .with_b([if invert { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::Warp {
+            mode,
+            amount,
+            radius,
+            centre,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Warp,
+            ColorParams::new([mode, amount, radius, 0.0]).with_b([centre[0], centre[1], 0.0, 0.0]),
             comp,
         ),
         PixelEffect::Shape3D {

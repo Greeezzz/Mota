@@ -1167,6 +1167,70 @@ fn pixel_effects(
                     mirror: float("mirror", 0.0) > 0.5,
                 },
                 EffectKind::TextSpacing | EffectKind::TextProgress => return None,
+                EffectKind::Turbulence => {
+                    let colour = |name: &str, d: Color| {
+                        effect.prop(name).map(|p| p.as_color_at(t)).unwrap_or(d)
+                    };
+                    let c1 = colour("color1", Color::rgba(0.0, 0.0, 0.0, 1.0));
+                    let c2 = colour("color2", Color::rgba(1.0, 1.0, 1.0, 1.0));
+                    let offs = effect
+                        .prop("offs")
+                        .map(|p| p.as_point_at(t))
+                        .unwrap_or([0.0, 0.0]);
+                    PixelEffect::Turbulence {
+                        scale: float("scale", 1.0),
+                        intensity: float("intensity", 1.0),
+                        octaves: float("octaves", 6.0),
+                        evolution: float("evolution", 0.0) + offs[0] + seconds as f32,
+                        stretch: float("stretch", 0.0),
+                        seed: float("seed", 0.0) + offs[1],
+                        seconds: seconds as f32,
+                        color1: [c1.r, c1.g, c1.b],
+                        color2: [c2.r, c2.g, c2.b],
+                    }
+                }
+                EffectKind::FractalWarp => PixelEffect::FractalWarp {
+                    gain: float("GAIN", 0.452),
+                    lacunarity: float("LACUNARITY", 4.012),
+                    amp: float("AMP", -0.5),
+                    freq: float("FREQ", 1.352),
+                    speed: float("SPEED", 1.0),
+                    luma: float("LUMA", 1.172),
+                    seconds: seconds as f32,
+                },
+                EffectKind::DisplaceMap => {
+                    let offs = effect
+                        .prop("offs")
+                        .map(|p| p.as_point_at(t))
+                        .unwrap_or([0.0, 0.0]);
+                    PixelEffect::DisplaceMap {
+                        // The map's offsets are in the source's own point units;
+                        // a hundred points is a tenth of the frame.
+                        amount: [offs[0] * 0.1, offs[1] * 0.1],
+                        from_centre: float("fromctr", 0.0) > 0.5,
+                        invert: float("invert", 0.0) > 0.5,
+                    }
+                }
+                EffectKind::Warp => {
+                    let centre = effect
+                        .prop("center")
+                        .map(|p| p.as_point_at(t))
+                        .map(|p| [p[0] / 1000.0, p[1] / 1000.0])
+                        .unwrap_or([0.5, 0.5]);
+                    let mode = if effect.id.ends_with("bendwarp") {
+                        0.0
+                    } else if effect.id.ends_with("curl") {
+                        1.0
+                    } else {
+                        2.0
+                    };
+                    PixelEffect::Warp {
+                        mode,
+                        amount: float("amount", 0.0),
+                        radius: float("radius", 1.0).max(0.01),
+                        centre,
+                    }
+                }
                 EffectKind::Shape3D => {
                     // The three property styles in this family: the cube speaks
                     // width/height/depth, the solids speak radius/height, and the

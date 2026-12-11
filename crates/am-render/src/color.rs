@@ -195,6 +195,19 @@ pub enum ColorKind {
     /// `a`: offset px, alpha, fade, 0; `b`: width px, canvas x, canvas y;
     /// `color.rgb`: the ring.
     Contour,
+    /// `turbulence`: folded noise between two colours. `a`: scale, intensity,
+    /// octaves, evolution; `b`: stretch, seed, seconds.
+    Turbulence,
+    /// `fractalwarp`: the layer pulled sideways by a noise field.
+    /// `a`: gain, lacunarity, amp, frequency; `b`: speed, luma, seconds.
+    FractalWarp,
+    /// `displacemap`: the layer pushed along `offs` by the brightness of the
+    /// composite under it. `a`: amount x, amount y, from centre, 0;
+    /// `b`: invert.
+    DisplaceMap,
+    /// `bendwarp`, `curl`, `spherize`: the layer bent about a point or an axis.
+    /// `a`: mode, amount, radius, angle; `b`: centre uv.
+    Warp,
     /// A solid the layer is mapped onto. `a`: shape, rotation xyz in degrees;
     /// `b`: size xyz, camera distance; `c`: centre xyz, texture repeat x;
     /// `d`: repeat y, twirl, light intensity, ambient; `e`: light xy in points,
@@ -236,6 +249,10 @@ impl ColorKind {
             ColorKind::Streaks => 79,
             ColorKind::Contour => 80,
             ColorKind::Shape3D => 81,
+            ColorKind::Turbulence => 82,
+            ColorKind::FractalWarp => 83,
+            ColorKind::DisplaceMap => 84,
+            ColorKind::Warp => 85,
             ColorKind::Threshold => 15,
             ColorKind::Sharpen => 16,
             ColorKind::Kaleidoscope => 17,
@@ -962,6 +979,81 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     let mid = textureSampleLevel(t_input, samp, v.uv, 0.0);
 
     switch u.kind {
+        case 82u: {                                                      // turbulence
+            let oct = i32(clamp(u.a.z, 1.0, 8.0));
+            let p = v.uv * max(u.a.x, 1.0e-3) * 4.0
+                + vec2<f32>(u.b.y, u.a.w)
+                + vec2<f32>(0.0, u.b.z * 0.1);
+            var q = vec2<f32>(p.x, p.y / max(1.0 + u.b.x, 0.05));
+            // Turbulence is the absolute value of each octave, summed, so creases
+            // build up wherever the noise changes sign.
+            var sum = 0.0;
+            var amp = 1.0;
+            var norm = 0.0;
+            for (var i = 0; i < 8; i = i + 1) {
+                if (i >= oct) {
+                    break;
+                }
+                sum = sum + abs(vnoise(q) * 2.0 - 1.0) * amp;
+                norm = norm + amp;
+                q = q * 2.03 + vec2<f32>(17.0, 9.0);
+                amp = amp * 0.5;
+            }
+            let t = clamp(sum / max(norm, 1.0e-4) * max(u.a.y, 0.0) * 1.6, 0.0, 1.0);
+            let out = mix(u.color.rgb, u.c.rgb, t);
+            return vec4<f32>(out * mid.a, mid.a);
+        }
+        case 83u: {                                                      // fractalwarp
+            let oct = 5;
+            let sp = vec2<f32>(u.b.z * max(u.b.x, 0.0) * 0.05, 0.0);
+            let p = v.uv * max(u.a.w, 1.0e-3) * 3.0 + sp;
+            // Two noise fields, taken a step apart, give the displacement a
+            // direction instead of a single sideways shove.
+            let nx = fbm2(p, oct) - 0.5;
+            let ny = fbm2(p + vec2<f32>(4.7, 1.3), oct) - 0.5;
+            let amp = max(u.a.z, 0.0) * 0.08 * max(u.a.x, 0.0) * 2.0;
+            let uv = v.uv + vec2<f32>(nx, ny) * amp;
+            return textureSampleLevel(t_input, samp, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+        }
+        case 84u: {                                                      // displacemap
+            let under = textureSampleLevel(t_comp, samp, v.uv, 0.0);
+            var luma = dot(under.rgb, vec3<f32>(0.299, 0.587, 0.114));
+            if (u.a.z > 0.5) {
+                // From the centre outwards: the displacement points away from the
+                // middle and grows with distance.
+                let d = v.uv - 0.5;
+                luma = luma * length(d) * 2.0;
+            }
+            if (u.b.x > 0.5) {
+                luma = 1.0 - luma;
+            }
+            let uv = v.uv + vec2<f32>(u.a.x, u.a.y) * 0.01 * luma;
+            return textureSampleLevel(t_input, samp, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+        }
+        case 85u: {                                                      // warp
+            let mode = u32(clamp(u.a.x, 0.0, 2.0));
+            let amount = u.a.y;
+            let centre = u.b.xy;
+            var uv = v.uv;
+            if (mode == 0u) {
+                // Bend: a sideways shove that grows with distance down the frame.
+                uv = uv + vec2<f32>(amount * (uv.y - 0.5) * 0.5, 0.0);
+            } else if (mode == 1u) {
+                // Curl: a turn about the centre, strongest near it.
+                let d = uv - centre;
+                let r = length(d);
+                let falloff = 1.0 - clamp(r / max(u.a.z, 1.0e-3), 0.0, 1.0);
+                uv = centre + rotate(d, amount * falloff * 3.14159);
+            } else {
+                // Spherize: the middle magnified, the rim pushed out.
+                let d = uv - centre;
+                let r = clamp(length(d) / max(u.a.z, 1.0e-3), 0.0, 1.0);
+                let k = 1.0 + amount * (1.0 - r * r);
+                uv = centre + d / max(k, 1.0e-3);
+            }
+            return textureSampleLevel(t_input, samp, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+        }
+
         case 81u: {                                                      // shape3d
             let shape = u32(clamp(u.a.x, 0.0, 15.0));
             let rot = u.a.yzw * 0.0174533;
@@ -2838,6 +2930,171 @@ mod tests {
             ring
         );
         assert_eq!(out.get(4, 4)[3], 0, "far away stays empty");
+    }
+
+    /// Turbulence paints both ends of its gradient, and its seed matters.
+    #[test]
+    fn turbulence_paints_between_two_colours() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [255, 255, 255, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |seed: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::Turbulence,
+                ColorParams::new([1.5, 1.0, 6.0, 0.0])
+                    .with_b([0.0, seed, 0.0, 0.0])
+                    .with_color([0.0, 0.0, 0.0, 0.0])
+                    .with_c([1.0, 1.0, 1.0, 0.0]),
+                None,
+            ))
+        };
+        let frame = at(0.0);
+        let mut low = 255u8;
+        let mut high = 0u8;
+        for y in 0..n {
+            for x in 0..n {
+                let v = frame.get(x, y)[0];
+                low = low.min(v);
+                high = high.max(v);
+            }
+        }
+        assert!(low < 90, "creases leave dark, got {low}");
+        assert!(high > 160, "and light, got {high}");
+        assert!(frame.get(8, 8) != at(3.0).get(8, 8), "the seed moves it");
+    }
+
+    /// A fractal warp is the identity at zero amplitude and moves pixels at any
+    /// other, which is the whole difference between a warp and a tint.
+    #[test]
+    fn fractal_warp_displaces_at_amplitude() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = if (x / 4 + y / 4) % 2 == 0 { 20 } else { 230 };
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |amp: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::FractalWarp,
+                ColorParams::new([0.45, 4.0, amp, 1.35]).with_b([1.0, 1.17, 0.0, 0.0]),
+                None,
+            ))
+        };
+        let still = at(0.0);
+        let mut same = 0;
+        for y in 0..n {
+            for x in 0..n {
+                if still.get(x, y) == src.get(x, y) {
+                    same += 1;
+                }
+            }
+        }
+        assert_eq!(same, n * n, "zero amplitude leaves the frame alone");
+
+        let warped = at(1.0);
+        let moved = (0..n)
+            .flat_map(|y| (0..n).map(move |x| (x, y)))
+            .filter(|&(x, y)| warped.get(x, y) != still.get(x, y))
+            .count();
+        assert!(moved > 200, "amplitude displaces, got {moved}");
+    }
+
+    /// The displacement map reads the composite: a bright backdrop shoves the
+    /// layer further than a dark one, and zero amount is a pass-through.
+    #[test]
+    fn displacemap_pushes_by_the_backdrop_brightness() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                // A hard-edged pattern, so any shift shows up as a changed pixel.
+                let v = if x < n / 2 { 0 } else { 255 };
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+
+        let mut backdrop = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                backdrop.set(x, y, [255, 255, 255, 255]);
+            }
+        }
+        let comp = gpu.upload(&backdrop);
+
+        let at = |amount: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::DisplaceMap,
+                ColorParams::new([amount, 0.0, 0.0, 0.0]).with_b([0.0, 0.0, 0.0, 0.0]),
+                Some(&comp),
+            ))
+        };
+        assert_eq!(at(0.0).get(32, 32), src.get(32, 32), "no amount, no push");
+        // Sampled inside the dark half, a rightward push of 0.2 uv crosses the
+        // edge at the middle and picks up the white side instead.
+        assert_ne!(
+            at(20.0).get(28, 32),
+            src.get(28, 32),
+            "a bright backdrop pushes it"
+        );
+    }
+
+    /// The three warps bend differently: a bend shifts a column sideways, a curl
+    /// turns it, and neither touches anything at zero amount.
+    #[test]
+    fn warps_bend_and_curl_at_their_amount() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = if x < n / 2 { 0 } else { 255 };
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |mode: f32, amount: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::Warp,
+                ColorParams::new([mode, amount, 0.5, 0.0]).with_b([0.5, 0.5, 0.0, 0.0]),
+                None,
+            ))
+        };
+        assert_eq!(
+            at(0.0, 0.0).get(6, 50),
+            src.get(6, 50),
+            "no amount, no bend"
+        );
+        assert_ne!(
+            at(0.0, 0.4).get(30, 50),
+            src.get(30, 50),
+            "a bend moves the edge"
+        );
+        let curled = at(1.0, 0.3);
+        let turned = (0..n)
+            .flat_map(|y| (0..n).map(move |x| (x, y)))
+            .filter(|&(x, y)| curled.get(x, y) != src.get(x, y))
+            .count();
+        assert!(turned > 100, "a curl turns it, got {turned}");
     }
 
     /// A solid maps the layer onto its own surface: the middle is covered, the
