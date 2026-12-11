@@ -176,6 +176,20 @@ impl PropValue {
         }
     }
 
+    /// All three components, for the effects that place a shape in space.
+    /// Reading a two-component property here gives the point with `z` zero.
+    pub fn as_vec3_at(&self, t: f32) -> [f32; 3] {
+        match self {
+            PropValue::Vec3(a) => a.sample(t),
+            PropValue::Point(a) => {
+                let v = a.sample(t);
+                [v[0], v[1], 0.0]
+            }
+            PropValue::Float(a) => [a.sample(t), a.sample(t), a.sample(t)],
+            _ => [0.0, 0.0, 0.0],
+        }
+    }
+
     /// The colour a property holds, or opaque black when it holds none — the
     /// default the effect definitions themselves use for their colour params.
     pub fn as_color_at(&self, t: f32) -> Color {

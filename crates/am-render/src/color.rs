@@ -195,6 +195,11 @@ pub enum ColorKind {
     /// `a`: offset px, alpha, fade, 0; `b`: width px, canvas x, canvas y;
     /// `color.rgb`: the ring.
     Contour,
+    /// A solid the layer is mapped onto. `a`: shape, rotation xyz in degrees;
+    /// `b`: size xyz, camera distance; `c`: centre xyz, texture repeat x;
+    /// `d`: repeat y, twirl, light intensity, ambient; `e`: light xy in points,
+    /// light depth, crop; `color.rgb`: light colour.
+    Shape3D,
     /// `a.x`: fill 0..1. `lift`, which copies the backdrop into the layer —
     /// weighted by the layer's own coverage — so a full-canvas rect with
     /// `fill=0` is a pass-through of everything beneath it, and the effects
@@ -230,6 +235,7 @@ impl ColorKind {
             ColorKind::Irridescence => 78,
             ColorKind::Streaks => 79,
             ColorKind::Contour => 80,
+            ColorKind::Shape3D => 81,
             ColorKind::Threshold => 15,
             ColorKind::Sharpen => 16,
             ColorKind::Kaleidoscope => 17,
@@ -745,11 +751,281 @@ fn pixelate_cells(
     return mix(c, vec4<f32>(cubed, c.a * c.a * c.a), fade);
 }
 
+
+// ---- 3D shapes ------------------------------------------------------------
+//
+// The layer is a texture hung on the surface of a solid: a ray is marched
+// through a signed distance field, and the hit point is projected back onto the
+// texture. Everything here is object space, so the same functions serve every
+// shape and the shape's own rotation is the inverse rotation of the ray.
+
+fn rot3_x(p: vec3<f32>, a: f32) -> vec3<f32> {
+    let c = cos(a);
+    let s = sin(a);
+    return vec3<f32>(p.x, c * p.y - s * p.z, s * p.y + c * p.z);
+}
+
+fn rot3_y(p: vec3<f32>, a: f32) -> vec3<f32> {
+    let c = cos(a);
+    let s = sin(a);
+    return vec3<f32>(c * p.x + s * p.z, p.y, -s * p.x + c * p.z);
+}
+
+fn rot3_z(p: vec3<f32>, a: f32) -> vec3<f32> {
+    let c = cos(a);
+    let s = sin(a);
+    return vec3<f32>(c * p.x - s * p.y, s * p.x + c * p.y, p.z);
+}
+
+fn sd_box(p: vec3<f32>, h: vec3<f32>) -> f32 {
+    let q = abs(p) - h;
+    return length(max(q, vec3<f32>(0.0))) + min(max(q.x, max(q.y, q.z)), 0.0);
+}
+
+fn sd_box2(p: vec2<f32>, h: vec2<f32>) -> f32 {
+    let q = abs(p) - h;
+    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0);
+}
+
+fn sd_ellipsoid(p: vec3<f32>, r: vec3<f32>) -> f32 {
+    let k0 = length(p / r);
+    let k1 = length(p / (r * r));
+    return k0 * (k0 - 1.0) / max(k1, 1.0e-6);
+}
+
+fn sd_cyl(p: vec3<f32>, half_h: f32, r: f32) -> f32 {
+    let d = vec2<f32>(length(p.xz) - r, abs(p.y) - half_h);
+    return min(max(d.x, d.y), 0.0) + length(max(d, vec2<f32>(0.0)));
+}
+
+// The ring lies in the sheet's own plane, so a ray straight down the camera
+// axis sees the hole rather than the ring's edge.
+fn sd_torus(p: vec3<f32>, big: f32, small: f32) -> f32 {
+    let q = vec2<f32>(length(p.xy) - big, p.z);
+    return length(q) - small;
+}
+
+fn sd_octahedron(p: vec3<f32>, s: f32) -> f32 {
+    let q = abs(p);
+    let m = q.x + q.y + q.z - s;
+    var r = m * 0.57735027;
+    if (3.0 * q.x < m) {
+        r = (m - q.x) * 0.5;
+    }
+    if (3.0 * q.y < m) {
+        r = (m - q.y) * 0.5;
+    }
+    if (3.0 * q.z < m) {
+        r = (m - q.z) * 0.5;
+    }
+    return r;
+}
+
+// A cone with `r2` at the top: `r2` zero is a pyramid, non-zero a truncated one.
+fn sd_cone(p: vec3<f32>, h: f32, r1: f32, r2: f32) -> f32 {
+    let q = vec2<f32>(length(p.xz), p.y);
+    let k1 = vec2<f32>(r2, h);
+    let k2 = vec2<f32>(r2 - r1, 2.0 * h);
+    let ca = vec2<f32>(q.x - min(q.x, select(r2, r1, q.y < 0.0)), abs(q.y) - h);
+    let cb = q - k1 + k2 * clamp(dot(k1 - q, k2) / dot(k2, k2), 0.0, 1.0);
+    let s = select(1.0, -1.0, cb.x < 0.0 && ca.y < 0.0);
+    return s * sqrt(min(dot(ca, ca), dot(cb, cb)));
+}
+
+fn sd_hexprism(p: vec3<f32>, r: f32, half_h: f32) -> f32 {
+    let k = vec3<f32>(-0.8660254, 0.5, 0.57735);
+    var q = abs(p);
+    let d0 = dot(k.xy, q.xy);
+    q = q - 2.0 * min(d0, 0.0) * k.xyz;
+    let d = vec2<f32>(
+        length(q.xy - vec2<f32>(clamp(q.x, -k.z * r, k.z * r), r)) * sign(q.y - r),
+        q.z - half_h,
+    );
+    return min(max(d.x, d.y), 0.0) + length(max(d, vec2<f32>(0.0)));
+}
+
+fn sd_triangle(p: vec2<f32>, r: f32) -> f32 {
+    let k = 1.7320508;
+    var q = vec2<f32>(abs(p.x) - r, p.y + r / k);
+    if (q.x + k * q.y > 0.0) {
+        q = vec2<f32>(q.x - k * q.y, -k * q.x - q.y) * 0.5;
+    }
+    q.x = q.x - clamp(q.x, -2.0 * r, 0.0);
+    return -length(q) * sign(q.y);
+}
+
+// A five-pointed star in the plane, on the same construction as iq's sdStar5.
+fn sd_star(p: vec2<f32>, r: f32, rf: f32) -> f32 {
+    let k1 = vec2<f32>(0.809016994375, -0.587785252292);
+    let k2 = vec2<f32>(-k1.x, k1.y);
+    var q = vec2<f32>(abs(p.x), p.y);
+    q = q - 2.0 * max(dot(k1, q), 0.0) * k1;
+    q = q - 2.0 * max(dot(k2, q), 0.0) * k2;
+    q.x = abs(q.x);
+    q.y = q.y - r;
+    let ba = rf * vec2<f32>(-k1.y, k1.x) - vec2<f32>(0.0, 1.0);
+    let h = clamp(dot(q, ba) / dot(ba, ba), 0.0, r);
+    return length(q - ba * h) * sign(q.y * ba.x - q.x * ba.y);
+}
+
+fn sd_heart(p: vec2<f32>) -> f32 {
+    let q = vec2<f32>(abs(p.x), p.y);
+    if (q.y + q.x > 1.0) {
+        let d = q - vec2<f32>(0.25, 0.75);
+        return sqrt(dot(d, d)) - 0.35355339;
+    }
+    let d1 = q - vec2<f32>(0.0, 1.0);
+    let d2 = q - 0.5 * max(q.x + q.y, 0.0);
+    return sqrt(min(dot(d1, d1), dot(d2, d2))) * sign(q.x - q.y);
+}
+
+// `max` of a profile and a slab: the profile drawn `half_h` deep.
+fn extrude(d2: f32, z: f32, half_h: f32) -> f32 {
+    return max(d2, abs(z) - half_h);
+}
+
+fn sd_shape(p: vec3<f32>, shape: u32, size: vec3<f32>) -> f32 {
+    let r = size.x;
+    switch shape {
+        case 1u: {                                                       // ellipsoid
+            return sd_ellipsoid(p, size);
+        }
+        case 2u: {                                                       // cylinder
+            return sd_cyl(p, size.y, r);
+        }
+        case 3u: {                                                       // torus
+            return sd_torus(p, r * 0.75, max(size.z * 0.35, 0.02));
+        }
+        case 4u: {                                                       // pyramid
+            return sd_cone(p, size.y, r, 0.0);
+        }
+        case 5u: {                                                       // octahedron
+            return sd_octahedron(p, r * 1.4);
+        }
+        case 6u: {                                                       // hex prism
+            return sd_hexprism(p, r, size.y);
+        }
+        case 7u: {                                                       // tri prism
+            return extrude(sd_triangle(p.xy, r), p.z, size.z * 0.5);
+        }
+        case 8u: {                                                       // star poly
+            return extrude(sd_star(p.xy, r * 1.2, 0.45), p.z, size.z * 0.5);
+        }
+        case 9u: {                                                       // ring
+            return sd_torus(p, r * 0.8, max(size.z * 0.18, 0.02));
+        }
+        case 10u: {                                                      // heart
+            let s = 1.0 / max(r * 1.2, 0.01);
+            return extrude(sd_heart(p.xy * s) / s, p.z, size.z * 0.5);
+        }
+        case 11u: {                                                      // plus
+            let a = sd_box2(p.xy, vec2<f32>(r * 0.35, r));
+            let b = sd_box2(p.xy, vec2<f32>(r, r * 0.35));
+            return extrude(min(a, b), p.z, size.z * 0.5);
+        }
+        case 12u: {                                                      // hollow box
+            let outer = sd_box(p, size);
+            let inner = sd_box(p, size * 0.72);
+            return max(outer, -inner);
+        }
+        case 13u: {                                                      // extrude
+            return sd_box(p, vec3<f32>(size.x, size.y, max(size.z, 0.02)));
+        }
+        case 14u: {                                                      // star prism
+            return extrude(sd_star(p.xy, r * 1.2, 0.32), p.z, size.z * 0.5);
+        }
+        default: {                                                       // box
+            return sd_box(p, size);
+        }
+    }
+}
+
+fn to_object(p: vec3<f32>, rot: vec3<f32>) -> vec3<f32> {
+    var q = rot3_z(p, -rot.z);
+    q = rot3_y(q, -rot.y);
+    q = rot3_x(q, -rot.x);
+    return q;
+}
+
+fn sd_normal(q: vec3<f32>, shape: u32, size: vec3<f32>) -> vec3<f32> {
+    let e = 0.0015;
+    let d = sd_shape(q, shape, size);
+    return normalize(vec3<f32>(
+        sd_shape(q + vec3<f32>(e, 0.0, 0.0), shape, size) - d,
+        sd_shape(q + vec3<f32>(0.0, e, 0.0), shape, size) - d,
+        sd_shape(q + vec3<f32>(0.0, 0.0, e), shape, size) - d,
+    ));
+}
+
 @fragment
 fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     let mid = textureSampleLevel(t_input, samp, v.uv, 0.0);
 
     switch u.kind {
+        case 81u: {                                                      // shape3d
+            let shape = u32(clamp(u.a.x, 0.0, 15.0));
+            let rot = u.a.yzw * 0.0174533;
+            let size = max(u.b.xyz, vec3<f32>(0.05));
+            let dist = max(u.b.w, 1.0);
+            let centre = u.c.xyz;
+            // The ray starts on a camera axis `dist` away and is aimed at the
+            // point the pixel's uv selects.
+            let aim = (v.uv * 2.0 - vec2<f32>(1.0)) * vec2<f32>(1.0, -1.0);
+            let ro = vec3<f32>(0.0, 0.0, dist);
+            let rd = normalize(vec3<f32>(aim * dist * 0.55, -dist));
+
+            var t = 0.0;
+            var local = vec3<f32>(0.0);
+            var hit = false;
+            for (var i = 0; i < 72; i = i + 1) {
+                let p = ro + rd * t - centre;
+                let q = to_object(p, rot);
+                let d = sd_shape(q, shape, size);
+                if (d < 0.0015) {
+                    local = q;
+                    hit = true;
+                    break;
+                }
+                t = t + max(d * 0.9, 0.004);
+                if (t > dist * 6.0) {
+                    break;
+                }
+            }
+            if (!hit) {
+                return vec4<f32>(0.0);
+            }
+
+            // Planar projection: the layer is a sheet the solid was cut from,
+            // so the texture lands on any surface by dropping its depth.
+            var uv = local.xy / vec2<f32>(max(size.x, 0.01), max(size.y, 0.01)) * 0.5 + 0.5;
+            uv = (uv - 0.5) * max(u.c.w, 1.0) * vec2<f32>(1.0, max(u.d.x, 1.0)) + 0.5;
+            if (abs(u.d.y) > 0.0001) {
+                // Twirl: rotate about the sheet's centre, falling off towards
+                // the edge so the surface does not shear.
+                let d = uv - 0.5;
+                uv = 0.5 + rotate(d, u.d.y * (1.0 - clamp(length(d) * 2.0, 0.0, 1.0)));
+            }
+            let crop = u.e.w > 0.5;
+            if (crop && (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0)) {
+                return vec4<f32>(0.0);
+            }
+            let tex = textureSampleLevel(t_input, samp, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+
+            let n_local = sd_normal(local, shape, size);
+            let n_world = rot3_x(rot3_y(rot3_z(n_local, rot.z), rot.y), rot.x);
+            var light = normalize(vec3<f32>(u.e.x * 0.01, u.e.y * 0.01, max(u.e.z * 0.01, 0.4)));
+            if (length(vec2<f32>(u.e.x, u.e.y)) < 0.0001) {
+                light = normalize(vec3<f32>(0.35, 0.45, 0.82));
+            }
+            // Two-sided: a solid seen from inside still shows its sheet.
+            let lambert = abs(dot(n_world, light));
+            let shade = clamp(u.d.w, 0.0, 1.0) + clamp(u.d.z, 0.0, 4.0) * lambert;
+            let lit = u.color.rgb * shade;
+            let albedo = tex.rgb * lit;
+            let alpha = clamp(tex.a, 0.0, 1.0);
+            return vec4<f32>(albedo * alpha, alpha);
+        }
+
         case 79u: {                                                      // streaks
             let ang = u.a.y * 0.0174533;
             let dir = vec2<f32>(cos(ang), sin(ang));
@@ -2562,6 +2838,110 @@ mod tests {
             ring
         );
         assert_eq!(out.get(4, 4)[3], 0, "far away stays empty");
+    }
+
+    /// A solid maps the layer onto its own surface: the middle is covered, the
+    /// corners are not, and every pixel is either the layer's colour or empty.
+    #[test]
+    fn a_box_covers_the_middle_and_not_the_corners() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [255, 255, 255, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::Shape3D,
+            ColorParams::new([0.0, 0.0, 0.0, 0.0])
+                .with_b([0.5, 0.5, 0.5, 3.0])
+                .with_c([0.0, 0.0, 0.0, 1.0])
+                .with_d([1.0, 0.0, 1.0, 0.6])
+                .with_e([0.0, 0.0, 0.5, 1.0])
+                .with_color([1.0, 1.0, 1.0, 0.0]),
+            None,
+        ));
+
+        assert!(out.get(32, 32)[3] > 200, "the middle is covered");
+        assert_eq!(out.get(2, 2)[3], 0, "the corner is not");
+        // The layer is white everywhere, so what is covered has to be white too:
+        // a black face would mean the lighting lost the colour.
+        assert!(
+            out.get(32, 32)[0] > 120,
+            "and it is lit, got {:?}",
+            out.get(32, 32)
+        );
+    }
+
+    /// Turning a box about its vertical axis narrows what is seen of it.
+    #[test]
+    fn turning_a_box_narrows_it() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [255, 255, 255, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let width = |rotation: f32| {
+            let out = gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::Shape3D,
+                ColorParams::new([0.0, 0.0, rotation, 0.0])
+                    .with_b([0.5, 0.5, 0.5, 3.0])
+                    .with_d([1.0, 0.0, 1.0, 0.6])
+                    .with_e([0.0, 0.0, 0.5, 1.0])
+                    .with_color([1.0, 1.0, 1.0, 0.0]),
+                None,
+            ));
+            let row = 32;
+            (0..n).filter(|&x| out.get(x, row)[3] > 128).count()
+        };
+        let facing = width(0.0);
+        let turned = width(45.0);
+        assert!(facing > 20, "the box is there, got {facing}");
+        assert!(
+            turned < facing,
+            "a turned box is narrower: {turned} against {facing}"
+        );
+    }
+
+    /// A torus has a hole: the ray through the middle has nothing to hit.
+    #[test]
+    fn a_torus_has_a_hole() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [255, 255, 255, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::Shape3D,
+            ColorParams::new([3.0, 0.0, 0.0, 0.0])
+                .with_b([0.6, 0.6, 0.4, 3.0])
+                .with_d([1.0, 0.0, 1.0, 0.6])
+                .with_e([0.0, 0.0, 0.5, 1.0])
+                .with_color([1.0, 1.0, 1.0, 0.0]),
+            None,
+        ));
+        assert_eq!(out.get(32, 32)[3], 0, "the hole is empty");
+        let covered = (0..n)
+            .flat_map(|y| (0..n).map(move |x| (x, y)))
+            .filter(|&(x, y)| out.get(x, y)[3] > 128)
+            .count();
+        assert!(covered > 200, "the ring itself is not, got {covered}");
     }
 
     /// Cel shading leaves a handful of flat levels, not a gradient.

@@ -1037,6 +1037,69 @@ fn pixel_effects(
                     mirror: float("mirror", 0.0) > 0.5,
                 },
                 EffectKind::TextSpacing | EffectKind::TextProgress => return None,
+                EffectKind::Shape3D => {
+                    // The three property styles in this family: the cube speaks
+                    // width/height/depth, the solids speak radius/height, and the
+                    // extrusions only have a radius. Half extents throughout,
+                    // because the distance fields take half sizes.
+                    let point3 = |name: &str| {
+                        effect
+                            .prop(name)
+                            .map(|p| p.as_vec3_at(t))
+                            .unwrap_or([0.0, 0.0, 0.0])
+                    };
+                    let base = float("radius", 0.6) * float("scale", 1.0);
+                    let solid = effect.prop("radius").is_some();
+                    let cube = effect.prop("width").is_some();
+                    let size = if cube {
+                        [
+                            float("width", 1.0) * 0.5,
+                            float("height", 1.0) * 0.5,
+                            float("depth", 1.0) * 0.5,
+                        ]
+                    } else if solid {
+                        [
+                            base,
+                            base * 0.5 * float("height", 2.0) * 0.5,
+                            base * float("flatten", 1.0) * 0.5,
+                        ]
+                    } else {
+                        [base, base, base * 0.5]
+                    };
+                    let position = point3("position");
+                    let rotate = point3("rotate");
+                    let light_dir = effect
+                        .prop("lightDir")
+                        .map(|p| p.as_point_at(t))
+                        .unwrap_or([0.0, 0.0]);
+                    let light = effect
+                        .prop("lightColor")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(1.0, 1.0, 1.0, 1.0));
+                    PixelEffect::Shape3D {
+                        // `0` is the box, and the cube is the box.
+                        shape: crate::raster::shape_index(&effect.id),
+                        rotation: [rotate[0], rotate[1], float("angle", 0.0)],
+                        size,
+                        centre: [
+                            position[0] / 600.0,
+                            position[1] / 600.0,
+                            position[2] / 600.0,
+                        ],
+                        distance: 3.0 + float("zdist", 0.0) / 600.0,
+                        repeat: [float("texRepeatX", 1.0), float("texRepeatY", 1.0)],
+                        twirl: float("texTwirl", 0.0),
+                        crop: float("texCrop", 1.0) > 0.5,
+                        light: [
+                            light_dir[0] / 100.0,
+                            light_dir[1] / 100.0,
+                            float("lightDepth", 1.0) / 100.0,
+                        ],
+                        light_intensity: float("lightIntensity", 1.0),
+                        ambient: float("ambient", 0.15),
+                        light_color: [light.r, light.g, light.b],
+                    }
+                }
                 EffectKind::Streaks => PixelEffect::Streaks {
                     strength: float("strength", 0.15),
                     angle: float("angle", 0.0),
@@ -3753,5 +3816,27 @@ mod tests {
             "posterize must run before the lift; brightness alone would clip to 255, got {px:?}"
         );
         assert!(px[0] < 255, "posterize must have run first, got {px:?}");
+    }
+}
+
+/// Which distance field a `Shape3D` effect asks for. The number is the shader's
+/// own switch: `shape3d` is one pass with sixteen solids behind one index.
+pub fn shape_index(id: &str) -> f32 {
+    match id.rsplit('.').next().unwrap_or("") {
+        "ellipsoid" | "360-reorient-sphere" => 1.0,
+        "cylinder" => 2.0,
+        "torus" => 3.0,
+        "pyramid" => 4.0,
+        "octahedron" => 5.0,
+        "hexprism" => 6.0,
+        "triprism" | "triprism2" => 7.0,
+        "starpoly" => 8.0,
+        "ring" => 9.0,
+        "heart" | "heart2" => 10.0,
+        "plus" => 11.0,
+        "hollowbox" => 12.0,
+        "extrude" => 13.0,
+        "starprism" => 14.0,
+        _ => 0.0,
     }
 }

@@ -254,6 +254,8 @@ pub enum EffectKind {
     Streaks,
     /// `contour`: draws a ring around the layer's own edge.
     Contour,
+    /// `cube`, `ellipsoid`, `torus`…: a solid the layer is mapped onto.
+    Shape3D,
     /// Recognised id, but no renderer yet. The layer is drawn unaltered so the
     /// preview stays usable instead of showing nothing.
     Unsupported,
@@ -423,6 +425,28 @@ pub fn classify(effect_id: &str) -> EffectKind {
         "com.alightcreative.contour"
         | "com.alightcreative.effects.contour"
         | "com.alightcreative.effects.contourgrad" => EffectKind::Contour,
+        // The whole solid family shares one pass: the shape is a number in the
+        // uniform, not a different shader.
+        "com.alightcreative.effects.cube"
+        | "com.alightcreative.effects.cube2"
+        | "com.alightcreative.effects.box"
+        | "com.alightcreative.effects.ellipsoid"
+        | "com.alightcreative.effects.360-reorient-sphere"
+        | "com.alightcreative.effects.cylinder"
+        | "com.alightcreative.effects.torus"
+        | "com.alightcreative.effects.pyramid"
+        | "com.alightcreative.effects.octahedron"
+        | "com.alightcreative.effects.hexprism"
+        | "com.alightcreative.effects.triprism"
+        | "com.alightcreative.effects.triprism2"
+        | "com.alightcreative.effects.starpoly"
+        | "com.alightcreative.effects.starprism"
+        | "com.alightcreative.effects.ring"
+        | "com.alightcreative.effects.heart"
+        | "com.alightcreative.effects.heart2"
+        | "com.alightcreative.effects.plus"
+        | "com.alightcreative.effects.hollowbox"
+        | "com.alightcreative.effects.extrude" => EffectKind::Shape3D,
         // The box-blur family ships three variants of the same box kernel. They
         // are mapped onto the gaussian already here: a box blur and a gaussian
         // of the same radius differ in the corners of the kernel, not in what
@@ -900,6 +924,22 @@ pub enum PixelEffect {
         bias: f32,
         pixels: [f32; 2],
     },
+    /// `shape` is the index the shader's distance field switches on; the rest
+    /// is where it sits, how big it is, and how the layer wraps it.
+    Shape3D {
+        shape: f32,
+        rotation: [f32; 3],
+        size: [f32; 3],
+        centre: [f32; 3],
+        distance: f32,
+        repeat: [f32; 2],
+        twirl: f32,
+        crop: bool,
+        light: [f32; 3],
+        light_intensity: f32,
+        ambient: f32,
+        light_color: [f32; 3],
+    },
     /// `offset`, `alpha`, `fade`, `width`, `pixels`, `color`.
     Contour {
         offset: f32,
@@ -1328,6 +1368,31 @@ pub fn apply_one(
                 .with_b([paper[0], paper[1], paper[2], 0.0])
                 .with_color([ink[0], ink[1], ink[2], 0.0])
                 .with_layer(layer),
+            comp,
+        ),
+        PixelEffect::Shape3D {
+            shape,
+            rotation,
+            size,
+            centre,
+            distance,
+            repeat,
+            twirl,
+            crop,
+            light,
+            light_intensity,
+            ambient,
+            light_color,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Shape3D,
+            ColorParams::new([shape, rotation[0], rotation[1], rotation[2]])
+                .with_b([size[0], size[1], size[2], distance])
+                .with_c([centre[0], centre[1], centre[2], repeat[0]])
+                .with_d([repeat[1], twirl, light_intensity, ambient])
+                .with_e([light[0], light[1], light[2], if crop { 1.0 } else { 0.0 }])
+                .with_color([light_color[0], light_color[1], light_color[2], 0.0]),
             comp,
         ),
         PixelEffect::Streaks {
