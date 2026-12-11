@@ -977,6 +977,62 @@ fn pixel_effects(
                     angle: float("angle", 0.0),
                     mirror: float("mirror", 0.0) > 0.5,
                 },
+                EffectKind::PinchBulge => {
+                    let c = effect
+                        .prop("centerPoint")
+                        .map(|p| p.as_point_at(t))
+                        .unwrap_or([0.5, 0.5]);
+                    PixelEffect::PinchBulge {
+                        strength: float("strength", -0.9),
+                        radius: float("radius", 0.3),
+                        center: c,
+                    }
+                }
+                EffectKind::Stripes => {
+                    let ink = effect
+                        .prop("color")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(0.18, 0.12, 0.96, 1.0));
+                    PixelEffect::Stripes {
+                        amount: float("amount", 10.0),
+                        width: float("width", 0.5),
+                        angle: float("angle", 45.0),
+                        phase: float("phase", 0.0),
+                        ink: [ink.r, ink.g, ink.b],
+                        punchout: float("punchout", 0.0) > 0.5,
+                        smoothing: float("smoothing", 0.01),
+                        pixels,
+                    }
+                }
+                EffectKind::Grid => {
+                    let ink = effect
+                        .prop("color")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(0.18, 0.12, 0.96, 1.0));
+                    PixelEffect::Grid {
+                        spacing: float("spacing", 0.1),
+                        width: float("width", 0.005),
+                        smoothing: float("smoothing", 0.05),
+                        ink: [ink.r, ink.g, ink.b],
+                        punchout: float("punchout", 0.0) > 0.5,
+                        pixels,
+                    }
+                }
+                EffectKind::VortexBlur => {
+                    let c = effect
+                        .prop("centerPoint")
+                        .map(|p| p.as_point_at(t))
+                        .unwrap_or([0.5, 0.5]);
+                    PixelEffect::VortexBlur {
+                        strength: float("strength", 0.1),
+                        radius: float("radius", 0.3),
+                        center: c,
+                    }
+                }
+                EffectKind::Outline => PixelEffect::Outline {
+                    radius: float("radius", 5.0),
+                    pixels,
+                },
                 EffectKind::Glow => {
                     let tint = effect
                         .prop("color")

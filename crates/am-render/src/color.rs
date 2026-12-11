@@ -114,6 +114,16 @@ pub enum ColorKind {
     Dots,
     /// `a`: amount, stretch, smoothing, angle; `color.rgb`: square colour.
     Checker,
+    /// `a`: strength, radius, centre x, centre y.
+    PinchBulge,
+    /// `a`: amount, width, angle, phase; `b.yz` canvas, `b.w` smoothing.
+    Stripes,
+    /// `a`: spacing, width, smoothing; `b.yz` canvas.
+    Grid,
+    /// `a`: strength, radius, centre x, centre y.
+    VortexBlur,
+    /// `a`: radius px, canvas x, canvas y.
+    Outline,
     /// `a.x`: fill 0..1. `lift`, which copies the backdrop into the layer —
     /// weighted by the layer's own coverage — so a full-canvas rect with
     /// `fill=0` is a pass-through of everything beneath it, and the effects
@@ -167,6 +177,11 @@ impl ColorKind {
             ColorKind::LongShadow => 40,
             ColorKind::Dots => 41,
             ColorKind::Checker => 42,
+            ColorKind::PinchBulge => 43,
+            ColorKind::Stripes => 44,
+            ColorKind::Grid => 45,
+            ColorKind::VortexBlur => 46,
+            ColorKind::Outline => 47,
         }
     }
 }
@@ -571,6 +586,96 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     let mid = textureSampleLevel(t_input, samp, v.uv, 0.0);
 
     switch u.kind {
+        case 43u: {                                                      // pinchbulge
+            let c = vec2<f32>(u.a.z, u.a.w);
+            let d = v.uv - c;
+            let len = length(d);
+            let r = max(u.a.y, 1.0e-3);
+            let t = clamp(len / r, 0.0, 1.0);
+            // Scaling by t^strength keeps the rim fixed (t = 1 is the identity)
+            // and moves everything inside it, which is what a pinch or a bulge
+            // is. Outside the radius the ratio is exactly one.
+            // `t^strength` is one at the rim and at strength 0 everywhere, so
+            // the identity is exactly `strength = 0`; dividing by t would make
+            // zero strength the most violent setting of all.
+            let f = pow(max(t, 1.0e-4), u.a.x);
+            let uv = select(c + d * f, v.uv, len > r);
+            return textureSampleLevel(t_input, samp, uv, 0.0);
+        }
+        case 44u: {                                                      // stripes
+            let ang = u.a.z * 0.0174533;
+            let c = (v.uv - vec2<f32>(0.5, 0.5)) * u.b.yz;
+            let r = vec2<f32>(
+                c.x * cos(ang) - c.y * sin(ang),
+                c.x * sin(ang) + c.y * cos(ang),
+            );
+            let cell = r.x / max(u.a.x, 1.0) + u.a.w;
+            let t = fract(cell);
+            let w = clamp(u.a.y, 0.0, 1.0) * 0.5;
+            let edge = max(u.b.w, 1.0e-4);
+            var m = smoothstep(0.5 - w - edge, 0.5 - w + edge, t)
+                * (1.0 - smoothstep(0.5 + w - edge, 0.5 + w + edge, t));
+            if (u.b.x > 0.5) {
+                return vec4<f32>(u.color.rgb * mid.a * m, mid.a * m);
+            }
+            let straight = mix(mid.rgb / max(mid.a, 1.0e-3), u.color.rgb, m);
+            return vec4<f32>(straight * mid.a, mid.a);
+        }
+        case 45u: {                                                      // grid
+            // `spacing` is a fraction of the shorter side; `width` is the line's
+            // thickness in the same units, which is how the panel describes both.
+            let c = (v.uv - vec2<f32>(0.5, 0.5)) * u.b.yz;
+            let step_px = max(u.a.x, 1.0e-4) * min(u.b.y, u.b.z);
+            let f = fract(c / max(step_px, 1.0e-4));
+            let to_edge = min(f, vec2<f32>(1.0, 1.0) - f);
+            let nearest = min(to_edge.x, to_edge.y);
+            // `width` is a fraction of the canvas (0.005 on a 1080 frame is a
+            // five-pixel line), so it has to be converted into cells before it
+            // can be compared with a distance measured in cells.
+            let half = max(u.a.y, 0.0) * min(u.b.y, u.b.z) / (2.0 * max(step_px, 1.0e-4));
+            let edge = max(u.a.z, 1.0e-4);
+            let m = 1.0 - smoothstep(half - edge, half + edge, nearest);
+            if (u.b.x > 0.5) {
+                return vec4<f32>(u.color.rgb * mid.a * m, mid.a * m);
+            }
+            let straight = mix(mid.rgb / max(mid.a, 1.0e-3), u.color.rgb, m);
+            return vec4<f32>(straight * mid.a, mid.a);
+        }
+        case 46u: {                                                      // vortexblur
+            let c = vec2<f32>(u.a.z, u.a.w);
+            let d = v.uv - c;
+            let len = max(length(d), 1.0e-4);
+            let r = max(u.a.y, 1.0e-3);
+            let taps = 10;
+            var sum = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+            for (var i = 0; i < taps; i = i + 1) {
+                let k = f32(i) / f32(taps - 1) - 0.5;
+                // Twist grows as the pixel gets closer to the centre, which is
+                // what makes it a vortex instead of a spin about one point.
+                let a = u.a.x * k * (r / max(min(len, r), 1.0e-4));
+                let cs = cos(a);
+                let sn = sin(a);
+                let uv = c + vec2<f32>(d.x * cs - d.y * sn, d.x * sn + d.y * cs);
+                sum = sum + textureSampleLevel(t_input, samp, uv, 0.0);
+            }
+            return sum / f32(taps);
+        }
+        case 47u: {                                                      // outline
+            let px = 1.0 / max(vec2<f32>(u.a.y, u.a.z), vec2<f32>(1.0, 1.0));
+            let r = max(u.a.x, 0.0);
+            var best = mid;
+            for (var i = 0; i < 8; i = i + 1) {
+                let a = f32(i) * 0.7853982;
+                let uv = v.uv + vec2<f32>(cos(a), sin(a)) * r * px;
+                let s = textureSampleLevel(t_input, samp, uv, 0.0);
+                // Covered pixels borrow the neighbour's colour and coverage:
+                // this is a dilation, not a stroke with a colour of its own.
+                if (s.a > best.a) {
+                    best = s;
+                }
+            }
+            return best;
+        }
         case 38u: {                                                      // glow
             let px = 1.0 / max(u.b.xy, vec2<f32>(1.0, 1.0));
             let r = max(u.a.x, 0.0);
@@ -1716,6 +1821,154 @@ mod tests {
             src.get(n - 3, 32),
             "a threshold above every edge turns the effect off"
         );
+    }
+
+    /// A bulge has to pull the picture towards the centre; a strength of zero
+    /// is the identity, which is the only way to tell a warp from a copy.
+    #[test]
+    fn pinch_bulge_moves_the_picture_only_inside_its_radius() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = (x * 4) as u8;
+                src.set(x, y, [v, 255 - v, 128, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |strength: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::PinchBulge,
+                ColorParams::new([strength, 0.3, 0.5, 0.5]).with_layer(LayerBox::default()),
+                None,
+            ))
+            .get(24, 32)[0]
+        };
+        assert_eq!(at(0.0), src.get(24, 32)[0], "zero strength is the identity");
+        assert_ne!(at(0.5), src.get(24, 32)[0], "a bulge has to move the pixel");
+    }
+
+    /// The band pattern repeats with its period and paints only the bands.
+    #[test]
+    fn stripes_paint_bands_of_the_ink() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [128, 128, 128, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::Stripes,
+            ColorParams::new([16.0, 0.5, 0.0, 0.0])
+                .with_b([0.0, n as f32, n as f32, 0.01])
+                .with_color([1.0, 0.0, 0.0, 0.0]),
+            None,
+        ));
+
+        let mut ink = 0;
+        let mut plain = 0;
+        for x in 0..n {
+            let p = out.get(x, 32);
+            if p[0] > 200 && p[1] < 60 {
+                ink += 1;
+            } else if (p[1] as i32 - 128).abs() < 20 {
+                plain += 1;
+            }
+        }
+        assert!(ink > 10, "some bands are inked, got {ink}");
+        assert!(plain > 10, "and some are not, got {plain}");
+        // Two periods apart the pattern has to look the same.
+        assert_eq!(out.get(10, 32), out.get(26, 32));
+    }
+
+    /// A grid draws lines on both axes, so a point on each axis is inked and the
+    /// middle of a cell is not.
+    #[test]
+    fn grid_draws_lines_between_clear_cells() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [128, 128, 128, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::Grid,
+            ColorParams::new([0.25, 0.02, 0.005, 0.0])
+                .with_b([0.0, n as f32, n as f32, 0.0])
+                .with_color([0.0, 0.0, 1.0, 0.0]),
+            None,
+        ));
+
+        let is_line = |p: [u8; 4]| p[2] as i32 > 200 && p[0] < 80;
+        assert!(is_line(out.get(32, 16)), "the centre line is drawn");
+        assert!(is_line(out.get(16, 32)), "the horizontal one too");
+        assert!(!is_line(out.get(24, 24)), "a cell's middle is not a line");
+    }
+
+    /// The vortex has to change the picture; a zero strength is the identity.
+    #[test]
+    fn vortex_blur_smears_the_picture() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = if (x / 4 + y / 4) % 2 == 0 { 20 } else { 230 };
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |strength: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::VortexBlur,
+                ColorParams::new([strength, 0.3, 0.5, 0.5]).with_layer(LayerBox::default()),
+                None,
+            ))
+            .get(24, 32)[0]
+        };
+        assert_eq!(at(0.0), src.get(24, 32)[0], "no twist, no change");
+        assert_ne!(at(1.5), src.get(24, 32)[0], "a twist mixes the neighbours");
+    }
+
+    /// An outline grows the coverage outwards and leaves the inside alone.
+    #[test]
+    fn outline_grows_the_coverage() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 20..44 {
+            for x in 20..44 {
+                src.set(x, y, [200, 100, 50, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::Outline,
+            ColorParams::new([6.0, n as f32, n as f32, 0.0]).with_layer(LayerBox::default()),
+            None,
+        ));
+
+        assert!(out.get(32, 17)[3] > 0, "the ring above the box is drawn");
+        assert!(out.get(17, 32)[3] > 0, "and the one on its left");
+        assert_eq!(out.get(32, 32), src.get(32, 32), "the inside is untouched");
+        assert_eq!(out.get(2, 2)[3], 0, "far away stays empty");
     }
 
     /// A glow has to put light outside the layer's own coverage, tinted with the

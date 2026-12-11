@@ -175,6 +175,16 @@ pub enum EffectKind {
     Dots,
     /// `checker`: a procedural checkerboard.
     Checker,
+    /// `pinchbulge`: pulls the picture towards or away from a point.
+    PinchBulge,
+    /// `stripes`: a procedural band pattern.
+    Stripes,
+    /// `grid`: a procedural line grid.
+    Grid,
+    /// `vortexblur`: swirls the picture into a smear.
+    VortexBlur,
+    /// `outline`: grows the layer's coverage by a radius.
+    Outline,
     /// Recognised id, but no renderer yet. The layer is drawn unaltered so the
     /// preview stays usable instead of showing nothing.
     Unsupported,
@@ -250,6 +260,15 @@ pub fn classify(effect_id: &str) -> EffectKind {
         "com.alightcreative.effects.checker" | "com.alightcreative.effects.checker2" => {
             EffectKind::Checker
         }
+        "com.alightcreative.effects.pinchbulge"
+        | "com.alightcreative.effects.pinchbulge2"
+        | "com.alightcreative.effects.pinchbulgeinside" => EffectKind::PinchBulge,
+        "com.alightcreative.effects.stripes" => EffectKind::Stripes,
+        "com.alightcreative.effects.grid" | "com.alightcreative.effects.grid2" => EffectKind::Grid,
+        "com.alightcreative.effects.vortexblur" => EffectKind::VortexBlur,
+        "com.alightcreative.effects.outline"
+        | "com.alightcreative.effects.outlinebasic"
+        | "com.alightcreative.effects.outlinebad" => EffectKind::Outline,
         // The box-blur family ships three variants of the same box kernel. They
         // are mapped onto the gaussian already here: a box blur and a gaussian
         // of the same radius differ in the corners of the kernel, not in what
@@ -460,6 +479,45 @@ pub enum PixelEffect {
         angle: f32,
         color: [f32; 3],
         punchout: bool,
+        pixels: [f32; 2],
+    },
+    /// `a`: strength, radius fraction, centre x, centre y (both in uv).
+    PinchBulge {
+        strength: f32,
+        radius: f32,
+        center: [f32; 2],
+    },
+    /// `a`: amount px, width fraction, angle degrees, phase; `color.rgb` ink;
+    /// `b.x`: punchout; `pixels`: canvas.
+    Stripes {
+        amount: f32,
+        width: f32,
+        angle: f32,
+        phase: f32,
+        ink: [f32; 3],
+        punchout: bool,
+        smoothing: f32,
+        pixels: [f32; 2],
+    },
+    /// `a`: spacing fraction, width fraction, smoothing, 0; `color.rgb` ink;
+    /// `b.x`: punchout; `pixels`: canvas.
+    Grid {
+        spacing: f32,
+        width: f32,
+        smoothing: f32,
+        ink: [f32; 3],
+        punchout: bool,
+        pixels: [f32; 2],
+    },
+    /// `a`: strength, radius fraction, centre x, centre y (uv).
+    VortexBlur {
+        strength: f32,
+        radius: f32,
+        center: [f32; 2],
+    },
+    /// `a`: radius in px; `pixels`: canvas.
+    Outline {
+        radius: f32,
         pixels: [f32; 2],
     },
     /// `a.rgb`: lift; `b.rgb`: gain; `color.rgb`: gamma.
@@ -852,6 +910,69 @@ pub fn apply_one(
                 .with_b([paper[0], paper[1], paper[2], 0.0])
                 .with_color([ink[0], ink[1], ink[2], 0.0])
                 .with_layer(layer),
+            comp,
+        ),
+        PixelEffect::PinchBulge {
+            strength,
+            radius,
+            center,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::PinchBulge,
+            ColorParams::new([strength, radius, center[0], center[1]]).with_layer(layer),
+            comp,
+        ),
+        PixelEffect::Stripes {
+            amount,
+            width,
+            angle,
+            phase,
+            ink,
+            punchout,
+            smoothing,
+            pixels,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Stripes,
+            ColorParams::new([amount, width, angle, phase])
+                .with_b([flag(punchout), pixels[0], pixels[1], smoothing])
+                .with_color([ink[0], ink[1], ink[2], 0.0]),
+            comp,
+        ),
+        PixelEffect::Grid {
+            spacing,
+            width,
+            smoothing,
+            ink,
+            punchout,
+            pixels,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Grid,
+            ColorParams::new([spacing, width, smoothing, 0.0])
+                .with_b([flag(punchout), pixels[0], pixels[1], 0.0])
+                .with_color([ink[0], ink[1], ink[2], 0.0]),
+            comp,
+        ),
+        PixelEffect::VortexBlur {
+            strength,
+            radius,
+            center,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::VortexBlur,
+            ColorParams::new([strength, radius, center[0], center[1]]).with_layer(layer),
+            comp,
+        ),
+        PixelEffect::Outline { radius, pixels } => apply_color(
+            gpu,
+            input,
+            ColorKind::Outline,
+            ColorParams::new([radius, pixels[0], pixels[1], 0.0]).with_layer(layer),
             comp,
         ),
         PixelEffect::Glow {
