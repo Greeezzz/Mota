@@ -165,6 +165,16 @@ pub enum EffectKind {
     SpinBlur,
     /// `colortune`: lift/gamma/gain per channel.
     ColorTune,
+    /// `glow`: a tinted halo gathered around the layer's coverage.
+    Glow,
+    /// `internal.shadow`: a blurred, offset silhouette behind the layer.
+    DropShadow,
+    /// `longshadow`: a silhouette smeared along a direction.
+    LongShadow,
+    /// `dots`: a procedural dot grid.
+    Dots,
+    /// `checker`: a procedural checkerboard.
+    Checker,
     /// Recognised id, but no renderer yet. The layer is drawn unaltered so the
     /// preview stays usable instead of showing nothing.
     Unsupported,
@@ -228,6 +238,17 @@ pub fn classify(effect_id: &str) -> EffectKind {
         }
         "com.alightcreative.effects.colortune" | "com.alightcreative.effects.colortune2" => {
             EffectKind::ColorTune
+        }
+        "com.alightcreative.glow" | "com.alightcreative.effects.softglow" => EffectKind::Glow,
+        "com.alightcreative.internal.shadow" | "com.alightcreative.effects.radialshadow" => {
+            EffectKind::DropShadow
+        }
+        "com.alightcreative.effects.longshadow" | "com.alightcreative.effects.longshadow2" => {
+            EffectKind::LongShadow
+        }
+        "com.alightcreative.effects.dots" | "com.alightcreative.effects.dots2" => EffectKind::Dots,
+        "com.alightcreative.effects.checker" | "com.alightcreative.effects.checker2" => {
+            EffectKind::Checker
         }
         // The box-blur family ships three variants of the same box kernel. They
         // are mapped onto the gaussian already here: a box blur and a gaussian
@@ -392,6 +413,54 @@ pub enum PixelEffect {
         angle: f32,
         radius: f32,
         center: [f32; 2],
+    },
+    /// `a`: radius in px, alpha, hardness; `color.rgb`: tint; `b.xy`: canvas.
+    Glow {
+        radius: f32,
+        alpha: f32,
+        hardness: f32,
+        tint: [f32; 3],
+        pixels: [f32; 2],
+    },
+    /// `a`: sigma in px, offset x, offset y, alpha; `color.rgb`: tint.
+    DropShadow {
+        sigma: f32,
+        offset: [f32; 2],
+        alpha: f32,
+        tint: [f32; 3],
+        pixels: [f32; 2],
+    },
+    /// `a`: length fraction, angle degrees, alpha, fade; `b.x`: solidity;
+    /// `color.rgb`: tint; `pixels`: canvas.
+    LongShadow {
+        length: f32,
+        angle: f32,
+        alpha: f32,
+        fade: f32,
+        solidity: f32,
+        tint: [f32; 3],
+        pixels: [f32; 2],
+    },
+    /// `a`: cell size px, radius fraction, feather, density; `color.rgb` ink,
+    /// `b.rgb` background.
+    Dots {
+        scale: f32,
+        radius: f32,
+        feather: f32,
+        density: f32,
+        ink: [f32; 3],
+        paper: [f32; 3],
+    },
+    /// `a`: amount, stretch, smoothing, angle; `color.rgb`: one square's
+    /// colour; `b.x`: punchout switch; `pixels`: canvas.
+    Checker {
+        amount: f32,
+        stretch: f32,
+        smoothing: f32,
+        angle: f32,
+        color: [f32; 3],
+        punchout: bool,
+        pixels: [f32; 2],
     },
     /// `a.rgb`: lift; `b.rgb`: gain; `color.rgb`: gamma.
     ColorTune {
@@ -783,6 +852,87 @@ pub fn apply_one(
                 .with_b([paper[0], paper[1], paper[2], 0.0])
                 .with_color([ink[0], ink[1], ink[2], 0.0])
                 .with_layer(layer),
+            comp,
+        ),
+        PixelEffect::Glow {
+            radius,
+            alpha,
+            hardness,
+            tint,
+            pixels,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Glow,
+            ColorParams::new([radius, alpha, hardness, 0.0])
+                .with_b([pixels[0], pixels[1], 0.0, 0.0])
+                .with_color([tint[0], tint[1], tint[2], 0.0]),
+            comp,
+        ),
+        PixelEffect::DropShadow {
+            sigma,
+            offset,
+            alpha,
+            tint,
+            pixels,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::DropShadow,
+            ColorParams::new([sigma, offset[0], offset[1], alpha])
+                .with_b([pixels[0], pixels[1], 0.0, 0.0])
+                .with_color([tint[0], tint[1], tint[2], 0.0]),
+            comp,
+        ),
+        PixelEffect::LongShadow {
+            length,
+            angle,
+            alpha,
+            fade,
+            solidity,
+            tint,
+            pixels,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::LongShadow,
+            ColorParams::new([length, angle, alpha, fade])
+                .with_b([solidity, pixels[0], pixels[1], 0.0])
+                .with_color([tint[0], tint[1], tint[2], 0.0]),
+            comp,
+        ),
+        PixelEffect::Dots {
+            scale,
+            radius,
+            feather,
+            density,
+            ink,
+            paper,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Dots,
+            ColorParams::new([scale, radius, feather, density])
+                .with_b([paper[0], paper[1], paper[2], 0.0])
+                .with_color([ink[0], ink[1], ink[2], 0.0])
+                .with_layer(layer),
+            comp,
+        ),
+        PixelEffect::Checker {
+            amount,
+            stretch,
+            smoothing,
+            angle,
+            color,
+            punchout,
+            pixels,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Checker,
+            ColorParams::new([amount, stretch, smoothing, angle])
+                .with_b([flag(punchout), pixels[0], pixels[1], 0.0])
+                .with_color([color[0], color[1], color[2], 0.0]),
             comp,
         ),
         PixelEffect::SpinBlur {

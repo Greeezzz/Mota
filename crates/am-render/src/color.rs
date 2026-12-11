@@ -104,6 +104,16 @@ pub enum ColorKind {
     SpinBlur,
     /// `a.rgb` lift, `b.rgb` gain, `color.rgb` gamma.
     ColorTune,
+    /// `a`: radius, alpha, hardness; `color.rgb`: tint; `b.xy`: canvas.
+    Glow,
+    /// `a`: sigma, offset x, offset y, alpha; `color.rgb`: tint; `b.xy`: canvas.
+    DropShadow,
+    /// `a`: length fraction, angle, alpha, fade; `b.x` solidity; `color.rgb` tint.
+    LongShadow,
+    /// `a`: cell, radius, feather, density; `color.rgb` ink; `b.rgb` paper.
+    Dots,
+    /// `a`: amount, stretch, smoothing, angle; `color.rgb`: square colour.
+    Checker,
     /// `a.x`: fill 0..1. `lift`, which copies the backdrop into the layer —
     /// weighted by the layer's own coverage — so a full-canvas rect with
     /// `fill=0` is a pass-through of everything beneath it, and the effects
@@ -152,6 +162,11 @@ impl ColorKind {
             ColorKind::HalftoneDots => 35,
             ColorKind::SpinBlur => 36,
             ColorKind::ColorTune => 37,
+            ColorKind::Glow => 38,
+            ColorKind::DropShadow => 39,
+            ColorKind::LongShadow => 40,
+            ColorKind::Dots => 41,
+            ColorKind::Checker => 42,
         }
     }
 }
@@ -556,6 +571,109 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     let mid = textureSampleLevel(t_input, samp, v.uv, 0.0);
 
     switch u.kind {
+        case 38u: {                                                      // glow
+            let px = 1.0 / max(u.b.xy, vec2<f32>(1.0, 1.0));
+            let r = max(u.a.x, 0.0);
+            var sum = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+            var weight = 0.0;
+            // Three rings of eight taps: a sparse blur, which is all a halo
+            // needs — the eye reads the falloff, not the kernel.
+            for (var ring = 0; ring < 3; ring = ring + 1) {
+                let rr = r * (0.35 + 0.33 * f32(ring));
+                let w = 1.0 - 0.22 * f32(ring);
+                for (var i = 0; i < 8; i = i + 1) {
+                    let a = f32(i) * 0.7853982 + f32(ring) * 0.4;
+                    let uv = v.uv + vec2<f32>(cos(a), sin(a)) * rr * px;
+                    sum = sum + textureSampleLevel(t_input, samp, uv, 0.0) * w;
+                    weight = weight + w;
+                }
+            }
+            let halo = sum / weight;
+            let coverage = halo.a * u.a.y;
+            // `hardness` decides how fast the halo dies off away from the layer.
+            let shaped = pow(clamp(coverage, 0.0, 1.0), 1.0 + max(u.a.z, 0.0) * 3.0);
+            let tint = u.color.rgb * shaped;
+            let straight = mid.rgb + tint * (1.0 - mid.rgb);
+            return vec4<f32>(straight, clamp(mid.a + shaped, 0.0, 1.0));
+        }
+        case 39u: {                                                      // dropshadow
+            let px = 1.0 / max(u.b.xy, vec2<f32>(1.0, 1.0));
+            let s = max(u.a.x, 0.0);
+            let at = v.uv - vec2<f32>(u.a.y, u.a.z) * px;
+            var cover = 0.0;
+            // Nine taps: centre plus a ring the size of sigma. A shadow does not
+            // need the full kernel either.
+            cover = cover + textureSampleLevel(t_input, samp, at, 0.0).a;
+            for (var i = 0; i < 8; i = i + 1) {
+                let a = f32(i) * 0.7853982;
+                let uv = at + vec2<f32>(cos(a), sin(a)) * s * px;
+                cover = cover + textureSampleLevel(t_input, samp, uv, 0.0).a;
+            }
+            let coverage = clamp(cover / 9.0 * u.a.w, 0.0, 1.0);
+            let shadow = u.color.rgb * coverage * (1.0 - mid.a);
+            let straight = mid.rgb + shadow;
+            return vec4<f32>(straight, clamp(mid.a + coverage * (1.0 - mid.a), 0.0, 1.0));
+        }
+        case 40u: {                                                      // longshadow
+            let px = 1.0 / max(u.b.yz, vec2<f32>(1.0, 1.0));
+            let len = max(u.b.y, u.b.z) * max(u.a.x, 0.0);
+            let ang = u.a.y * 0.0174533;
+            let dir = vec2<f32>(cos(ang), sin(ang)) * len * px;
+            var cover = 0.0;
+            // March away from the pixel and keep the strongest silhouette: the
+            // smear is the union of the layer along the direction, so a maximum
+            // is the right reducer, not a sum.
+            for (var i = 1; i <= 16; i = i + 1) {
+                let k = f32(i) / 16.0;
+                let a = textureSampleLevel(t_input, samp, v.uv - dir * k, 0.0).a;
+                let fall = 1.0 - clamp(u.a.w, 0.0, 1.0) * k;
+                cover = max(cover, a * fall * u.b.x);
+            }
+            let coverage = clamp(cover * u.a.z, 0.0, 1.0);
+            let straight = mid.rgb + u.color.rgb * coverage * (1.0 - mid.a);
+            return vec4<f32>(straight, clamp(mid.a + coverage * (1.0 - mid.a), 0.0, 1.0));
+        }
+        case 41u: {                                                      // dots
+            // Cells are sized in the layer's own space, the way the halftone
+            // screen already is: 100 units per layer side, so `scale` reads as
+            // pixels on a 1000px layer.
+            let cells = 100.0 / max(u.a.x, 1.0);
+            let p = (layer_norm(v.uv) - vec2<f32>(0.5, 0.5))
+                * cells
+                * vec2<f32>(max(u.a.w, 0.1), 1.0);
+            let cell = fract(p) - vec2<f32>(0.5, 0.5);
+            let d = length(cell);
+            let edge = max(u.a.z, 0.001);
+            let m = 1.0 - smoothstep(u.a.y - edge, u.a.y + edge, d);
+            return vec4<f32>(mix(u.b.rgb, u.color.rgb, m), 1.0);
+        }
+        case 42u: {                                                      // checker
+            let ang = u.a.w * 0.0174533;
+            // Pixel coordinates about the centre: `amount` squares across the
+            // frame means the cell size is in pixels, not in uv. Multiplying by
+            // the size and then dividing by it again left everything in one
+            // square, which the test caught as two identical neighbours.
+            let c = (v.uv - vec2<f32>(0.5, 0.5)) * u.b.yz;
+            let r = vec2<f32>(
+                c.x * cos(ang) - c.y * sin(ang),
+                c.x * sin(ang) + c.y * cos(ang),
+            );
+            let g = r / max(u.a.x, 1.0) * vec2<f32>(1.0, 1.0 / max(u.a.y, 0.01));
+            let parity = floor(g.x) + floor(g.y);
+            let even = 1.0 - fract(parity * 0.5) * 2.0;
+            // `smoothing` softens the square edges; zero gives hard blocks.
+            let soft = max(u.a.z, 0.0);
+            let f = fract(g);
+            let edge = min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y));
+            let aa = smoothstep(0.0, soft + 1.0e-4, edge);
+            // No ternary in WGSL; `select` is the same thing.
+            let m = mix(even, even * aa, select(0.0, 1.0, soft > 0.0));
+            let colour = mix(vec3<f32>(1.0, 1.0, 1.0), u.color.rgb, m);
+            if (u.b.x > 0.5) {
+                return vec4<f32>(colour * mid.a * m, mid.a * m);
+            }
+            return vec4<f32>(colour * mid.a, mid.a);
+        }
         case 36u: {                                                      // spinblur
             let c = vec2<f32>(u.a.z, u.a.w);
             let d = v.uv - c;
@@ -1598,6 +1716,171 @@ mod tests {
             src.get(n - 3, 32),
             "a threshold above every edge turns the effect off"
         );
+    }
+
+    /// A glow has to put light outside the layer's own coverage, tinted with the
+    /// effect's colour; inside the coverage the layer itself still wins.
+    #[test]
+    fn glow_puts_a_tinted_halo_around_the_coverage() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 20..44 {
+            for x in 20..44 {
+                src.set(x, y, [255, 255, 255, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::Glow,
+            ColorParams::new([7.0, 1.0, 0.0, 0.0])
+                .with_b([n as f32, n as f32, 0.0, 0.0])
+                .with_color([1.0, 0.2, 0.2, 0.0]),
+            None,
+        ));
+
+        let halo = out.get(26, 17);
+        assert!(halo[3] > 0, "the halo has to show, got {halo:?}");
+        assert!(
+            halo[0] > halo[1] + 20,
+            "the halo carries the tint, got {halo:?}"
+        );
+        assert_eq!(out.get(32, 32)[3], 255, "the layer stays solid");
+        assert_eq!(out.get(2, 2)[3], 0, "corners stay empty");
+    }
+
+    /// A drop shadow lands displaced, not on top of the layer, and only where
+    /// the silhouette is.
+    #[test]
+    fn drop_shadow_lands_where_it_is_pushed() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 24..40 {
+            for x in 24..40 {
+                src.set(x, y, [220, 40, 40, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::DropShadow,
+            ColorParams::new([1.0, 8.0, 8.0, 1.0])
+                .with_b([n as f32, n as f32, 0.0, 0.0])
+                .with_color([0.0, 0.0, 0.0, 0.0]),
+            None,
+        ));
+
+        let below = out.get(38, 46);
+        assert!(
+            below[3] > 0,
+            "the shadow is below the square, got {below:?}"
+        );
+        assert!(below[0] < 60, "and it is dark, got {below:?}");
+        assert_eq!(out.get(18, 18)[3], 0, "above and left stays empty");
+        assert_eq!(out.get(32, 32)[3], 255, "the subject stays solid");
+    }
+
+    /// The long shadow reaches along its angle and nowhere else.
+    #[test]
+    fn long_shadow_smears_along_its_angle() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 28..36 {
+            for x in 28..36 {
+                src.set(x, y, [255, 255, 255, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::LongShadow,
+            ColorParams::new([0.5, 0.0, 1.0, 0.0])
+                .with_b([1.0, n as f32, n as f32, 0.0])
+                .with_color([0.0, 0.0, 0.0, 0.0]),
+            None,
+        ));
+
+        assert!(out.get(48, 32)[3] > 0, "the smear reaches to the right");
+        assert_eq!(out.get(16, 32)[3], 0, "and not to the left");
+    }
+
+    /// The dot grid has to actually be a grid: ink somewhere, paper somewhere,
+    /// repeating with the cell size.
+    #[test]
+    fn dots_paint_a_repeating_grid() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [128, 128, 128, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::Dots,
+            ColorParams::new([20.0, 0.25, 0.05, 1.0])
+                .with_b([1.0, 0.93, 0.87, 0.0])
+                .with_color([0.07, 0.2, 0.33, 0.0])
+                .with_layer(LayerBox::default()),
+            None,
+        ));
+
+        let mut ink = 0;
+        let mut paper = 0;
+        for y in 0..n {
+            for x in 0..n {
+                let p = out.get(x, y);
+                if p[2] > 200 {
+                    paper += 1;
+                } else if p[2] < 120 {
+                    ink += 1;
+                }
+            }
+        }
+        assert!(ink > 100, "some dots are inked, got {ink}");
+        assert!(paper > 1000, "and the gaps are paper, got {paper}");
+    }
+
+    /// A checkerboard alternates; with `amount` squares across there are both
+    /// colours in equal measure.
+    #[test]
+    fn checker_alternates_squares() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [128, 128, 128, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::Checker,
+            ColorParams::new([8.0, 1.0, 0.0, 0.0])
+                .with_b([0.0, n as f32, n as f32, 0.0])
+                .with_color([1.0, 0.0, 0.0, 0.0]),
+            None,
+        ));
+
+        // One cell apart: `amount` is the square's edge in pixels, so 16px
+        // further out is four cells and lands on the same colour again.
+        let a = out.get(8, 8);
+        let b = out.get(16, 8);
+        // The second colour is white, and both squares are opaque, so the
+        // channel that tells them apart is green or blue, not red.
+        let differs = (0..3).any(|k| (a[k] as i32 - b[k] as i32).abs() > 40);
+        assert!(differs, "neighbouring squares must differ: {a:?} vs {b:?}");
     }
 
     /// A spin blur with no sweep is the identity; otherwise the frame turns into

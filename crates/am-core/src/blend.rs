@@ -22,6 +22,9 @@ pub enum Blend {
     Lightercolor,
     Overlay,
     Softlight,
+    /// `softoverlay`: a gentler overlay than the hard one, in the catalogue under
+    /// its own name.
+    Softoverlay,
     Hardlight,
     Vividlight,
     Linearlight,
@@ -54,6 +57,10 @@ impl Blend {
             "lightercolor" | "lighter_color" => Blend::Lightercolor,
             "overlay" => Blend::Overlay,
             "softlight" | "soft_light" => Blend::Softlight,
+            "softoverlay" | "soft_overlay" => Blend::Softoverlay,
+            // The catalogue's `colormultiply` is plain multiply; the name only
+            // exists to sit next to `color` (which is the HSL one).
+            "colormultiply" | "color_multiply" => Blend::Multiply,
             "hardlight" | "hard_light" => Blend::Hardlight,
             "vividlight" | "vivid_light" => Blend::Vividlight,
             "linearlight" | "linear_light" => Blend::Linearlight,
@@ -186,6 +193,12 @@ pub fn blend(mode: Blend, backdrop: [f32; 3], source: [f32; 3]) -> [f32; 3] {
             Lineardodge => b + s,
             Overlay => hard_light_channel(s, b),
             Hardlight => hard_light_channel(b, s),
+            Softoverlay => {
+                // Push away from the backdrop's own value in proportion to how
+                // far the source is from neutral: no clamping needed, the
+                // product b(1-b) keeps it inside the range.
+                b + (2.0 * s - 1.0) * b * (1.0 - b)
+            }
             Softlight => {
                 if s <= 0.5 {
                     b - (1.0 - 2.0 * s) * b * (1.0 - b)
@@ -232,6 +245,60 @@ pub fn blend(mode: Blend, backdrop: [f32; 3], source: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every name the catalogue ships has to resolve to a real mode: silently
+    /// falling back to Normal is how `softoverlay` went missing.
+    #[test]
+    fn every_catalogue_blend_name_resolves() {
+        for name in [
+            "colorburn",
+            "colordodge",
+            "colormultiply",
+            "color",
+            "darken",
+            "darkercolor",
+            "diff",
+            "divide",
+            "exclusion",
+            "hardlight",
+            "hue",
+            "lighten",
+            "lightercolor",
+            "linearburn",
+            "lineardodge",
+            "linearlight",
+            "luminance",
+            "overlay",
+            "pinlight",
+            "saturation",
+            "softlight",
+            "softoverlay",
+            "subtract",
+            "vividlight",
+        ] {
+            assert_ne!(
+                Blend::from_attr(name),
+                Blend::Normal,
+                "{name} should not fall back to Normal"
+            );
+        }
+        assert_eq!(Blend::from_attr("colormultiply"), Blend::Multiply);
+    }
+
+    /// Soft overlay leaves a neutral source alone and pushes away from it in
+    /// proportion to how far the source is from neutral.
+    #[test]
+    fn soft_overlay_moves_by_the_sources_distance_from_neutral() {
+        let mid = [0.5, 0.5, 0.5];
+        assert_eq!(blend(Blend::Softoverlay, mid, mid), mid);
+        let pushed = blend(Blend::Softoverlay, mid, [1.0, 1.0, 1.0]);
+        assert!(
+            pushed[0] > mid[0],
+            "a white source lightens, got {pushed:?}"
+        );
+        let pulled = blend(Blend::Softoverlay, mid, [0.0, 0.0, 0.0]);
+        assert!(pulled[0] < mid[0], "a black source darkens, got {pulled:?}");
+    }
 
     #[test]
     fn normal_is_the_source() {

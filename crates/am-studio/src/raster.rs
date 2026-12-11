@@ -977,6 +977,80 @@ fn pixel_effects(
                     angle: float("angle", 0.0),
                     mirror: float("mirror", 0.0) > 0.5,
                 },
+                EffectKind::Glow => {
+                    let tint = effect
+                        .prop("color")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(1.0, 1.0, 1.0, 1.0));
+                    PixelEffect::Glow {
+                        radius: float("radius", 100.0),
+                        alpha: float("alpha", 0.75),
+                        hardness: float("hardness", 0.5),
+                        tint: [tint.r, tint.g, tint.b],
+                        pixels,
+                    }
+                }
+                EffectKind::DropShadow => {
+                    let tint = effect
+                        .prop("color")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(0.0, 0.0, 0.0, 1.0));
+                    PixelEffect::DropShadow {
+                        sigma: float("sigma", 1.0),
+                        offset: [float("sdx", 5.0), float("sdy", 5.0)],
+                        alpha: float("alpha", 1.0),
+                        tint: [tint.r, tint.g, tint.b],
+                        pixels,
+                    }
+                }
+                EffectKind::LongShadow => {
+                    let tint = effect
+                        .prop("color")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(0.0, 0.0, 0.0, 1.0));
+                    PixelEffect::LongShadow {
+                        length: float("size", 0.15),
+                        angle: float("angle", 45.0),
+                        alpha: float("alpha", 0.1),
+                        fade: float("fade", 0.0),
+                        solidity: float("solidity", 1.0),
+                        tint: [tint.r, tint.g, tint.b],
+                        pixels,
+                    }
+                }
+                EffectKind::Dots => {
+                    let ink = effect
+                        .prop("color")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(1.0, 1.0, 1.0, 1.0));
+                    let paper = effect
+                        .prop("color2")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(0.0, 0.0, 0.0, 1.0));
+                    PixelEffect::Dots {
+                        scale: float("scale", 16.0),
+                        radius: float("radius", 0.2),
+                        feather: float("feather", 0.1),
+                        density: float("density", 2.0),
+                        ink: [ink.r, ink.g, ink.b],
+                        paper: [paper.r, paper.g, paper.b],
+                    }
+                }
+                EffectKind::Checker => {
+                    let color = effect
+                        .prop("color")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(0.18, 0.12, 0.96, 1.0));
+                    PixelEffect::Checker {
+                        amount: float("amount", 10.0),
+                        stretch: float("stretch", 1.0),
+                        smoothing: float("smoothing", 0.01),
+                        angle: float("angle", 0.0),
+                        color: [color.r, color.g, color.b],
+                        punchout: float("punchout", 0.0) > 0.5,
+                        pixels,
+                    }
+                }
                 EffectKind::SpinBlur => {
                     let c = effect
                         .prop("centerPoint")
