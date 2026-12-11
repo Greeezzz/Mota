@@ -290,6 +290,14 @@ pub enum EffectKind {
     BlockNoise,
     /// `grunge`: grain and burn.
     Grunge,
+    /// `lightglow`: the bright parts blurred and added back.
+    LightGlow,
+    /// `edgeglow`, `findedges-edgeglow`: the edges painted.
+    EdgeGlow,
+    /// `roughenedges`: the boundary pushed about by noise.
+    RoughenEdges,
+    /// `mattefringe`: a band grown around the matte.
+    MatteFringe,
     /// `cube`, `ellipsoid`, `torus`…: a solid the layer is mapped onto.
     Shape3D,
     /// Recognised id, but no renderer yet. The layer is drawn unaltered so the
@@ -499,6 +507,12 @@ pub fn classify(effect_id: &str) -> EffectKind {
             EffectKind::BlockNoise
         }
         "com.alightcreative.effects.grunge" => EffectKind::Grunge,
+        "com.alightcreative.effects.lightglow" => EffectKind::LightGlow,
+        "com.alightcreative.effects.edgeglow" | "com.alightcreative.effects.findedges-edgeglow" => {
+            EffectKind::EdgeGlow
+        }
+        "com.alightcreative.effects.roughenedges" => EffectKind::RoughenEdges,
+        "com.alightcreative.effects.mattefringe" => EffectKind::MatteFringe,
         // The whole solid family shares one pass: the shape is a number in the
         // uniform, not a different shader.
         "com.alightcreative.effects.cube"
@@ -1154,6 +1168,41 @@ pub enum PixelEffect {
         seed: f32,
         tint: [f32; 3],
     },
+    /// `strength`, `intensity`, `threshold`, `alpha`, `tint`.
+    LightGlow {
+        strength: f32,
+        intensity: f32,
+        threshold: f32,
+        alpha: f32,
+        tint: [f32; 3],
+    },
+    /// `smoothing`, `threshold`, `invert`, `strength`, `spread`,
+    /// `brightness`, `tint`, and the pixel size the edge is measured over.
+    EdgeGlow {
+        smoothing: f32,
+        threshold: f32,
+        invert: bool,
+        strength: f32,
+        spread: f32,
+        brightness: f32,
+        tint: [f32; 3],
+        pixel: f32,
+    },
+    /// `strength`, `scale`, `evolution`, `canvas width`.
+    RoughenEdges {
+        strength: f32,
+        scale: f32,
+        evolution: [f32; 2],
+        canvas: f32,
+    },
+    /// `thickness`, `feather`, `alpha`, `colour`, `canvas width`.
+    MatteFringe {
+        thickness: f32,
+        feather: f32,
+        alpha: f32,
+        color: [f32; 3],
+        canvas: f32,
+    },
     /// `shape` is the index the shader's distance field switches on; the rest
     /// is where it sits, how big it is, and how the layer wraps it.
     Shape3D {
@@ -1598,6 +1647,69 @@ pub fn apply_one(
                 .with_b([paper[0], paper[1], paper[2], 0.0])
                 .with_color([ink[0], ink[1], ink[2], 0.0])
                 .with_layer(layer),
+            comp,
+        ),
+        PixelEffect::LightGlow {
+            strength,
+            intensity,
+            threshold,
+            alpha,
+            tint,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::LightGlow,
+            ColorParams::new([strength, intensity, threshold, 0.0])
+                .with_b([alpha, 0.0, 0.0, 0.0])
+                .with_color([tint[0], tint[1], tint[2], 0.0]),
+            comp,
+        ),
+        PixelEffect::EdgeGlow {
+            smoothing,
+            threshold,
+            invert,
+            strength,
+            spread,
+            brightness,
+            tint,
+            pixel,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::EdgeGlow,
+            ColorParams::new([smoothing, threshold, 0.0, pixel])
+                .with_b([if invert { 1.0 } else { 0.0 }, strength, spread, 0.0])
+                .with_c([brightness, 0.0, 0.0, 0.0])
+                .with_color([tint[0], tint[1], tint[2], 0.0]),
+            comp,
+        ),
+        PixelEffect::RoughenEdges {
+            strength,
+            scale,
+            evolution,
+            canvas,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::RoughenEdges,
+            ColorParams::new([0.0, 0.0, strength, scale])
+                .with_b([canvas, 0.0, 0.0, 0.0])
+                .with_c([evolution[0], evolution[1], 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::MatteFringe {
+            thickness,
+            feather,
+            alpha,
+            color,
+            canvas,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::MatteFringe,
+            ColorParams::new([thickness, feather, 0.0, 0.0])
+                .with_b([canvas, 0.0, alpha, 0.0])
+                .with_color([color[0], color[1], color[2], 0.0]),
             comp,
         ),
         PixelEffect::HexArray {

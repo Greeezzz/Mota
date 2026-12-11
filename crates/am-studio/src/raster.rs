@@ -1167,6 +1167,57 @@ fn pixel_effects(
                     mirror: float("mirror", 0.0) > 0.5,
                 },
                 EffectKind::TextSpacing | EffectKind::TextProgress => return None,
+                EffectKind::LightGlow => {
+                    let tint = effect
+                        .prop("color")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(1.0, 0.33, 0.4, 1.0));
+                    PixelEffect::LightGlow {
+                        strength: float("strength", 0.25),
+                        intensity: float("intensity", 1.0),
+                        threshold: float("threshold", 0.7),
+                        alpha: float("alpha", 0.75),
+                        tint: [tint.r, tint.g, tint.b],
+                    }
+                }
+                EffectKind::EdgeGlow => {
+                    let tint = effect
+                        .prop("fillColor")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(0.0, 0.53, 1.0, 1.0));
+                    PixelEffect::EdgeGlow {
+                        smoothing: float("smoothing", 5.0),
+                        threshold: float("threshold", 0.7),
+                        invert: float("invert", 0.0) > 0.5,
+                        strength: float("strength", 0.1),
+                        spread: float("spread", 1.5),
+                        brightness: float("brightness", 0.0) + float("gamma", 1.0),
+                        tint: [tint.r, tint.g, tint.b],
+                        pixel: 1.0 / pixels[0].max(1.0),
+                    }
+                }
+                EffectKind::RoughenEdges => {
+                    let offs = float("offs", 0.0) + float("evolution", 0.0);
+                    PixelEffect::RoughenEdges {
+                        strength: float("strength", 0.2),
+                        scale: float("scale", 1.0),
+                        evolution: [offs, seconds as f32 * 0.5 + float("seed", 0.0)],
+                        canvas: pixels[0].max(1.0),
+                    }
+                }
+                EffectKind::MatteFringe => {
+                    let colour = effect
+                        .prop("excludeColor1")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(0.87, 0.47, 0.33, 1.0));
+                    PixelEffect::MatteFringe {
+                        thickness: float("thickness", 5.0),
+                        feather: float("feather", 0.5),
+                        alpha: float("feather", 0.5).max(0.2),
+                        color: [colour.r, colour.g, colour.b],
+                        canvas: pixels[0].max(1.0),
+                    }
+                }
                 EffectKind::HexArray => {
                     let colour = |name: &str, d: Color| {
                         effect.prop(name).map(|p| p.as_color_at(t)).unwrap_or(d)

@@ -248,6 +248,19 @@ pub enum ColorKind {
     /// `grunge`: grain and burn from two procedural layers. `a`: strength,
     /// grain, scale, burn; `b`: seed, 0, 0, 0; `color.rgb`: the tint.
     Grunge,
+    /// `lightglow`: the bright parts blurred and added back. `a`: strength,
+    /// intensity, threshold, 0; `b`: alpha, 0, 0, 0; `color.rgb`: the tint.
+    LightGlow,
+    /// `edgeglow`: the edges found by the Sobel, painted. `a`: smoothing,
+    /// threshold, 0, 0; `b`: invert, strength, spread, 0; `c.x`: brightness;
+    /// `color.rgb`: the tint.
+    EdgeGlow,
+    /// `roughenedges`: the boundary pushed about by noise. `a`: 0, 0,
+    /// strength, scale; `c`: evolution xy.
+    RoughenEdges,
+    /// `mattefringe`: a band grown around the matte. `a`: thickness, feather,
+    /// 0, 0; `b.z`: alpha; `color.rgb`: the band's colour.
+    MatteFringe,
     /// A solid the layer is mapped onto. `a`: shape, rotation xyz in degrees;
     /// `b`: size xyz, camera distance; `c`: centre xyz, texture repeat x;
     /// `d`: repeat y, twirl, light intensity, ambient; `e`: light xy in points,
@@ -307,6 +320,10 @@ impl ColorKind {
             ColorKind::HexWarp => 97,
             ColorKind::BlockNoise => 98,
             ColorKind::Grunge => 99,
+            ColorKind::LightGlow => 100,
+            ColorKind::EdgeGlow => 102,
+            ColorKind::RoughenEdges => 103,
+            ColorKind::MatteFringe => 104,
             ColorKind::Threshold => 15,
             ColorKind::Sharpen => 16,
             ColorKind::Kaleidoscope => 17,
@@ -606,6 +623,22 @@ fn edge_lum(uv: vec2<f32>) -> f32 {
 /// Solves `d = ex*s + ey*t` for the half-extents, so it is exact for a rotated
 /// (or mirrored, or non-uniformly scaled) layer: the box is the layer's own,
 /// carried through its transform, not an axis-aligned stand-in.
+/// Brightness at a uv, in straight alpha: the luma of a soft pixel is the
+/// luma of what it shows, not of its premultiplied fade.
+fn luma_uv(uv: vec2<f32>) -> f32 {
+    let s = textureSampleLevel(t_input, samp, uv, 0.0);
+    return dot(s.rgb / max(s.a, 1.0e-4), vec3<f32>(0.299, 0.587, 0.114));
+}
+
+/// How fast the picture changes here: the sum of the two central differences.
+/// A flat area is zero however bright it is, which is what an edge filter has to
+/// mean — `edge_lum` alone is just the brightness.
+fn edge_at(uv: vec2<f32>, e: vec2<f32>) -> f32 {
+    let dx = abs(luma_uv(uv + vec2<f32>(e.x, 0.0)) - luma_uv(uv - vec2<f32>(e.x, 0.0)));
+    let dy = abs(luma_uv(uv + vec2<f32>(0.0, e.y)) - luma_uv(uv - vec2<f32>(0.0, e.y)));
+    return dx + dy;
+}
+
 fn layer_norm(uv: vec2<f32>) -> vec2<f32> {
     let d = uv - u.layer_center;
     let det = u.layer_ex.x * u.layer_ey.y - u.layer_ex.y * u.layer_ey.x;
@@ -1060,6 +1093,90 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     let mid = textureSampleLevel(t_input, samp, v.uv, 0.0);
 
     switch u.kind {
+        case 100u: {                                                     // lightglow
+            // A bloom: the parts above the threshold, blurred and laid back on
+            // top additively. The blur is a disc of taps, which is what the
+            // original gets from its two-pass buffer at this size.
+            let radius = max(u.a.x, 0.001) * 0.3;
+            let threshold = clamp(u.a.z, 0.0, 1.0);
+            var glow = vec3<f32>(0.0);
+            var weight = 0.0;
+            for (var i = 0; i < 16; i = i + 1) {
+                let k = f32(i) / 16.0;
+                let a = k * 6.2831853 * 3.0;
+                let d = vec2<f32>(cos(a), sin(a)) * radius * (0.25 + 0.75 * fract(k * 5.0 + 0.1));
+                let s = textureSampleLevel(t_input, samp, v.uv + d, 0.0);
+                let luma = dot(s.rgb / max(s.a, 1.0e-4), vec3<f32>(0.299, 0.587, 0.114));
+                let lit = smoothstep(threshold, min(threshold + 0.25, 1.0), luma) * s.a;
+                glow = glow + s.rgb * lit;
+                weight = weight + lit;
+            }
+            let bloom = glow / max(weight, 1.0e-4) * max(u.a.y, 0.0);
+            let lit = bloom * u.color.rgb * clamp(u.b.x, 0.0, 4.0);
+            let rgb = mid.rgb + lit;
+            let cover = clamp(mid.a + dot(lit, vec3<f32>(0.333)), 0.0, 1.0);
+            return vec4<f32>(rgb, cover);
+        }
+        case 102u: {                                                     // edgeglow
+            let px = vec2<f32>(max(u.a.w, 1.0e-4));
+            let e = edge_at(v.uv, px);
+            // `smoothing` widens the band an edge has to clear; `spread` grows
+            // the halo by sampling the edge at a distance as well.
+            let band = clamp(u.a.x * 0.01, 0.0, 0.5);
+            var edge = smoothstep(clamp(u.a.y, 0.0, 1.0) - band, clamp(u.a.y, 0.0, 1.0) + band, e);
+            if (u.b.x > 0.5) {
+                edge = 1.0 - edge;
+            }
+            let spread = max(u.b.z, 0.0) * 0.005;
+            var halo = 0.0;
+            for (var i = 0; i < 8; i = i + 1) {
+                let a = f32(i) / 8.0 * 6.2831853;
+                let d = vec2<f32>(cos(a), sin(a)) * spread;
+                halo = halo + edge_at(v.uv + d, px);
+            }
+            halo = halo / 8.0;
+            let lit = edge * max(u.b.y, 0.0) + clamp(halo - u.a.y, 0.0, 1.0) * spread * 40.0;
+            let add = u.color.rgb * clamp(lit, 0.0, 1.0) * max(u.c.x, 0.0);
+            let rgb = mid.rgb + add * (1.0 - mid.a * 0.5);
+            return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(mid.a + dot(add, vec3<f32>(0.333)), 0.0, 1.0));
+        }
+        case 103u: {                                                     // roughenedges
+            // The edge is what gets pushed: the noise is scaled by how close the
+            // pixel is to the matte boundary, so the middle stays still.
+            // A tap a pixel and a half out, so a boundary one pixel wide still
+            // registers; the caller passes the canvas width.
+            let eps = vec2<f32>(1.5 / max(u.b.x, 1.0));
+            // The edge is where the picture changes, not where its alpha does:
+            // a fully opaque layer still has a boundary to roughen.
+            let edge = clamp(edge_at(v.uv, eps) * 2.0, 0.0, 1.0);
+            let scale = max(u.a.w, 0.001) * 8.0;
+            let p = v.uv * scale + vec2<f32>(u.c.x + u.c.y);
+            let nx = fbm2(p, 4) - 0.5;
+            let ny = fbm2(p + vec2<f32>(5.1, 2.7), 4) - 0.5;
+            let push = vec2<f32>(nx, ny) * max(u.a.z, 0.0) * clamp(edge * 2.0, 0.0, 1.0) * 0.2;
+            return textureSampleLevel(t_input, samp, clamp(v.uv + push, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+        }
+        case 104u: {                                                     // mattefringe
+            // Grow the matte by `thickness`, then paint the band that a feather
+            // of `feather` leaves partly covered.
+            // Thickness and feather are in points; the caller passes the canvas
+            // so a band keeps its width at any resolution.
+            let point = 1.0 / max(u.b.x, 1.0);
+            let radius = max(u.a.x, 0.0) * point;
+            let feather = max(u.a.y, 0.0) * point;
+            var near = 0.0;
+            for (var i = 0; i < 12; i = i + 1) {
+                let a = f32(i) / 12.0 * 6.2831853;
+                let d = vec2<f32>(cos(a), sin(a)) * (radius + feather);
+                near = max(near, textureSampleLevel(t_input, samp, v.uv + d, 0.0).a);
+            }
+            let grown = max(clamp(mid.a, 0.0, 1.0), near);
+            let band = clamp(grown - mid.a, 0.0, 1.0);
+            let edge = smoothstep(0.0, 1.0, band) * clamp(u.b.z, 0.0, 1.0);
+            let rgb = mix(mid.rgb, u.color.rgb, edge);
+            return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(mid.a + band * 0.5, 0.0, 1.0));
+        }
+
         case 96u: {                                                      // hexarray
             let size = max(u.a.x, 0.5);
             var c = v.uv * u.b.y * size;
@@ -3317,6 +3434,136 @@ mod tests {
             ring
         );
         assert_eq!(out.get(4, 4)[3], 0, "far away stays empty");
+    }
+
+    /// The light glow spreads a bright spot outwards and leaves the dark field
+    /// alone.
+    #[test]
+    fn lightglow_spreads_the_bright_part() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let lit = (28..36).contains(&x) && (28..36).contains(&y);
+                src.set(
+                    x,
+                    y,
+                    [
+                        if lit { 255 } else { 0 },
+                        if lit { 255 } else { 0 },
+                        0,
+                        if lit { 255 } else { 0 },
+                    ],
+                );
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::LightGlow,
+            ColorParams::new([0.6, 1.0, 0.4, 0.0])
+                .with_b([1.0, 0.0, 0.0, 0.0])
+                .with_color([1.0, 1.0, 1.0, 0.0]),
+            None,
+        ));
+        // Six pixels out from the block the glow has to be visible, and further
+        // out still than the block's own reach it has to have died off.
+        let near = out.get(32, 44)[3];
+        let far = out.get(32, 62)[3];
+        assert!(near > 8, "the glow spreads, got {near}");
+        assert!(far <= near, "and fades with distance: {far} against {near}");
+    }
+
+    /// An edge glow lights the boundary and nothing inside a flat area.
+    #[test]
+    fn edgeglow_lights_only_the_edges() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let lit = x > 30;
+                let v = if lit { 255 } else { 0 };
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::EdgeGlow,
+            // `a.w` is one pixel, which is the scale the edge is measured over.
+            ColorParams::new([5.0, 0.25, 0.0, 1.0 / n as f32])
+                .with_b([0.0, 1.0, 1.5, 0.0])
+                .with_c([1.0, 0.0, 0.0, 0.0])
+                .with_color([0.0, 0.6, 1.0, 0.0]),
+            None,
+        ));
+        assert_ne!(out.get(30, 32), src.get(30, 32), "the seam is lit");
+        assert_eq!(out.get(4, 32), src.get(4, 32), "the flat interior is not");
+    }
+
+    /// Roughening moves the boundary and leaves the flat interior exactly as it
+    /// was, which is what "the edges" in its name has to mean.
+    #[test]
+    fn roughen_edges_move_the_boundary_only() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = if x > 30 { 255 } else { 0 };
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::RoughenEdges,
+            ColorParams::new([0.0, 0.0, 1.0, 1.0])
+                .with_b([n as f32, 0.0, 0.0, 0.0])
+                .with_c([0.0, 0.0, 0.0, 0.0]),
+            None,
+        ));
+        assert_eq!(out.get(8, 32), src.get(8, 32), "the interior is untouched");
+        let moved = (0..n)
+            .flat_map(|y| (28..35u32).map(move |x| (x, y)))
+            .filter(|&(x, y)| out.get(x, y) != src.get(x, y))
+            .count();
+        assert!(moved > 40, "the boundary is ragged, got {moved} pixels");
+    }
+
+    /// A matte fringe paints a band just outside the matte.
+    #[test]
+    fn matte_fringe_adds_a_band_outside() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let inside = (24..40).contains(&x) && (24..40).contains(&y);
+                src.set(x, y, [255, 255, 255, if inside { 255 } else { 0 }]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |thickness: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::MatteFringe,
+                ColorParams::new([thickness, 2.0, 0.0, 0.0])
+                    .with_b([n as f32, 0.0, 1.0, 0.0])
+                    .with_color([1.0, 0.0, 0.0, 0.0]),
+                None,
+            ))
+        };
+        assert_eq!(at(0.0).get(20, 32)[3], 0, "no thickness, no band");
+        let band = at(8.0).get(20, 32);
+        assert!(band[3] > 40, "the band appears outside, got {band:?}");
+        assert!(band[0] > band[2], "and takes the colour, got {band:?}");
     }
 
     /// The honeycomb fills its cells with more than one colour and draws its
