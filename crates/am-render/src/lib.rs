@@ -310,6 +310,20 @@ pub enum EffectKind {
     MagnifyBg,
     /// `radialshadow2`: a shadow falling away from a light.
     RadialShadow,
+    /// `channelmap`, `channelmaphsv`: which channel feeds which output.
+    ChannelMap,
+    /// The hsv spelling of the same thing: hue, saturation, value.
+    HsvChannelMap,
+    /// `lumastamper`: a colour stamped by luminance.
+    LumaStamper,
+    /// `rgb-mixer`: a channel matrix.
+    RgbMixer,
+    /// `spectralmap`: three anchors round the hue wheel.
+    SpectralMap,
+    /// `chromakey-adv`: several keys at once.
+    ChromaKeyAdv,
+    /// `fillbehind`: the layer's holes filled from the composite.
+    FillBehind,
     /// `cube`, `ellipsoid`, `torus`…: a solid the layer is mapped onto.
     Shape3D,
     /// Recognised id, but no renderer yet. The layer is drawn unaltered so the
@@ -531,6 +545,13 @@ pub fn classify(effect_id: &str) -> EffectKind {
         "com.alightcreative.effects.chromaticvortexblur" => EffectKind::ChromaticVortex,
         "com.alightcreative.effects.magnifybg" => EffectKind::MagnifyBg,
         "com.alightcreative.effects.radialshadow2" => EffectKind::RadialShadow,
+        "com.alightcreative.effects.channelmap" => EffectKind::ChannelMap,
+        "com.alightcreative.effects.channelmaphsv" => EffectKind::HsvChannelMap,
+        "com.alightcreative.effects.lumastamper" => EffectKind::LumaStamper,
+        "com.alightcreative.effects.rgb-mixer" => EffectKind::RgbMixer,
+        "com.alightcreative.spectralmap" => EffectKind::SpectralMap,
+        "com.alightcreative.effects.chromakey-adv" => EffectKind::ChromaKeyAdv,
+        "com.alightcreative.effects.fillbehind" => EffectKind::FillBehind,
         // The whole solid family shares one pass: the shape is a number in the
         // uniform, not a different shader.
         "com.alightcreative.effects.cube"
@@ -1264,6 +1285,59 @@ pub enum PixelEffect {
         light: [f32; 2],
         color: [f32; 3],
     },
+    /// `red`, `green`, `blue`, `alpha` selectors.
+    ChannelMap {
+        red: f32,
+        green: f32,
+        blue: f32,
+        alpha: f32,
+    },
+    /// The same slots, read off the hsv conversion.
+    HsvChannelMap {
+        hue: f32,
+        sat: f32,
+        val: f32,
+        alpha: f32,
+    },
+    /// `clip_low`, `clip_high`, `gamma`, `invert`, `colour`.
+    LumaStamper {
+        clip_low: f32,
+        clip_high: f32,
+        gamma: f32,
+        invert: bool,
+        color: [f32; 3],
+    },
+    /// `offset`, `gamma`, and the three rows of the matrix.
+    RgbMixer {
+        offset: f32,
+        gamma: f32,
+        rows: [[f32; 3]; 3],
+    },
+    /// `phase`, `repeat`, `alpha`, `squeeze`, `reverse`, three anchors.
+    SpectralMap {
+        phase: f32,
+        repeat: f32,
+        alpha: f32,
+        squeeze: f32,
+        reverse: bool,
+        colors: [[f32; 3]; 3],
+    },
+    /// `keys` (rgb, on), `thresholds`, `show_mask`.
+    ChromaKeyAdv {
+        keys: [[f32; 3]; 3],
+        active: [bool; 3],
+        thresholds: [f32; 3],
+        show_mask: bool,
+    },
+    /// `strength`, `feather`, `alpha`, `brightness`, `tint`, `tint_colour`.
+    FillBehind {
+        strength: f32,
+        feather: f32,
+        alpha: f32,
+        brightness: f32,
+        tint: f32,
+        tint_color: [f32; 3],
+    },
     /// `shape` is the index the shader's distance field switches on; the rest
     /// is where it sits, how big it is, and how the layer wraps it.
     Shape3D {
@@ -1708,6 +1782,119 @@ pub fn apply_one(
                 .with_b([paper[0], paper[1], paper[2], 0.0])
                 .with_color([ink[0], ink[1], ink[2], 0.0])
                 .with_layer(layer),
+            comp,
+        ),
+        PixelEffect::ChannelMap {
+            red,
+            green,
+            blue,
+            alpha,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::ChannelMap,
+            ColorParams::new([red, green, blue, alpha]),
+            comp,
+        ),
+        PixelEffect::HsvChannelMap {
+            hue,
+            sat,
+            val,
+            alpha,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::ChannelMap,
+            ColorParams::new([hue, sat, val, alpha]).with_b([1.0, 0.0, 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::LumaStamper {
+            clip_low,
+            clip_high,
+            gamma,
+            invert,
+            color,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::LumaStamper,
+            ColorParams::new([clip_low, clip_high, gamma, 0.0])
+                .with_b([if invert { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0])
+                .with_color([color[0], color[1], color[2], 0.0]),
+            comp,
+        ),
+        PixelEffect::RgbMixer {
+            offset,
+            gamma,
+            rows,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::RgbMixer,
+            ColorParams::new([offset, gamma, 0.0, 0.0])
+                .with_color([rows[0][0], rows[0][1], rows[0][2], 0.0])
+                .with_c([rows[1][0], rows[1][1], rows[1][2], 0.0])
+                .with_d([rows[2][0], rows[2][1], rows[2][2], 0.0]),
+            comp,
+        ),
+        PixelEffect::SpectralMap {
+            phase,
+            repeat,
+            alpha,
+            squeeze,
+            reverse,
+            colors,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::SpectralMap,
+            ColorParams::new([phase, repeat, alpha, squeeze])
+                .with_b([if reverse { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0])
+                .with_color([colors[0][0], colors[0][1], colors[0][2], 0.0])
+                .with_c([colors[1][0], colors[1][1], colors[1][2], 0.0])
+                .with_d([colors[2][0], colors[2][1], colors[2][2], 0.0]),
+            comp,
+        ),
+        PixelEffect::ChromaKeyAdv {
+            keys,
+            active,
+            thresholds,
+            show_mask,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::ChromaKeyAdv,
+            ColorParams::new([
+                if active[0] { 1.0 } else { 0.0 },
+                if active[1] { 1.0 } else { 0.0 },
+                if active[2] { 1.0 } else { 0.0 },
+                thresholds[0],
+            ])
+            .with_b([
+                thresholds[1],
+                thresholds[2],
+                0.0,
+                if show_mask { 1.0 } else { 0.0 },
+            ])
+            .with_color([keys[0][0], keys[0][1], keys[0][2], 0.0])
+            .with_c([keys[1][0], keys[1][1], keys[1][2], 0.0])
+            .with_d([keys[2][0], keys[2][1], keys[2][2], 0.0]),
+            comp,
+        ),
+        PixelEffect::FillBehind {
+            strength,
+            feather,
+            alpha,
+            brightness,
+            tint,
+            tint_color,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::FillBehind,
+            ColorParams::new([strength, feather, 0.0, alpha])
+                .with_b([brightness, tint, 0.0, 0.0])
+                .with_color([tint_color[0], tint_color[1], tint_color[2], 0.0]),
             comp,
         ),
         PixelEffect::Wipe {

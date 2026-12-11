@@ -279,6 +279,25 @@ pub enum ColorKind {
     /// `radialshadow2`: a shadow falling away from a light.
     /// `a`: size, 0, alpha, softness; `b`: light xy; `color.rgb`: the shadow.
     RadialShadow,
+    /// `channelmap`, `channelmaphsv`: which channel feeds which output.
+    /// `a`: red, green, blue, alpha selectors; `b.x`: interpret as hsv.
+    ChannelMap,
+    /// `lumastamper`: a colour stamped by luminance. `a`: clip low, clip high,
+    /// gamma, 0; `b.x`: invert; `color.rgb`: the stamp.
+    LumaStamper,
+    /// `rgb-mixer`: a channel matrix. `a`: offset, gamma; `color`/`c`/`d`: the
+    /// three rows.
+    RgbMixer,
+    /// `spectralmap`: three anchors round the hue wheel. `a`: phase, repeat,
+    /// alpha, squeeze; `b.x`: reverse; `color`/`c`/`d`: the anchors.
+    SpectralMap,
+    /// `chromakey-adv`: four keys at once. `color`/`c`/`d`: the first three;
+    /// `b.yzw`: the fourth; `a`: which are on, thresholds.
+    ChromaKeyAdv,
+    /// `fillbehind`: the layer's holes filled from the composite.
+    /// `a`: strength, feather, 0, alpha; `b`: brightness, tint;
+    /// `color.rgb`: the tint.
+    FillBehind,
     /// A solid the layer is mapped onto. `a`: shape, rotation xyz in degrees;
     /// `b`: size xyz, camera distance; `c`: centre xyz, texture repeat x;
     /// `d`: repeat y, twirl, light intensity, ambient; `e`: light xy in points,
@@ -348,6 +367,12 @@ impl ColorKind {
             ColorKind::ChromaticVortex => 108,
             ColorKind::MagnifyBg => 109,
             ColorKind::RadialShadow => 110,
+            ColorKind::ChannelMap => 111,
+            ColorKind::LumaStamper => 112,
+            ColorKind::RgbMixer => 113,
+            ColorKind::SpectralMap => 114,
+            ColorKind::ChromaKeyAdv => 115,
+            ColorKind::FillBehind => 116,
             ColorKind::Threshold => 15,
             ColorKind::Sharpen => 16,
             ColorKind::Kaleidoscope => 17,
@@ -937,6 +962,36 @@ fn hex_cell(p: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(cell - r * 0.5, id);
 }
 
+
+/// One channel out of a pixel, by the selector the channel effects write in
+/// their files: 0 red, 1 green, 2 blue, 3 alpha, anything else the luma.
+fn channel_of(c: vec4<f32>, which: f32) -> f32 {
+    let w = u32(clamp(which, 0.0, 9.0));
+    if (w == 0u) {
+        return c.r;
+    }
+    if (w == 1u) {
+        return c.g;
+    }
+    if (w == 2u) {
+        return c.b;
+    }
+    if (w == 3u) {
+        return c.a;
+    }
+    return dot(c.rgb / max(c.a, 1.0e-4), vec3<f32>(0.299, 0.587, 0.114));
+}
+
+/// How far a colour is from a key, ignoring brightness unless `luma` says
+/// otherwise: the same green at two exposures is still the same green.
+fn key_distance(c: vec3<f32>, key: vec3<f32>, luma: f32) -> f32 {
+    let a = c / max(max(c.r, max(c.g, c.b)), 1.0e-4);
+    let b = key / max(max(key.r, max(key.g, key.b)), 1.0e-4);
+    let chroma = length(a - b);
+    let bright = abs(dot(c, vec3<f32>(0.299, 0.587, 0.114)) - dot(key, vec3<f32>(0.299, 0.587, 0.114)));
+    return mix(chroma, bright, clamp(luma, 0.0, 1.0));
+}
+
 fn sd_box2(p: vec2<f32>, h: vec2<f32>) -> f32 {
     let q = abs(p) - h;
     return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0);
@@ -1117,6 +1172,115 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     let mid = textureSampleLevel(t_input, samp, v.uv, 0.0);
 
     switch u.kind {
+        case 111u: {                                                     // channelmap
+            let s = mid;
+            var out = vec4<f32>(
+                channel_of(s, u.a.x),
+                channel_of(s, u.a.y),
+                channel_of(s, u.a.z),
+                channel_of(s, u.a.w),
+            );
+            if (u.b.x > 0.5) {
+                // The hsv variant maps the other way round: hue, saturation and
+                // value in the same three slots.
+                let h = rgb2hsv(s.rgb / max(s.a, 1.0e-4));
+                out = vec4<f32>(
+                    channel_of(vec4<f32>(h, s.a), u.a.x),
+                    channel_of(vec4<f32>(h, s.a), u.a.y),
+                    channel_of(vec4<f32>(h, s.a), u.a.z),
+                    channel_of(s, u.a.w),
+                );
+            }
+            return vec4<f32>(out.rgb * out.a, out.a);
+        }
+        case 112u: {                                                     // lumastamper
+            let srgb = mid.rgb / max(mid.a, 1.0e-4);
+            var luma = dot(srgb, vec3<f32>(0.299, 0.587, 0.114));
+            let low = clamp(u.a.x, 0.0, 1.0);
+            let high = clamp(u.a.y, 0.0, 1.0);
+            // Clip the ends of the range, then bend the middle with `gamma`.
+            luma = clamp((luma - low) / max(high - low, 1.0e-4), 0.0, 1.0);
+            luma = pow(luma, max(u.a.z, 1.0e-3));
+            if (u.b.x > 0.5) {
+                luma = 1.0 - luma;
+            }
+            let alpha = luma * mid.a;
+            return vec4<f32>(u.color.rgb * alpha, alpha);
+        }
+        case 113u: {                                                     // rgbmixer
+            let srgb = mid.rgb / max(mid.a, 1.0e-4);
+            // The three colours are the weights each output takes from the
+            // input's three channels.
+            var out = vec3<f32>(
+                dot(srgb, u.color.rgb),
+                dot(srgb, u.c.rgb),
+                dot(srgb, u.d.rgb),
+            );
+            out = out + vec3<f32>(u.a.x);
+            out = pow(max(out, vec3<f32>(0.0)), vec3<f32>(1.0 / max(u.a.y, 1.0e-3)));
+            return vec4<f32>(clamp(out, vec3<f32>(0.0), vec3<f32>(1.0)) * mid.a, mid.a);
+        }
+        case 114u: {                                                     // spectralmap
+            let srgb = mid.rgb / max(mid.a, 1.0e-4);
+            var luma = dot(srgb, vec3<f32>(0.299, 0.587, 0.114));
+            luma = mix(luma, 0.5, clamp(u.a.w, 0.0, 1.0));
+            var h = fract(luma * max(u.a.y, 1.0e-3) + u.a.x);
+            if (u.b.x > 0.5) {
+                h = 1.0 - h;
+            }
+            // Three anchors round the wheel, mixed by where the hue falls.
+            let t = h * 3.0;
+            var out = u.color.rgb;
+            if (t < 1.0) {
+                out = mix(u.color.rgb, u.c.rgb, t);
+            } else if (t < 2.0) {
+                out = mix(u.c.rgb, u.d.rgb, t - 1.0);
+            } else {
+                out = mix(u.d.rgb, u.color.rgb, t - 2.0);
+            }
+            let amount = clamp(u.a.z, 0.0, 1.0);
+            out = mix(srgb, out, amount);
+            return vec4<f32>(clamp(out, vec3<f32>(0.0), vec3<f32>(1.0)) * mid.a, mid.a);
+        }
+        case 115u: {                                                     // chromakeyadv
+            let srgb = mid.rgb / max(mid.a, 1.0e-4);
+            // Three keys, each with its own tolerance; the smallest distance
+            // decides, which is what lets several keys work together.
+            let d0 = key_distance(srgb, u.color.rgb, u.b.y);
+            let d1 = key_distance(srgb, u.c.rgb, u.b.z);
+            let d2 = key_distance(srgb, u.d.rgb, u.b.w);
+            var keep = 1.0;
+            if (u.a.x > 0.5) {
+                keep = min(keep, smoothstep(u.a.w, u.a.w + max(u.a.w * 0.5, 0.001), d0));
+            }
+            if (u.a.y > 0.5) {
+                keep = min(keep, smoothstep(u.b.x, u.b.x + max(u.b.x * 0.5, 0.001), d1));
+            }
+            if (u.a.z > 0.5) {
+                let t = u.b.y;
+                keep = min(keep, smoothstep(t, t + max(t * 0.5, 0.001), d2));
+            }
+            let alpha = keep * mid.a;
+            if (u.b.w > 0.5) {
+                // `showMask` paints the key instead of cutting it.
+                return vec4<f32>(vec3<f32>(1.0 - keep), 1.0);
+            }
+            return vec4<f32>(mid.rgb * keep, alpha);
+        }
+        case 116u: {                                                     // fillbehind
+            // The layer's holes are filled with the composite under it: a
+            // backdrop patch that travels with the layer.
+            let under = textureSampleLevel(t_comp, samp, v.uv, 0.0);
+            let feather = max(u.a.y, 1.0e-4);
+            let cover = clamp(1.0 - mid.a / feather, 0.0, 1.0);
+            var fill = under.rgb;
+            fill = fill * (1.0 + u.b.x);
+            fill = mix(fill, u.color.rgb, clamp(u.b.y, 0.0, 1.0));
+            let out = mid.rgb + fill * cover * clamp(u.a.w, 0.0, 1.0);
+            let alpha = clamp(mid.a + under.a * cover, 0.0, 1.0);
+            return vec4<f32>(out, alpha);
+        }
+
         case 105u: {                                                     // wipe
             // A line across the frame decides what stays: `start` and `end` are
             // where it sits, in per cent of the frame, and `angle` turns it.
@@ -3564,6 +3728,179 @@ mod tests {
             ring
         );
         assert_eq!(out.get(4, 4)[3], 0, "far away stays empty");
+    }
+
+    /// A channel map is a wiring job: what goes in on one channel comes out on
+    /// whichever output asks for it.
+    #[test]
+    fn channel_map_rewires_the_channels() {
+        let gpu = gpu();
+        let n = 32;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [200, 100, 50, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |a: [f32; 4]| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::ChannelMap,
+                ColorParams::new(a),
+                None,
+            ))
+        };
+        let straight = at([0.0, 1.0, 2.0, 3.0]);
+        assert_eq!(straight.get(16, 16), src.get(16, 16), "identity, identity");
+
+        let swapped = at([1.0, 0.0, 2.0, 3.0]);
+        assert_eq!(swapped.get(16, 16)[0], 100, "red takes green");
+        assert_eq!(swapped.get(16, 16)[1], 200, "green takes red");
+        assert_eq!(swapped.get(16, 16)[2], 50, "blue stays");
+    }
+
+    /// The luma stamper paints one colour at the brightness of the pixel: dark
+    /// is transparent, bright is the stamp.
+    #[test]
+    fn luma_stamper_paints_by_brightness() {
+        let gpu = gpu();
+        let n = 32;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = if x < n / 2 { 0 } else { 255 };
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::LumaStamper,
+            ColorParams::new([0.0, 1.0, 1.0, 0.0]).with_color([1.0, 0.2, 0.2, 0.0]),
+            None,
+        ));
+        assert_eq!(out.get(4, 16)[3], 0, "black stamps nothing");
+        assert_eq!(out.get(28, 16)[3], 255, "white stamps fully");
+        assert!(
+            out.get(28, 16)[0] > 200 && out.get(28, 16)[2] < 80,
+            "in the stamp colour"
+        );
+    }
+
+    /// The mixer's three rows are a matrix: identity rows keep the picture, and
+    /// a row that reads only red gives a greyscale of the red channel.
+    #[test]
+    fn rgb_mixer_multiplies_the_channels() {
+        let gpu = gpu();
+        let n = 32;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [200, 100, 50, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let red = [1.0, 0.0, 0.0];
+        let mix = |rows: [[f32; 3]; 3]| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::RgbMixer,
+                ColorParams::new([0.0, 1.0, 0.0, 0.0])
+                    .with_color([rows[0][0], rows[0][1], rows[0][2], 0.0])
+                    .with_c([rows[1][0], rows[1][1], rows[1][2], 0.0])
+                    .with_d([rows[2][0], rows[2][1], rows[2][2], 0.0]),
+                None,
+            ))
+        };
+        let identity = mix([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        assert_eq!(identity.get(16, 16), src.get(16, 16), "identity rows");
+
+        let mono = mix([red, red, red]);
+        let p = mono.get(16, 16);
+        assert_eq!(p[0], p[1], "every output takes red");
+        assert_eq!(p[1], p[2]);
+    }
+
+    /// The spectral map walks its three anchors by brightness.
+    #[test]
+    fn spectral_map_walks_the_anchors() {
+        let gpu = gpu();
+        let n = 32;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                // Half brightness, not full: a full one wraps the wheel all the
+                // way back to where it started.
+                let v = if x < n / 2 { 0 } else { 128 };
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::SpectralMap,
+            ColorParams::new([0.0, 1.0, 1.0, 0.0])
+                .with_color([1.0, 0.0, 0.0, 0.0])
+                .with_c([0.0, 1.0, 0.0, 0.0])
+                .with_d([0.0, 0.0, 1.0, 0.0]),
+            None,
+        ));
+        let dark = out.get(4, 16);
+        let light = out.get(28, 16);
+        assert_ne!(dark, light, "different brightness, different anchor");
+        assert!(
+            dark[0] > dark[1],
+            "dark sits at the first anchor, got {dark:?}"
+        );
+    }
+
+    /// The advanced key cuts its colour out and leaves the rest, and its mask
+    /// switch shows the key instead.
+    #[test]
+    fn chromakey_adv_cuts_the_key() {
+        let gpu = gpu();
+        let n = 32;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let green = x < n / 2;
+                src.set(
+                    x,
+                    y,
+                    if green {
+                        [0, 255, 0, 255]
+                    } else {
+                        [200, 40, 40, 255]
+                    },
+                );
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |show_mask: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::ChromaKeyAdv,
+                ColorParams::new([1.0, 0.0, 0.0, 0.35])
+                    .with_b([0.0, 0.0, 0.0, show_mask])
+                    .with_color([0.0, 1.0, 0.0, 0.0]),
+                None,
+            ))
+        };
+        let cut = at(0.0);
+        assert_eq!(cut.get(8, 16)[3], 0, "the green goes");
+        assert_eq!(cut.get(24, 16), src.get(24, 16), "the red stays");
+
+        // The mask is the key itself: white where the colour was cut, black
+        // where the layer stayed.
+        let mask = at(1.0);
+        assert_eq!(mask.get(8, 16)[0], 255, "white where the green was cut");
+        assert_eq!(mask.get(24, 16)[0], 0, "black where the red stayed");
     }
 
     /// A wipe keeps a band of the layer and drops the rest, and reversing it

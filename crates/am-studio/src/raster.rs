@@ -1167,6 +1167,102 @@ fn pixel_effects(
                     mirror: float("mirror", 0.0) > 0.5,
                 },
                 EffectKind::TextSpacing | EffectKind::TextProgress => return None,
+                EffectKind::ChannelMap => PixelEffect::ChannelMap {
+                    red: float("red", 0.0),
+                    green: float("green", 1.0),
+                    blue: float("blue", 2.0),
+                    alpha: float("alpha", 3.0),
+                },
+                EffectKind::HsvChannelMap => PixelEffect::HsvChannelMap {
+                    hue: float("hue", 0.0),
+                    sat: float("sat", 1.0),
+                    val: float("val", 2.0),
+                    alpha: float("alpha", 3.0),
+                },
+                EffectKind::LumaStamper => {
+                    let colour = effect
+                        .prop("color")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(1.0, 0.33, 0.4, 1.0));
+                    PixelEffect::LumaStamper {
+                        clip_low: float("clipLow", 0.0),
+                        clip_high: float("clipHigh", 1.0).max(0.01),
+                        gamma: float("gamma", 1.0),
+                        invert: float("invert", 0.0) > 0.5,
+                        color: [colour.r, colour.g, colour.b],
+                    }
+                }
+                EffectKind::RgbMixer => {
+                    let row = |name: &str, d: Color| {
+                        let c = effect.prop(name).map(|p| p.as_color_at(t)).unwrap_or(d);
+                        [c.r, c.g, c.b]
+                    };
+                    PixelEffect::RgbMixer {
+                        offset: float("offset", 0.0),
+                        gamma: float("gamma", 1.0),
+                        rows: [
+                            row("rmix", Color::rgba(1.0, 0.0, 0.0, 1.0)),
+                            row("gmix", Color::rgba(0.0, 1.0, 0.0, 1.0)),
+                            row("bmix", Color::rgba(0.0, 0.0, 1.0, 1.0)),
+                        ],
+                    }
+                }
+                EffectKind::SpectralMap => {
+                    let colour = |name: &str, d: Color| {
+                        let c = effect.prop(name).map(|p| p.as_color_at(t)).unwrap_or(d);
+                        [c.r, c.g, c.b]
+                    };
+                    PixelEffect::SpectralMap {
+                        phase: float("phase", 0.0),
+                        repeat: float("repeat", 1.0),
+                        alpha: float("alpha", 1.0),
+                        squeeze: float("squeeze", 0.0),
+                        reverse: float("reverse", 0.0) > 0.5,
+                        colors: [
+                            colour("redColor", Color::rgba(1.0, 0.0, 0.0, 1.0)),
+                            colour("greenColor", Color::rgba(0.0, 1.0, 0.0, 1.0)),
+                            colour("blueColor", Color::rgba(0.0, 0.0, 1.0, 1.0)),
+                        ],
+                    }
+                }
+                EffectKind::ChromaKeyAdv => {
+                    let slot = |n: usize| {
+                        let colour = |name: &str| {
+                            effect
+                                .prop(name)
+                                .map(|p| p.as_color_at(t))
+                                .unwrap_or(Color::rgba(0.0, 1.0, 0.0, 1.0))
+                        };
+                        let i = n + 1;
+                        let c = colour(&format!("c{i}color"));
+                        let on = float(&format!("c{i}active"), 0.0) > 0.5;
+                        let t = float(&format!("c{i}threshold"), 0.1);
+                        ([c.r, c.g, c.b], on, t)
+                    };
+                    let (k0, a0, t0) = slot(0);
+                    let (k1, a1, t1) = slot(1);
+                    let (k2, a2, t2) = slot(2);
+                    PixelEffect::ChromaKeyAdv {
+                        keys: [k0, k1, k2],
+                        active: [a0, a1, a2],
+                        thresholds: [t0, t1, t2],
+                        show_mask: float("showMask", 0.0) > 0.5,
+                    }
+                }
+                EffectKind::FillBehind => {
+                    let tint = effect
+                        .prop("tintColor")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(1.0, 0.33, 0.4, 1.0));
+                    PixelEffect::FillBehind {
+                        strength: float("strength", 0.3),
+                        feather: float("feather", 0.05),
+                        alpha: float("alpha", 1.0),
+                        brightness: float("brightness", 0.0),
+                        tint: float("tintStrength", 0.0),
+                        tint_color: [tint.r, tint.g, tint.b],
+                    }
+                }
                 EffectKind::Wipe => PixelEffect::Wipe {
                     start: float("start", 0.0),
                     end: float("end", 100.0),
