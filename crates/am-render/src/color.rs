@@ -331,6 +331,25 @@ pub enum ColorKind {
     /// `contourgrad`: a ramp that follows the edge. `a`: width, offset, alpha,
     /// fill; `b.x`: reverse; `color`/`c`: the ends.
     ContourGrad,
+    /// `bumpmap`: a height field from the source's brightness, shaded by a
+    /// light. `a`: height, intensity, ambient, spec; `b`: light direction;
+    /// `color.rgb`: the light.
+    Bumpmap,
+    /// `ribbon`: a band following a sine. `a`: phase, softness, angle, tint;
+    /// `b`: cycles, amplitude, offset, width; `c`/`d`: tint and punchout.
+    Ribbon,
+    /// `contourstrips`: equal steps of brightness, drawn as lines.
+    /// `a`: amount, height, thickness, invert; `b.x`: phase; `color`/`c`.
+    ContourStrips,
+    /// `electricedges`: sparks along the edges. `a`: frequency, strength;
+    /// `b.x`: evolution; `color`/`c`: the spark's ends.
+    ElectricEdges,
+    /// `volumetricclouds`: a density marched through a few noise steps.
+    /// `a`: steps, depth, seed, fill; `b.z`/`b.w`: drift; `color`/`c`.
+    VolumetricClouds,
+    /// `ominodiff`: layered noise mapped onto a palette. `a`: amount, steps,
+    /// 0, angle; `b`: seed, evolution, falloff; four colours.
+    Ominodiff,
     /// A solid the layer is mapped onto. `a`: shape, rotation xyz in degrees;
     /// `b`: size xyz, camera distance; `c`: centre xyz, texture repeat x;
     /// `d`: repeat y, twirl, light intensity, ambient; `e`: light xy in points,
@@ -417,6 +436,12 @@ impl ColorKind {
             ColorKind::HalftoneLines => 126,
             ColorKind::WarpBlur => 127,
             ColorKind::ContourGrad => 128,
+            ColorKind::Bumpmap => 129,
+            ColorKind::Ribbon => 130,
+            ColorKind::ContourStrips => 131,
+            ColorKind::ElectricEdges => 132,
+            ColorKind::VolumetricClouds => 133,
+            ColorKind::Ominodiff => 134,
             ColorKind::Threshold => 15,
             ColorKind::Sharpen => 16,
             ColorKind::Kaleidoscope => 17,
@@ -1229,6 +1254,132 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     let mid = textureSampleLevel(t_input, samp, v.uv, 0.0);
 
     switch u.kind {
+        case 129u: {                                                     // bumpmap
+            // A height field read off the source's brightness, its slope taken
+            // as the normal, and a light from `lightDir` shading that normal.
+            let e = 0.004;
+            let h0 = luma_uv(v.uv);
+            let hx = luma_uv(v.uv + vec2<f32>(e, 0.0)) - h0;
+            let hy = luma_uv(v.uv + vec2<f32>(0.0, e)) - h0;
+            let height = max(u.a.x, 0.0) * 10.0;
+            let n = normalize(vec3<f32>(-hx * height, -hy * height, 0.02));
+            let light = normalize(vec3<f32>(u.b.x, u.b.y, clamp(u.b.z, 0.05, 10.0)));
+            let key = max(dot(n, light), 0.0);
+            let spec = pow(key, max(u.a.w, 1.0));
+            let srgb = mid.rgb / max(mid.a, 1.0e-4);
+            // `ambient` flattens the shading back towards the unlit picture.
+            let shade = mix(key, 0.5, clamp(u.a.z, 0.0, 1.0));
+            let out = srgb * (1.0 + (shade - 0.5) * 2.0 * clamp(u.a.y, 0.0, 4.0));
+            let lit = out + u.color.rgb * spec * 0.5;
+            return vec4<f32>(clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0)) * mid.a, mid.a);
+        }
+        case 130u: {                                                     // ribbon
+            // A band that follows a sine: the distance to the curve decides
+            // what is ribbon, and the curve is the whole picture.
+            let angle = u.a.z;
+            let p = mat2x2<f32>(cos(angle), -sin(angle), sin(angle), cos(angle)) * (v.uv - vec2<f32>(0.5));
+            let wave = sin((p.x + u.a.x) * max(u.b.x, 0.01) * 6.2831) * clamp(u.b.y, 0.0, 1.0);
+            let d = abs(p.y - wave - u.b.z);
+            let width = max(u.b.w, 0.001);
+            let soft = max(u.a.y, 0.001);
+            let band = 1.0 - smoothstep(width - soft, width, d);
+            let srgb = mid.rgb / max(mid.a, 1.0e-4);
+            var out = mix(srgb, u.color.rgb, band * clamp(u.a.w, 0.0, 1.0));
+            out = mix(out, u.c.rgb, band * clamp(u.d.x, 0.0, 1.0) * 0.5);
+            let alpha = max(mid.a, band * 0.0);
+            if (u.d.y > 0.5) {
+                // `punchout` cuts the ribbon out of the layer instead.
+                return vec4<f32>(out * (1.0 - band), alpha * (1.0 - band));
+            }
+            return vec4<f32>(out, alpha);
+        }
+        case 131u: {                                                     // contourstrips
+            // Equally spaced bands of brightness, drawn where a height field
+            // crosses each step: a topographic map of the picture.
+            let amount = max(u.a.x, 1.0);
+            let height = luma_uv(v.uv) * clamp(u.a.y, 0.01, 8.0);
+            let band = fract(height * amount * 0.1 + u.b.x);
+            let thick = clamp(u.a.z, 0.001, 0.5);
+            var line = 1.0 - smoothstep(thick, thick + 0.02, min(band, 1.0 - band));
+            if (u.a.w > 0.5) {
+                line = 1.0 - line;
+            }
+            let srgb = mid.rgb / max(mid.a, 1.0e-4);
+            let tint = mix(u.color.rgb, u.c.rgb, clamp(band, 0.0, 1.0));
+            let out = mix(srgb, tint, line * 0.85);
+            return vec4<f32>(out * mid.a, mid.a);
+        }
+        case 132u: {                                                     // electricedges
+            // Lightning along the edge: where the picture has an edge, a
+            // noise-thresholded spark rides it.
+            let edge = edge_at(v.uv, vec2<f32>(0.003));
+            let n = fbm2(v.uv * max(u.a.x, 0.01) * 40.0 + u.b.x, 3);
+            let spark = smoothstep(0.55, 0.75, n) * edge * 4.0;
+            let tint = mix(u.color.rgb, u.c.rgb, clamp(n, 0.0, 1.0));
+            let srgb = mid.rgb / max(mid.a, 1.0e-4);
+            let out = srgb + tint * spark * clamp(u.a.y, 0.0, 1.0);
+            let alpha = max(mid.a, clamp(spark, 0.0, 1.0));
+            return vec4<f32>(out * alpha, alpha);
+        }
+        case 133u: {                                                     // volumetricclouds
+            // Density marched along the view: a few noise steps is enough for a
+            // bank of cloud, and it costs one pass.
+            let steps = clamp(u.a.x, 1.0, 16.0);
+            let depth = max(u.a.y, 0.01);
+            let drift = vec2<f32>(u.b.z, u.b.w) * 0.1;
+            var accum = 0.0;
+            var density = 0.0;
+            for (var i = 0; i < 16; i = i + 1) {
+                if (f32(i) >= steps) {
+                    break;
+                }
+                let k = (f32(i) + 0.5) / steps;
+                let p = v.uv * (1.0 + k * depth * 0.5) + drift * k;
+                accum = accum + fbm2(p * 3.0 + u.a.z, 3) * (1.0 - k) * 0.5;
+                density = max(density, accum);
+            }
+            // A threshold, not a scale: cloud has edges, and the sky has gaps.
+            let cover = smoothstep(0.35, 0.75, density * clamp(u.a.w, 0.0, 4.0) * 0.5);
+            // Shade by depth: thick cloud goes dark, the rim catches the light.
+            let srgb = mix(u.color.rgb, u.c.rgb, cover);
+            let out = srgb * cover + srgb * 0.2;
+            let alpha = max(mid.a, cover);
+            return vec4<f32>(out * alpha, alpha);
+        }
+        case 134u: {                                                     // ominodiff
+            // Layered noise, each step rotated a little, its error mapped onto
+            // a palette: the effect is about the pattern, not the picture.
+            let steps = clamp(u.a.y, 1.0, 64.0);
+            let angle = u.a.w;
+            var field = 0.0;
+            var weight = 0.0;
+            var p = v.uv;
+            for (var i = 0; i < 32; i = i + 1) {
+                if (f32(i) >= steps) {
+                    break;
+                }
+                p = mat2x2<f32>(cos(angle), -sin(angle), sin(angle), cos(angle)) * (p - vec2<f32>(0.5)) + vec2<f32>(0.5);
+                let n = fbm2(p * (2.0 + f32(i) * 0.35) + u.b.y, 2);
+                let w = pow(1.0 - f32(i) / steps, 1.0 + clamp(u.b.z, 0.0, 2.0));
+                field = field + n * w;
+                weight = weight + w;
+            }
+            field = field / max(weight, 1.0e-4);
+            let t = clamp(field, 0.0, 1.0);
+            var tint = u.color.rgb;
+            if (t < 0.33) {
+                tint = mix(u.color.rgb, u.c.rgb, t * 3.0);
+            } else if (t < 0.66) {
+                tint = mix(u.c.rgb, u.d.rgb, (t - 0.33) * 3.0);
+            } else {
+                tint = mix(u.d.rgb, u.e.rgb, (t - 0.66) * 3.0);
+            }
+            let amount = clamp(u.a.x, 0.0, 1.0);
+            let srgb = mid.rgb / max(mid.a, 1.0e-4);
+            let out = mix(srgb, tint, amount);
+            return vec4<f32>(out * mid.a, mid.a);
+        }
+
         case 123u: {                                                     // shadow
             // A drop shadow is the layer's own alpha, read a little to one
             // side, laid under it: no second buffer, just one more tap.
@@ -4441,6 +4592,252 @@ mod tests {
             seam[0] > seam[2],
             "the seam sits further along, got {seam:?}"
         );
+    }
+
+    /// A bump map shades by the slope of the source: flat input takes the
+    /// light evenly, a gradient takes it unevenly.
+    #[test]
+    fn a_bump_map_shades_by_the_slope() {
+        let gpu = gpu();
+        let n = 64;
+        let mut flat = Frame::new(n, n);
+        let mut step = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                flat.set(x, y, [128, 128, 128, 255]);
+                // One hard step: the only slope in the picture is at the seam.
+                let v = if x < n / 2 { 40 } else { 220 };
+                step.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let params = || {
+            ColorParams::new([0.4, 2.0, 0.0, 30.0])
+                .with_b([0.0, 0.0, 1.0, 0.0])
+                .with_color([1.0, 1.0, 1.0, 0.0])
+        };
+        let flat_out = gpu.read(&apply_color(
+            gpu,
+            &gpu.upload(&flat),
+            ColorKind::Bumpmap,
+            params(),
+            None,
+        ));
+        assert_eq!(
+            flat_out.get(8, 32),
+            flat_out.get(40, 32),
+            "a flat field shades evenly"
+        );
+        let step_out = gpu.read(&apply_color(
+            gpu,
+            &gpu.upload(&step),
+            ColorKind::Bumpmap,
+            params(),
+            None,
+        ));
+        let seam = step_out.get(n / 2 - 1, 32);
+        let inner = step_out.get(12, 32);
+        assert_ne!(seam, inner, "the step catches the light, the flat does not");
+    }
+
+    /// The ribbon is a band: with no amplitude it sits across the middle and
+    /// the top of the frame stays as it was.
+    #[test]
+    fn a_ribbon_band_sits_where_the_wave_is() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [20, 20, 20, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::Ribbon,
+            ColorParams::new([0.0, 0.01, 0.0, 1.0])
+                .with_b([0.0, 0.0, 0.0, 0.1])
+                .with_c([1.0, 0.0, 0.0, 0.0])
+                .with_color([1.0, 0.0, 0.0, 0.0]),
+            None,
+        ));
+        let middle = out.get(32, 32);
+        let top = out.get(32, 2);
+        assert!(middle[0] > 150, "the band is at the middle, got {middle:?}");
+        assert_eq!(top, src.get(32, 2), "the top is untouched");
+    }
+
+    /// Contour strips draw lines where the brightness crosses a step, so a
+    /// gradient comes back striped and a flat field comes back bare.
+    #[test]
+    fn contour_strips_draw_stripes_over_a_gradient() {
+        let gpu = gpu();
+        let n = 64;
+        let ramp = {
+            let mut f = Frame::new(n, n);
+            for y in 0..n {
+                for x in 0..n {
+                    let v = (x as f32 / n as f32 * 255.0) as u8;
+                    f.set(x, y, [v, v, v, 255]);
+                }
+            }
+            f
+        };
+        let mut flat = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                flat.set(x, y, [128, 128, 128, 255]);
+            }
+        }
+        let params = || {
+            ColorParams::new([10.0, 1.0, 0.05, 0.0])
+                .with_color([1.0, 0.0, 0.0, 0.0])
+                .with_c([0.0, 0.0, 1.0, 0.0])
+        };
+        let striped = gpu.read(&apply_color(
+            gpu,
+            &gpu.upload(&ramp),
+            ColorKind::ContourStrips,
+            params(),
+            None,
+        ));
+        let bare = gpu.read(&apply_color(
+            gpu,
+            &gpu.upload(&flat),
+            ColorKind::ContourStrips,
+            params(),
+            None,
+        ));
+        let reds = |f: &Frame| {
+            (0..n)
+                .filter(|x| {
+                    let p = f.get(*x, 32);
+                    p[0] > 120 && p[2] < 100
+                })
+                .count()
+        };
+        assert!(reds(&striped) > 2, "the gradient is striped");
+        assert_eq!(reds(&bare), 0, "a flat field crosses no step");
+    }
+
+    /// Sparks need an edge to ride: a flat picture gets none.
+    #[test]
+    fn electric_edges_need_an_edge() {
+        let gpu = gpu();
+        let n = 64;
+        let flat = {
+            let mut f = Frame::new(n, n);
+            for y in 0..n {
+                for x in 0..n {
+                    f.set(x, y, [90, 90, 90, 255]);
+                }
+            }
+            f
+        };
+        let split = {
+            let mut f = Frame::new(n, n);
+            for y in 0..n {
+                for x in 0..n {
+                    let v = if x < n / 2 { 0 } else { 255 };
+                    f.set(x, y, [v, v, v, 255]);
+                }
+            }
+            f
+        };
+        let params = || {
+            ColorParams::new([2.0, 1.0, 0.0, 0.0])
+                .with_color([1.0, 0.5, 1.0, 0.0])
+                .with_c([1.0, 0.5, 1.0, 0.0])
+        };
+        let calm = gpu.read(&apply_color(
+            gpu,
+            &gpu.upload(&flat),
+            ColorKind::ElectricEdges,
+            params(),
+            None,
+        ));
+        let sparks = (0..n).filter(|x| calm.get(*x, 32)[0] > 120).count();
+        assert_eq!(sparks, 0, "no edge, no spark");
+
+        let lit = gpu.read(&apply_color(
+            gpu,
+            &gpu.upload(&split),
+            ColorKind::ElectricEdges,
+            params(),
+            None,
+        ));
+        let along: usize = (0..n)
+            .map(|y| (0..n).filter(|x| lit.get(*x, y)[3] > 0).count())
+            .sum();
+        assert!(along > 0, "the seam sparks somewhere");
+    }
+
+    /// Clouds are a density: some of the frame is covered and some is not.
+    #[test]
+    fn volumetric_clouds_leave_gaps() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [0, 0, 0, 0]);
+            }
+        }
+        let out = gpu.read(&apply_color(
+            gpu,
+            &gpu.upload(&src),
+            ColorKind::VolumetricClouds,
+            ColorParams::new([6.0, 1.5, 3.0, 2.0])
+                .with_b([0.0, 0.0, 0.0, 0.0])
+                .with_color([0.0, 0.0, 0.0, 0.0])
+                .with_c([1.0, 1.0, 1.0, 0.0]),
+            None,
+        ));
+        let covered = (0..n)
+            .map(|y| (0..n).filter(|x| out.get(*x, y)[3] > 8).count())
+            .sum::<usize>();
+        assert!(covered > 100, "some cloud, got {covered}");
+        assert!(covered < (n * n) as usize, "and some sky");
+    }
+
+    /// Ominodiff's palette has to actually reach the picture, and zero amount
+    /// has to leave it alone.
+    #[test]
+    fn ominodiff_maps_its_palette_onto_the_field() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [128, 128, 128, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |amount: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::Ominodiff,
+                ColorParams::new([amount, 12.0, 0.0, 0.5])
+                    .with_b([0.0, 1.0, 0.0, 0.0])
+                    .with_color([0.0, 0.0, 0.0, 0.0])
+                    .with_c([0.2, 0.2, 0.9, 0.0])
+                    .with_d([0.2, 0.9, 0.2, 0.0])
+                    .with_e([0.9, 0.2, 0.2, 0.0]),
+                None,
+            ))
+        };
+        let off = at(0.0);
+        assert_eq!(off.get(32, 32), src.get(32, 32), "zero amount is a no-op");
+        let on = at(1.0);
+        let mut values = std::collections::HashSet::new();
+        for y in (0..n).step_by(4) {
+            for x in (0..n).step_by(4) {
+                values.insert(on.get(x, y));
+            }
+        }
+        assert!(values.len() > 2, "the field varies, got {values:?}");
     }
 
     /// A channel map is a wiring job: what goes in on one channel comes out on

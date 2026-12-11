@@ -345,6 +345,18 @@ pub enum EffectKind {
     WarpBlur,
     /// `contourgrad`: a ramp that follows the layer's edge.
     ContourGrad,
+    /// `bumpmap`: a height field shaded by a light.
+    Bumpmap,
+    /// `ribbon`: a band following a sine.
+    Ribbon,
+    /// `contourstrips`: equal steps of brightness, drawn as lines.
+    ContourStrips,
+    /// `electricedges`: sparks along the edges.
+    ElectricEdges,
+    /// `volumetricclouds`: a density marched through noise.
+    VolumetricClouds,
+    /// `ominodiff`: layered noise mapped onto a palette.
+    Ominodiff,
     /// `diff`: the difference blend, as a colour effect.
     Diff,
     /// `glass`, `glass2`, `ominoglass`.
@@ -607,6 +619,14 @@ pub fn classify(effect_id: &str) -> EffectKind {
         "com.alightcreative.effects.halftonelines" => EffectKind::HalftoneLines,
         "com.alightcreative.effects.warpblur" => EffectKind::WarpBlur,
         "com.alightcreative.contourgrad" => EffectKind::ContourGrad,
+        "com.alightcreative.effects.bumpmap" | "com.alightcreative.effects.bumpmap2" => {
+            EffectKind::Bumpmap
+        }
+        "com.alightcreative.effects.ribbon" => EffectKind::Ribbon,
+        "com.alightcreative.effects.contourstrips" => EffectKind::ContourStrips,
+        "com.alightcreative.effects.electricedges" => EffectKind::ElectricEdges,
+        "com.alightcreative.effects.volumetricclouds" => EffectKind::VolumetricClouds,
+        "com.alightcreative.effects.ominodiff" => EffectKind::Ominodiff,
         // The whole solid family shares one pass: the shape is a number in the
         // uniform, not a different shader.
         "com.alightcreative.effects.cube"
@@ -1342,6 +1362,64 @@ pub enum PixelEffect {
     },
     /// `diff`: the difference blend, as a colour effect.
     Diff,
+    /// `height`, `intensity`, `ambient`, `spec`, `light`, `depth`, `tint`.
+    Bumpmap {
+        height: f32,
+        intensity: f32,
+        ambient: f32,
+        spec: f32,
+        light: [f32; 3],
+        depth: f32,
+        tint: [f32; 3],
+    },
+    /// `phase`, `smoothing`, `angle`, `tint`, `frequency`, `amplitude`,
+    /// `offset`, `width`, `punchout`, `tint_color`.
+    Ribbon {
+        phase: f32,
+        smoothing: f32,
+        angle: f32,
+        tint: f32,
+        frequency: f32,
+        amplitude: f32,
+        offset: f32,
+        width: f32,
+        punchout: bool,
+        tint_color: [f32; 3],
+    },
+    /// `amount`, `height`, `thickness`, `invert`, `phase`, two ends.
+    ContourStrips {
+        amount: f32,
+        height: f32,
+        thickness: f32,
+        invert: bool,
+        phase: f32,
+        ends: [[f32; 3]; 2],
+    },
+    /// `frequency`, `strength`, `evolution`, two ends.
+    ElectricEdges {
+        frequency: f32,
+        strength: f32,
+        evolution: f32,
+        ends: [[f32; 3]; 2],
+    },
+    /// `octaves`, `depth`, `seed`, `fill`, `drift`, two colours.
+    VolumetricClouds {
+        octaves: f32,
+        depth: f32,
+        seed: f32,
+        fill: f32,
+        drift: [f32; 2],
+        colors: [[f32; 3]; 2],
+    },
+    /// `amount`, `steps`, `angle`, `evolution`, `falloff`, four colours.
+    Ominodiff {
+        amount: f32,
+        steps: f32,
+        angle: f32,
+        evolution: f32,
+        falloff: f32,
+        colors: [[f32; 3]; 4],
+    },
     /// `radius`, `dx`, `dy`, `alpha`, `canvas`, `color`.
     SoftShadow {
         radius: f32,
@@ -1937,6 +2015,113 @@ pub fn apply_one(
                 .with_b([paper[0], paper[1], paper[2], 0.0])
                 .with_color([ink[0], ink[1], ink[2], 0.0])
                 .with_layer(layer),
+            comp,
+        ),
+        PixelEffect::Bumpmap {
+            height,
+            intensity,
+            ambient,
+            spec,
+            light,
+            depth,
+            tint,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Bumpmap,
+            ColorParams::new([height, intensity, ambient, spec])
+                .with_b([light[0], light[1], depth, 0.0])
+                .with_color([tint[0], tint[1], tint[2], 0.0]),
+            comp,
+        ),
+        PixelEffect::Ribbon {
+            phase,
+            smoothing,
+            angle,
+            tint,
+            frequency,
+            amplitude,
+            offset,
+            width,
+            punchout,
+            tint_color,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Ribbon,
+            ColorParams::new([phase, smoothing, angle, tint])
+                .with_b([frequency, amplitude, offset, width])
+                .with_c([tint_color[0], tint_color[1], tint_color[2], 0.0])
+                .with_d([if punchout { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0])
+                .with_color([tint_color[0], tint_color[1], tint_color[2], 0.0]),
+            comp,
+        ),
+        PixelEffect::ContourStrips {
+            amount,
+            height,
+            thickness,
+            invert,
+            phase,
+            ends,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::ContourStrips,
+            ColorParams::new([amount, height, thickness, if invert { 1.0 } else { 0.0 }])
+                .with_b([phase, 0.0, 0.0, 0.0])
+                .with_color([ends[0][0], ends[0][1], ends[0][2], 0.0])
+                .with_c([ends[1][0], ends[1][1], ends[1][2], 0.0]),
+            comp,
+        ),
+        PixelEffect::ElectricEdges {
+            frequency,
+            strength,
+            evolution,
+            ends,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::ElectricEdges,
+            ColorParams::new([frequency, strength, 0.0, 0.0])
+                .with_b([evolution, 0.0, 0.0, 0.0])
+                .with_color([ends[0][0], ends[0][1], ends[0][2], 0.0])
+                .with_c([ends[1][0], ends[1][1], ends[1][2], 0.0]),
+            comp,
+        ),
+        PixelEffect::VolumetricClouds {
+            octaves,
+            depth,
+            seed,
+            fill,
+            drift,
+            colors,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::VolumetricClouds,
+            ColorParams::new([octaves, depth, seed, fill])
+                .with_b([0.0, 0.0, drift[0], drift[1]])
+                .with_color([colors[0][0], colors[0][1], colors[0][2], 0.0])
+                .with_c([colors[1][0], colors[1][1], colors[1][2], 0.0]),
+            comp,
+        ),
+        PixelEffect::Ominodiff {
+            amount,
+            steps,
+            angle,
+            evolution,
+            falloff,
+            colors,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Ominodiff,
+            ColorParams::new([amount, steps, 0.0, angle])
+                .with_b([0.0, evolution, falloff, 0.0])
+                .with_color([colors[0][0], colors[0][1], colors[0][2], 0.0])
+                .with_c([colors[1][0], colors[1][1], colors[1][2], 0.0])
+                .with_d([colors[2][0], colors[2][1], colors[2][2], 0.0])
+                .with_e([colors[3][0], colors[3][1], colors[3][2], 0.0]),
             comp,
         ),
         PixelEffect::SoftShadow {

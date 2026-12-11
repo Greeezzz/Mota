@@ -1321,6 +1321,119 @@ fn pixel_effects(
                         tint_color: [tint.r, tint.g, tint.b],
                     }
                 }
+                EffectKind::Bumpmap => {
+                    let dir = effect
+                        .point_at("lightDir", t)
+                        .map(|p| [p[0] / 100.0, p[1] / 100.0])
+                        .unwrap_or([0.75, -0.75]);
+                    let colour = effect
+                        .prop("lightColor")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(1.0, 1.0, 1.0, 1.0));
+                    PixelEffect::Bumpmap {
+                        height: float("height", 0.1),
+                        intensity: float("lightIntensity", 1.0),
+                        ambient: float("ambient", 0.6),
+                        spec: float("spec", 30.0),
+                        light: [dir[0], dir[1], 0.0],
+                        depth: float("lightDepth", 600.0) / 1000.0,
+                        tint: [colour.r, colour.g, colour.b],
+                    }
+                }
+                EffectKind::Ribbon => {
+                    let tint = effect
+                        .prop("tintColor")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(0.53, 0.8, 1.0, 1.0));
+                    let colour = effect
+                        .prop("color")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(0.18, 0.12, 0.96, 1.0));
+                    PixelEffect::Ribbon {
+                        phase: float("phase", 0.0),
+                        smoothing: float("smoothing", 0.01),
+                        angle: float("angle", 0.0).to_radians(),
+                        tint: float("tint", 0.0),
+                        frequency: float("frequency", 3.0),
+                        amplitude: float("amplitude", 0.2),
+                        offset: float("offset", 0.0),
+                        width: float("width", 0.2),
+                        punchout: float("punchout", 0.0) > 0.5,
+                        tint_color: [tint.r, tint.g, tint.b],
+                    }
+                }
+                EffectKind::ContourStrips => {
+                    let end = |name: &str, d: Color| {
+                        let c = effect.prop(name).map(|p| p.as_color_at(t)).unwrap_or(d);
+                        [c.r, c.g, c.b]
+                    };
+                    PixelEffect::ContourStrips {
+                        amount: float("amount", 10.0),
+                        height: 1.0,
+                        thickness: float("thickness", 0.005) * 10.0,
+                        invert: float("invert", 0.0) > 0.5,
+                        phase: float("phase", 0.0),
+                        ends: [
+                            end("color1", Color::rgba(1.0, 0.6, 0.2, 1.0)),
+                            end("color2", Color::rgba(0.67, 0.2, 0.6, 1.0)),
+                        ],
+                    }
+                }
+                EffectKind::ElectricEdges => {
+                    let end = |name: &str, d: Color| {
+                        let c = effect.prop(name).map(|p| p.as_color_at(t)).unwrap_or(d);
+                        [c.r, c.g, c.b]
+                    };
+                    PixelEffect::ElectricEdges {
+                        frequency: float("complexity", 2.0),
+                        strength: float("strength", 0.1).max(float("glowAlpha", 0.5)),
+                        evolution: float("evolution", 0.0),
+                        ends: [
+                            end("color1", Color::rgba(1.0, 0.47, 1.0, 1.0)),
+                            end("color2", Color::rgba(0.87, 0.73, 0.67, 1.0)),
+                        ],
+                    }
+                }
+                EffectKind::VolumetricClouds => {
+                    let colour = |name: &str, d: Color| {
+                        let c = effect.prop(name).map(|p| p.as_color_at(t)).unwrap_or(d);
+                        [c.r, c.g, c.b]
+                    };
+                    let camera = effect
+                        .prop("camera")
+                        .map(|p| p.as_vec3_at(t))
+                        .unwrap_or([0.0, 100.0, -100.0]);
+                    PixelEffect::VolumetricClouds {
+                        octaves: float("octaves", 6.0),
+                        depth: float("densityParam", 0.0) + 1.0,
+                        seed: float("seed", 0.0),
+                        fill: float("fill", 0.0) + 1.0,
+                        drift: [camera[0] / 100.0, camera[1] / 100.0],
+                        colors: [
+                            colour("shadowColor", Color::rgba(0.0, 0.0, 0.0, 1.0)),
+                            colour("lightColor", Color::rgba(1.0, 1.0, 1.0, 1.0)),
+                        ],
+                    }
+                }
+                EffectKind::Ominodiff => {
+                    let colour = |name: &str, d: Color| {
+                        let c = effect.prop(name).map(|p| p.as_color_at(t)).unwrap_or(d);
+                        [c.r, c.g, c.b]
+                    };
+                    PixelEffect::Ominodiff {
+                        amount: float("alpha", 1.0),
+                        steps: float("steps", 35.0),
+                        angle: float("angle", 0.0).to_radians(),
+                        evolution: float("strength", 1.0) * 0.0 + seconds as f32,
+                        falloff: float("errorFalloff", 0.0),
+                        colors: [
+                            colour("color1", Color::rgba(0.0, 0.0, 0.0, 1.0)),
+                            colour("color2", Color::rgba(0.33, 0.33, 1.0, 1.0)),
+                            colour("color3", Color::rgba(0.33, 1.0, 0.33, 1.0)),
+                            colour("color4", Color::rgba(0.33, 1.0, 1.0, 1.0)),
+                        ],
+                    }
+                }
                 EffectKind::SoftShadow => {
                     let colour = effect
                         .prop("color")
