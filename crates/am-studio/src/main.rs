@@ -10,6 +10,7 @@
 mod export;
 mod path;
 mod raster;
+mod ui;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,8 +21,8 @@ use am_import::{open_package, parse_scene};
 use am_media::MediaStore;
 use am_render::{Frame, Gpu};
 use gpui::{
-    div, img, prelude::*, px, rgb, size, App, Application, Bounds, Context, KeyDownEvent,
-    ObjectFit, Render, RenderImage, Window, WindowBounds, WindowOptions,
+    px, size, App, AppContext, Application, Bounds, Context, IntoElement, Render, RenderImage,
+    Window, WindowBounds, WindowOptions,
 };
 
 struct Loaded {
@@ -86,6 +87,10 @@ struct Player {
     /// assigns a fresh id to every `RenderImage`, so without dropping the old
     /// one the atlas keeps one full-size texture per frame ever drawn.
     last_image: Option<Arc<RenderImage>>,
+    /// The layer the inspector follows, by `Layer::id`.
+    selected: Option<u32>,
+    /// Window shortcuts need the root to hold focus.
+    root_focus: gpui::FocusHandle,
 }
 
 /// Hands the package's media bytes to a store, keyed by content hash, so the
@@ -118,7 +123,7 @@ fn media_store_for(pkg: &am_import::Package) -> MediaStore {
 }
 
 impl Player {
-    fn new(source: Option<PathBuf>) -> Self {
+    fn new(source: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         // A machine without a usable GPU adapter still plays the scene; it just
         // shows no effects.
         let (gpu, gpu_note) = match Gpu::new() {
@@ -139,6 +144,8 @@ impl Player {
             gpu,
             gpu_note,
             last_image: None,
+            selected: None,
+            root_focus: cx.focus_handle(),
         };
         if let Some(p) = source {
             player.load(&p);
@@ -193,6 +200,9 @@ impl Player {
                     loaded.scene.fps,
                     loaded.scene.effect_usage().len()
                 );
+                // Something has to be selected on open, or the inspector greets
+                // the user with an empty column.
+                self.selected = loaded.scene.all_layers().first().map(|layer| layer.id);
                 self.loaded = Some(loaded);
                 self.playhead_ms = 0.0;
                 self.error = None;
@@ -236,6 +246,26 @@ impl Player {
         }
     }
 
+    /// Moves the selection through the flattened layer list, so Up/Down walk the
+    /// tree in the order it is painted rather than in raw document order.
+    fn select_relative(&mut self, delta: i32) {
+        let Some(loaded) = &self.loaded else { return };
+        let ids: Vec<u32> = ui::flatten(&loaded.scene.layers)
+            .into_iter()
+            .map(|(_, layer)| layer.id)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let current = self
+            .selected
+            .and_then(|id| ids.iter().position(|&x| x == id))
+            .map(|i| i as i32)
+            .unwrap_or(if delta > 0 { -1 } else { 0 });
+        let next = (current + delta).clamp(0, ids.len() as i32 - 1) as usize;
+        self.selected = Some(ids[next]);
+    }
+
     fn step_frames(&mut self, frames: f64) {
         let total = self.duration_ms();
         if total <= 0.0 {
@@ -261,91 +291,7 @@ fn to_render_image(frame: &Frame) -> Arc<RenderImage> {
 
 impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.tick();
-        if self.playing && self.loaded.is_some() {
-            window.request_animation_frame();
-        }
-
-        let header = self.header_text();
-        let status = self.status_text();
-
-        // Release last frame's atlas entry before allocating this one, so the
-        // sprite atlas holds at most one preview image at a time.
-        if let Some(previous) = self.last_image.take() {
-            let _ = window.drop_image(previous);
-        }
-
-        let picture = self.loaded.as_ref().map(|l| {
-            to_render_image(&raster::render_with(
-                &l.scene,
-                self.playhead_ms,
-                self.gpu.as_ref(),
-                Some(&l.media),
-            ))
-        });
-        self.last_image = picture.clone();
-
-        let mut stage = div().flex().items_center().justify_center().size_full();
-        match picture {
-            Some(picture) => {
-                stage = stage.child(img(picture).object_fit(ObjectFit::Contain).size_full());
-            }
-            None => {
-                stage = stage.child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(0x8a8a96))
-                        .child("pass a preset .xml or project .alight on the command line"),
-                );
-            }
-        }
-
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(0x1b1b1f))
-            .text_color(rgb(0xe6e0da))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .px_4()
-                    .py_2()
-                    .gap_1()
-                    .border_b_1()
-                    .border_color(rgb(0x33333a))
-                    .child(div().text_lg().child(header))
-                    .child(div().text_xs().text_color(rgb(0x8a8a96)).child(status)),
-            )
-            .child(div().flex_1().min_h_0().child(stage))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
-                match ev.keystroke.key.as_str() {
-                    "space" => this.playing = !this.playing,
-                    "left" => {
-                        this.playing = false;
-                        this.step_frames(-1.0);
-                    }
-                    "right" => {
-                        this.playing = false;
-                        this.step_frames(1.0);
-                    }
-                    "home" => {
-                        this.playing = false;
-                        this.playhead_ms = 0.0;
-                    }
-                    "end" => {
-                        this.playing = false;
-                        this.playhead_ms = this.duration_ms();
-                    }
-                    "r" => {
-                        this.playhead_ms = 0.0;
-                        this.playing = true;
-                    }
-                    _ => {}
-                }
-                cx.notify();
-            }))
+        ui::render(self, window, cx)
     }
 }
 
@@ -460,7 +406,13 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |_, cx| cx.new(|_| Player::new(source.clone())),
+            |window, cx| {
+                window.set_window_title("Mota");
+                let player = cx.new(|cx| Player::new(source.clone(), cx));
+                let handle = player.read(cx).root_focus.clone();
+                window.focus(&handle);
+                player
+            },
         )
         .unwrap();
         cx.activate(true);
