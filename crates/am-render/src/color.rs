@@ -350,6 +350,9 @@ pub enum ColorKind {
     /// `ominodiff`: layered noise mapped onto a palette. `a`: amount, steps,
     /// 0, angle; `b`: seed, evolution, falloff; four colours.
     Ominodiff,
+    /// `transform`: the picture sampled through a turned, scaled box.
+    /// `a`: scale, angle degrees, offset x, offset y; `b`: alpha; `color`.
+    Transform,
     /// A solid the layer is mapped onto. `a`: shape, rotation xyz in degrees;
     /// `b`: size xyz, camera distance; `c`: centre xyz, texture repeat x;
     /// `d`: repeat y, twirl, light intensity, ambient; `e`: light xy in points,
@@ -442,6 +445,7 @@ impl ColorKind {
             ColorKind::ElectricEdges => 132,
             ColorKind::VolumetricClouds => 133,
             ColorKind::Ominodiff => 134,
+            ColorKind::Transform => 135,
             ColorKind::Threshold => 15,
             ColorKind::Sharpen => 16,
             ColorKind::Kaleidoscope => 17,
@@ -1254,6 +1258,27 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     let mid = textureSampleLevel(t_input, samp, v.uv, 0.0);
 
     switch u.kind {
+        case 135u: {                                                     // transform
+            // The whole picture, sampled through a turned and scaled box: a
+            // transform applied to the pixels rather than to the layer.
+            let scale = max(u.a.x, 1.0e-3);
+            let angle = u.a.y * 0.0174532925;
+            let sa = sin(angle);
+            let ca = cos(angle);
+            let p = (v.uv - vec2<f32>(0.5) - u.a.zw) / scale;
+            let uv = vec2<f32>(0.5) + vec2<f32>(p.x * ca - p.y * sa, p.x * sa + p.y * ca);
+            if (u.b.z < 0.5 && (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0)) {
+                // `maskToLayer` off means what leaves the frame is gone.
+                return vec4<f32>(0.0);
+            }
+            let src = textureSampleLevel(t_input, samp, uv, 0.0);
+            let gain = clamp(u.b.x, 0.0, 1.0);
+            var out = src.rgb * gain;
+            let fill = clamp(u.b.y, 0.0, 1.0);
+            out = out + u.color.rgb * fill * src.a * (1.0 - gain);
+            return vec4<f32>(out, src.a * gain + src.a * fill * 0.0);
+        }
+
         case 129u: {                                                     // bumpmap
             // A height field read off the source's brightness, its slope taken
             // as the normal, and a light from `lightDir` shading that normal.
@@ -4838,6 +4863,45 @@ mod tests {
             }
         }
         assert!(values.len() > 2, "the field varies, got {values:?}");
+    }
+
+    /// The transform effect scales the picture about its middle: a square gets
+    /// bigger, and at zero alpha it goes away.
+    #[test]
+    fn a_transform_scales_about_the_middle() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let inside = (16..48).contains(&x) && (16..48).contains(&y);
+                let v = if inside { 255 } else { 0 };
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |scale: f32, alpha: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::Transform,
+                ColorParams::new([scale, 0.0, 0.0, 0.0])
+                    .with_b([alpha, 0.0, 1.0, 0.0])
+                    .with_color([0.0, 0.0, 0.0, 0.0]),
+                None,
+            ))
+        };
+        let plain = at(1.0, 1.0);
+        assert_eq!(plain.get(32, 32), src.get(32, 32), "scale 1 is identity");
+
+        let big = at(2.0, 1.0);
+        // The square's edge was at x=16; doubled about the middle it reaches
+        // closer to the frame edge.
+        assert_eq!(big.get(8, 32)[0], 255, "the square grew outwards");
+        assert_eq!(plain.get(8, 32)[0], 0, "and was not there before");
+
+        let gone = at(1.0, 0.0);
+        assert_eq!(gone.get(32, 32)[3], 0, "zero alpha removes it");
     }
 
     /// A channel map is a wiring job: what goes in on one channel comes out on

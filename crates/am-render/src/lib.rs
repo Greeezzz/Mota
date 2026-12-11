@@ -345,6 +345,11 @@ pub enum EffectKind {
     WarpBlur,
     /// `contourgrad`: a ramp that follows the layer's edge.
     ContourGrad,
+    /// `transform`: the picture through a turned, scaled box.
+    Transform,
+    /// `movealongpath` (+2, +3): the layer rides its own path. Not a pixel
+    /// effect either — the layer's matrix is what moves.
+    MoveAlongPath,
     /// `bumpmap`: a height field shaded by a light.
     Bumpmap,
     /// `ribbon`: a band following a sine.
@@ -622,6 +627,13 @@ pub fn classify(effect_id: &str) -> EffectKind {
         "com.alightcreative.effects.bumpmap" | "com.alightcreative.effects.bumpmap2" => {
             EffectKind::Bumpmap
         }
+        "com.alightcreative.effects.transform" => EffectKind::Transform,
+        "com.alightcreative.effect.movealongpath"
+        | "com.alightcreative.effect.movealongpath2"
+        | "com.alightcreative.effect.movealongpath3" => EffectKind::MoveAlongPath,
+        "com.alightcreative.effect.glass2" => EffectKind::Glass,
+        "com.alightcreative.effects.innerglow" => EffectKind::InnerGlow,
+        "com.alightcreative.inner-glow" => EffectKind::InnerGlow,
         "com.alightcreative.effects.ribbon" => EffectKind::Ribbon,
         "com.alightcreative.effects.contourstrips" => EffectKind::ContourStrips,
         "com.alightcreative.effects.electricedges" => EffectKind::ElectricEdges,
@@ -1362,6 +1374,14 @@ pub enum PixelEffect {
     },
     /// `diff`: the difference blend, as a colour effect.
     Diff,
+    /// `scale`, `angle`, `offset`, `alpha`, `tint`.
+    Transform {
+        scale: f32,
+        angle: f32,
+        offset: [f32; 2],
+        alpha: f32,
+        tint: [f32; 3],
+    },
     /// `height`, `intensity`, `ambient`, `spec`, `light`, `depth`, `tint`.
     Bumpmap {
         height: f32,
@@ -2015,6 +2035,22 @@ pub fn apply_one(
                 .with_b([paper[0], paper[1], paper[2], 0.0])
                 .with_color([ink[0], ink[1], ink[2], 0.0])
                 .with_layer(layer),
+            comp,
+        ),
+        PixelEffect::Transform {
+            scale,
+            angle,
+            offset,
+            alpha,
+            tint,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Transform,
+            // a: scale, angle, offset; b: alpha, fill, maskToLayer.
+            ColorParams::new([scale, angle, offset[0], offset[1]])
+                .with_b([alpha, 0.0, 1.0, 0.0])
+                .with_color([tint[0], tint[1], tint[2], 0.0]),
             comp,
         ),
         PixelEffect::Bumpmap {

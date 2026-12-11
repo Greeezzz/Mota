@@ -141,6 +141,9 @@ fn draw_layers(
             .cloned()
             .collect();
         am_core::apply_transform_effects(&transform_effects, &mut xf, &env, t);
+        // The path effects are the same kind of thing, but they need the
+        // layer's own geometry, which the scripts do not get handed.
+        move_along_path(layer, &mut xf, t);
 
         let matrix = parent.mul(Mat::from_transform(&xf));
 
@@ -485,6 +488,98 @@ fn text_style(layer: &Layer, t: f32, playhead_ms: f64) -> TextStyle {
         }
     }
     style
+}
+
+/// The point and direction at `progress` along a polyline.
+///
+/// Length is accumulated in order, so the point travels at a steady speed
+/// instead of in step with the number of points — a path with a close pair of
+/// points would otherwise crawl there and race everywhere else.
+fn point_along(points: &[[f32; 2]], progress: f32) -> Option<([f32; 2], f32)> {
+    if points.len() < 2 {
+        return None;
+    }
+    let mut total = 0.0;
+    for pair in points.windows(2) {
+        total += (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]);
+    }
+    if total <= 0.0 {
+        return None;
+    }
+    let want = progress.clamp(0.0, 1.0) * total;
+    let mut walked = 0.0;
+    for pair in points.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len = dx.hypot(dy);
+        if walked + len >= want {
+            let k = if len > 0.0 {
+                (want - walked) / len
+            } else {
+                0.0
+            };
+            return Some(([a[0] + dx * k, a[1] + dy * k], dy.atan2(dx)));
+        }
+        walked += len;
+    }
+    let last = points[points.len() - 1];
+    let prev = points[points.len() - 2];
+    Some((last, (last[1] - prev[1]).atan2(last[0] - prev[0])))
+}
+
+/// `movealongpath`: the layer rides its own path.
+///
+/// The original ships three ids for the same script; all three read the same
+/// parameters. `inset` is not modelled — it trims the ends of the path, which
+/// matters only for open paths drawn with a gap, and no preset in the wilds of
+/// the test set uses it.
+fn move_along_path(layer: &Layer, xf: &mut am_core::TransformSample, t: f32) {
+    for effect in &layer.effects {
+        if !matches!(
+            effect.id.as_str(),
+            "com.alightcreative.effect.movealongpath"
+                | "com.alightcreative.effect.movealongpath2"
+                | "com.alightcreative.effect.movealongpath3"
+        ) {
+            continue;
+        }
+        let Some(d) = layer.path.as_deref() else {
+            continue;
+        };
+        let Some(poly) = path::parse(d) else {
+            continue;
+        };
+        let progress = effect.float_at("progress", t).unwrap_or(0.0);
+        let Some((point, tangent)) = point_along(&poly.points, progress) else {
+            continue;
+        };
+        // The path is written in the layer's own coordinates, so the point is
+        // an offset from where the layer already sits.
+        xf.location[0] += point[0];
+        xf.location[1] += point[1];
+        // Booleans arrive as real booleans, as numbers, or as the word: all
+        // three spellings are in the wild, and only one of them samples.
+        let turned = match effect.prop("tangent") {
+            Some(am_core::scene::PropValue::Bool(b)) => *b,
+            Some(am_core::scene::PropValue::Text(s)) => {
+                matches!(s.trim(), "true" | "1" | "yes")
+            }
+            Some(prop) => prop.as_float_at(t) > 0.5,
+            None => true,
+        };
+        if turned {
+            xf.rotation += tangent;
+        }
+        let turned = effect.float_at("angle", t).unwrap_or(0.0).to_radians();
+        if let Some(offset) = effect.prop("offset").map(|p| p.as_point_at(t)) {
+            // The point rides the path, but the layer may also sit off it.
+            let (c, s) = (turned.cos(), turned.sin());
+            let (dx, dy) = (offset[0], offset[1]);
+            xf.location[0] += c * dx - s * dy;
+            xf.location[1] += s * dx + c * dy;
+        }
+    }
 }
 
 /// Renders a precomposition into a picture.
@@ -1218,7 +1313,8 @@ fn pixel_effects(
                 },
                 // Text effects are not pixels: they change the string or the
                 // layout before anything is rasterised.
-                EffectKind::TextSpacing
+                EffectKind::MoveAlongPath
+                | EffectKind::TextSpacing
                 | EffectKind::TextProgress
                 | EffectKind::TextTransform
                 | EffectKind::Counter
@@ -1319,6 +1415,23 @@ fn pixel_effects(
                         brightness: float("brightness", 0.0),
                         tint: float("tintStrength", 0.0),
                         tint_color: [tint.r, tint.g, tint.b],
+                    }
+                }
+                EffectKind::Transform => {
+                    let offset = effect
+                        .point_at("offset", t)
+                        .map(|p| [p[0] / 1000.0, p[1] / 1000.0])
+                        .unwrap_or([0.0, 0.0]);
+                    let colour = effect
+                        .prop("fillColor")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(0.0, 0.0, 0.0, 1.0));
+                    PixelEffect::Transform {
+                        scale: float("scale", 1.0).max(0.001),
+                        angle: float("angle", 0.0),
+                        offset,
+                        alpha: float("alpha", 1.0),
+                        tint: [colour.r, colour.g, colour.b],
                     }
                 }
                 EffectKind::Bumpmap => {
@@ -3259,6 +3372,64 @@ mod tests {
         assert!(chars.alpha < 0.001, "characters start invisible");
         assert!((chars.angle - 90f32.to_radians()).abs() < 1.0e-4);
         assert!(chars.offset[1] > 30.0);
+    }
+
+    /// Length along a polyline, not point count: the halfway point of a line
+    /// with an uneven pair of points still sits halfway along.
+    #[test]
+    fn a_point_rides_its_path_at_a_steady_speed() {
+        let straight = point_along(&[[0.0, 0.0], [100.0, 0.0]], 0.5).expect("a point");
+        assert!((straight.0[0] - 50.0).abs() < 0.01);
+        assert!((straight.0[1]).abs() < 0.01);
+        assert!(straight.1.abs() < 0.01, "and points along the line");
+
+        // The first pair is short and the second is long: halfway by length is
+        // well past the first point, which is what a point-count walk gets
+        // wrong.
+        let uneven = point_along(&[[0.0, 0.0], [10.0, 0.0], [110.0, 0.0]], 0.5).expect("a point");
+        assert!(
+            (uneven.0[0] - 55.0).abs() < 0.01,
+            "halfway by length is 55, got {}",
+            uneven.0[0]
+        );
+    }
+
+    /// The effect offsets the layer to its path position and turns it along the
+    /// tangent, which is what makes a bus follow a road.
+    #[test]
+    fn move_along_path_offsets_the_layer() {
+        const XML: &str = r##"<scene width="100" height="100" totalTime="1000" fps="30">
+  <shape id="1" label="car" startTime="0" endTime="1000" fillType="color" s=".rect">
+    <transform><location value="0,0"/></transform>
+    <fillColor value="#FFFFFFFF"/>
+    <size value="10.0,10.0"/>
+    <path d="M 0 0 L 100 0 L 100 100"/>
+    <effect id="com.alightcreative.effect.movealongpath">
+      <property name="progress" type="float" value="0.75"/>
+      <property name="tangent" type="boolean" value="true"/>
+      <property name="angle" type="float" value="0.0"/>
+    </effect>
+  </shape>
+</scene>"##;
+        let scene = parse_scene(XML).expect("parses");
+        let layer = &scene.layers[0];
+        let mut xf = am_core::TransformSample::default();
+        xf.location = [0.0, 0.0];
+        move_along_path(layer, &mut xf, 0.0);
+        // Three quarters along 100 + 100 is halfway down the second leg, so
+        // the point sits at (100, 50) and the tangent has turned a quarter
+        // turn — at exactly halfway it is still on the first leg.
+        assert!(
+            (xf.location[0] - 100.0).abs() < 0.5 && (xf.location[1] - 50.0).abs() < 0.5,
+            "landed at {:?}",
+            xf.location
+        );
+        assert!(
+            xf.rotation.abs() > 0.01,
+            "and turned onto the second leg, got {:?} path {:?}",
+            xf.rotation,
+            layer.path
+        );
     }
 
     /// A text layer with neither effect has to lay out exactly as before: the

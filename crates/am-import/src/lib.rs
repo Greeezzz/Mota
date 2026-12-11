@@ -561,7 +561,9 @@ fn ptype_of(t: &str) -> PropType {
         "vec2" | "point" => PropType::Point,
         "vec3" | "xyz" | "orient" | "quat" => PropType::Vec3,
         "color" => PropType::Color,
-        "bool" => PropType::Bool,
+        // The files spell the same switch three ways; all three are `true`
+        // or `false` and none of them is a number.
+        "bool" | "boolean" | "switch" => PropType::Bool,
         "string" | "media" => PropType::Text,
         _ => PropType::Float,
     }
