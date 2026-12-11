@@ -1263,6 +1263,107 @@ fn pixel_effects(
                         tint_color: [tint.r, tint.g, tint.b],
                     }
                 }
+                EffectKind::Diff => PixelEffect::Diff,
+                EffectKind::Glass => {
+                    let tint = effect
+                        .prop("color_d")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(1.0, 1.0, 1.0, 1.0));
+                    let body = effect
+                        .prop("color_s")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(1.0, 1.0, 1.0, 1.0));
+                    PixelEffect::Glass {
+                        // The radius is in points, like every other length here.
+                        radius: (float("radius", 50.0) / 1000.0).max(0.005),
+                        refract: float("refract", 0.2),
+                        spec: float("spec", 30.0),
+                        fill: float("fill", 0.0),
+                        light: float("intensity_d", 0.1) + float("lightIntensity", 1.0),
+                        shine: float("intensity_s", 0.9) + float("lightShine", 0.8),
+                        canvas: pixels,
+                        tint: [tint.r, tint.g, tint.b],
+                        body: [body.r, body.g, body.b],
+                    }
+                }
+                EffectKind::SpillCleanup => {
+                    let key = effect
+                        .prop("keyColor")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(0.0, 1.0, 0.0, 1.0));
+                    PixelEffect::SpillCleanup {
+                        strength: float("strength", 0.02).clamp(0.0, 1.0),
+                        key: [key.r, key.g, key.b],
+                    }
+                }
+                EffectKind::LensFlare => {
+                    let point = effect
+                        .prop("position")
+                        .map(|p| p.as_point_at(t))
+                        .map(|p| [p[0] / 1000.0 + 0.5, p[1] / 1000.0 + 0.5])
+                        .unwrap_or([0.75, 0.25]);
+                    let colour = effect
+                        .prop("color")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(0.18, 0.12, 0.96, 1.0));
+                    PixelEffect::LensFlare {
+                        position: point,
+                        radius: float("radius", 1.0),
+                        brightness: float("brightness", 3.0),
+                        shine: float("shine", -0.8),
+                        points: float("pointCount", 6.0),
+                        alpha: float("alpha", 1.0),
+                        canvas: pixels,
+                        color: [colour.r, colour.g, colour.b],
+                    }
+                }
+                EffectKind::EnergyBeam => {
+                    let point = |name: &str, d: [f32; 2]| {
+                        effect
+                            .prop(name)
+                            .map(|p| p.as_point_at(t))
+                            .map(|p| [p[0] / 1000.0 + 0.5, p[1] / 1000.0 + 0.5])
+                            .unwrap_or(d)
+                    };
+                    let colour = |name: &str, d: Color| {
+                        let c = effect.prop(name).map(|p| p.as_color_at(t)).unwrap_or(d);
+                        [c.r, c.g, c.b]
+                    };
+                    PixelEffect::EnergyBeam {
+                        start: point("start", [0.3, 0.3]),
+                        end: point("end", [0.7, 0.7]),
+                        spread: float("spread", 40.0),
+                        glow: float("glowAlpha", 0.5),
+                        halo: float("haloAlpha", 0.3),
+                        progress: float("progress", 0.5),
+                        jitter: float("randness", 0.0) + float("vstr", 0.02) * 10.0,
+                        canvas: pixels,
+                        inner: colour("color1", Color::rgba(1.0, 0.47, 1.0, 1.0)),
+                        outer: colour("color2", Color::rgba(0.87, 0.73, 0.67, 1.0)),
+                        edge: colour("color3", Color::rgba(1.0, 0.47, 1.0, 1.0)),
+                    }
+                }
+                EffectKind::ShapeField => {
+                    let colour = |name: &str, d: Color| {
+                        let c = effect.prop(name).map(|p| p.as_color_at(t)).unwrap_or(d);
+                        [c.r, c.g, c.b]
+                    };
+                    PixelEffect::ShapeField {
+                        size: float("shapeSize", 0.5),
+                        angle: float("shapeAngle", 0.0).to_radians(),
+                        size_variance: float("sizeVariance", 0.5),
+                        fade: float("fade", 1.0),
+                        layers: float("layerCount", 15.0),
+                        alpha: float("alpha", 1.0),
+                        seed: float("seed", 0.0),
+                        canvas: pixels,
+                        colors: [
+                            colour("color1", Color::rgba(1.0, 0.33, 0.67, 1.0)),
+                            colour("color2", Color::rgba(0.33, 0.67, 1.0, 1.0)),
+                            colour("color3", Color::rgba(1.0, 0.67, 0.33, 1.0)),
+                        ],
+                    }
+                }
                 EffectKind::Wipe => PixelEffect::Wipe {
                     start: float("start", 0.0),
                     end: float("end", 100.0),

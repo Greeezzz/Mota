@@ -324,6 +324,18 @@ pub enum EffectKind {
     ChromaKeyAdv,
     /// `fillbehind`: the layer's holes filled from the composite.
     FillBehind,
+    /// `diff`: the difference blend, as a colour effect.
+    Diff,
+    /// `glass`, `glass2`, `ominoglass`.
+    Glass,
+    /// `spill-cleanup`: the cast a key leaves on what it did not cut.
+    SpillCleanup,
+    /// `lensflare`: a disc and its ghosts.
+    LensFlare,
+    /// `energybeam`: a wobbling line between two points.
+    EnergyBeam,
+    /// `shapefield`: scattered shapes stacked into a field.
+    ShapeField,
     /// `cube`, `ellipsoid`, `torus`…: a solid the layer is mapped onto.
     Shape3D,
     /// Recognised id, but no renderer yet. The layer is drawn unaltered so the
@@ -552,6 +564,15 @@ pub fn classify(effect_id: &str) -> EffectKind {
         "com.alightcreative.spectralmap" => EffectKind::SpectralMap,
         "com.alightcreative.effects.chromakey-adv" => EffectKind::ChromaKeyAdv,
         "com.alightcreative.effects.fillbehind" => EffectKind::FillBehind,
+        "com.alightcreative.blend.diff" | "com.alightcreative.effects.diff" => EffectKind::Diff,
+        "com.alightcreative.effect.glass"
+        | "com.alightcreative.effects.glass"
+        | "com.alightcreative.effects.glass2"
+        | "com.alightcreative.effects.ominoglass" => EffectKind::Glass,
+        "com.alightcreative.effects.spill-cleanup" => EffectKind::SpillCleanup,
+        "com.alightcreative.effects.lensflare" => EffectKind::LensFlare,
+        "com.alightcreative.effects.energybeam" => EffectKind::EnergyBeam,
+        "com.alightcreative.effects.shapefield" => EffectKind::ShapeField,
         // The whole solid family shares one pass: the shape is a number in the
         // uniform, not a different shader.
         "com.alightcreative.effects.cube"
@@ -1285,6 +1306,66 @@ pub enum PixelEffect {
         light: [f32; 2],
         color: [f32; 3],
     },
+    /// `diff`: the difference blend, as a colour effect.
+    Diff,
+    /// `radius` uv, `refract`, `spec`, `fill`, `light`, `shine`, `canvas`,
+    /// `tint`, `body`.
+    Glass {
+        radius: f32,
+        refract: f32,
+        spec: f32,
+        fill: f32,
+        light: f32,
+        shine: f32,
+        canvas: [f32; 2],
+        tint: [f32; 3],
+        body: [f32; 3],
+    },
+    /// `strength`, `key`.
+    SpillCleanup {
+        strength: f32,
+        key: [f32; 3],
+    },
+    /// `position` uv, `radius`, `brightness`, `shine`, `points`, `alpha`,
+    /// `canvas`, `color`.
+    LensFlare {
+        position: [f32; 2],
+        radius: f32,
+        brightness: f32,
+        shine: f32,
+        points: f32,
+        alpha: f32,
+        canvas: [f32; 2],
+        color: [f32; 3],
+    },
+    /// `start` uv, `end` uv, `spread`, `glow`, `halo`, `progress`, `jitter`,
+    /// `canvas`, `inner`, `outer`, `edge`.
+    EnergyBeam {
+        start: [f32; 2],
+        end: [f32; 2],
+        spread: f32,
+        glow: f32,
+        halo: f32,
+        progress: f32,
+        jitter: f32,
+        canvas: [f32; 2],
+        inner: [f32; 3],
+        outer: [f32; 3],
+        edge: [f32; 3],
+    },
+    /// `size`, `angle`, `size_variance`, `fade`, `layers`, `alpha`, `seed`,
+    /// `canvas`, three colours.
+    ShapeField {
+        size: f32,
+        angle: f32,
+        size_variance: f32,
+        fade: f32,
+        layers: f32,
+        alpha: f32,
+        seed: f32,
+        canvas: [f32; 2],
+        colors: [[f32; 3]; 3],
+    },
     /// `red`, `green`, `blue`, `alpha` selectors.
     ChannelMap {
         red: f32,
@@ -1782,6 +1863,99 @@ pub fn apply_one(
                 .with_b([paper[0], paper[1], paper[2], 0.0])
                 .with_color([ink[0], ink[1], ink[2], 0.0])
                 .with_layer(layer),
+            comp,
+        ),
+        PixelEffect::Diff => apply_color(gpu, input, ColorKind::Diff, ColorParams::default(), comp),
+        PixelEffect::Glass {
+            radius,
+            refract,
+            spec,
+            fill,
+            light,
+            shine,
+            canvas,
+            tint,
+            body,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Glass,
+            ColorParams::new([radius, refract, spec, fill])
+                .with_b([light, shine, canvas[0], canvas[1]])
+                .with_color([tint[0], tint[1], tint[2], 0.0])
+                .with_c([body[0], body[1], body[2], 0.0]),
+            comp,
+        ),
+        PixelEffect::SpillCleanup { strength, key } => apply_color(
+            gpu,
+            input,
+            ColorKind::SpillCleanup,
+            ColorParams::new([strength, 0.0, 0.0, 0.0]).with_color([key[0], key[1], key[2], 0.0]),
+            comp,
+        ),
+        PixelEffect::LensFlare {
+            position,
+            radius,
+            brightness,
+            shine,
+            points,
+            alpha,
+            canvas,
+            color,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::LensFlare,
+            ColorParams::new([position[0], position[1], radius, brightness])
+                .with_b([shine, points, alpha, 0.0])
+                .with_color([color[0], color[1], color[2], 0.0])
+                .with_c([canvas[0], canvas[1], 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::EnergyBeam {
+            start,
+            end,
+            spread,
+            glow,
+            halo,
+            progress,
+            jitter,
+            canvas,
+            inner,
+            outer,
+            edge,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::EnergyBeam,
+            ColorParams::new([start[0], start[1], end[0], end[1]])
+                .with_b([spread, glow, halo, progress])
+                .with_c([canvas[0], canvas[1], 0.0, jitter])
+                .with_color([inner[0], inner[1], inner[2], 0.0])
+                .with_d([outer[0], outer[1], outer[2], 0.0])
+                .with_e([edge[0], edge[1], edge[2], 0.0]),
+            comp,
+        ),
+        PixelEffect::ShapeField {
+            size,
+            angle,
+            size_variance,
+            fade,
+            layers,
+            alpha,
+            seed,
+            canvas,
+            colors,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::ShapeField,
+            ColorParams::new([size, angle, size_variance, fade])
+                .with_b([layers, alpha, seed, 0.0])
+                .with_c([canvas[0], canvas[1], 0.0, 0.0])
+                .with_color([colors[0][0], colors[0][1], colors[0][2], 0.0])
+                .with_d([colors[1][0], colors[1][1], colors[1][2], 0.0])
+                .with_e([colors[2][0], colors[2][1], colors[2][2], 0.0]),
             comp,
         ),
         PixelEffect::ChannelMap {

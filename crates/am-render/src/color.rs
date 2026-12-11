@@ -298,6 +298,24 @@ pub enum ColorKind {
     /// `a`: strength, feather, 0, alpha; `b`: brightness, tint;
     /// `color.rgb`: the tint.
     FillBehind,
+    /// `diff`: the layer minus the composite, brightness kept positive.
+    Diff,
+    /// `glass`, `glass2`, `ominoglass`: a noise height field refracting what is
+    /// under it. `a`: radius uv, refract, spec, fill; `b`: light, shine,
+    /// canvas; `color.rgb`: the tint, `c.rgb`: the body colour.
+    Glass,
+    /// `spill-cleanup`: the key's channel pulled back to where the other two
+    /// sit. `a.x`: strength; `color.rgb`: the key.
+    SpillCleanup,
+    /// `lensflare`: a disc with ghosts along the axis. `a`: point uv, radius,
+    /// brightness; `b`: shine, point count, alpha, canvas; `color.rgb`: tint.
+    LensFlare,
+    /// `energybeam`: a line between two points, wobbling. `a`: start uv, end uv;
+    /// `b`: spread, glow, halo, progress; `c.w`: jitter; `color`/`c`/`d`.
+    EnergyBeam,
+    /// `shapefield`: scattered shapes stacked into a field. `a`: size, angle,
+    /// size variance, fade; `b`: layers, alpha, seed, 0; `color`/`c`/`d`.
+    ShapeField,
     /// A solid the layer is mapped onto. `a`: shape, rotation xyz in degrees;
     /// `b`: size xyz, camera distance; `c`: centre xyz, texture repeat x;
     /// `d`: repeat y, twirl, light intensity, ambient; `e`: light xy in points,
@@ -373,6 +391,12 @@ impl ColorKind {
             ColorKind::SpectralMap => 114,
             ColorKind::ChromaKeyAdv => 115,
             ColorKind::FillBehind => 116,
+            ColorKind::Diff => 117,
+            ColorKind::Glass => 118,
+            ColorKind::SpillCleanup => 119,
+            ColorKind::LensFlare => 120,
+            ColorKind::EnergyBeam => 121,
+            ColorKind::ShapeField => 122,
             ColorKind::Threshold => 15,
             ColorKind::Sharpen => 16,
             ColorKind::Kaleidoscope => 17,
@@ -963,6 +987,19 @@ fn hex_cell(p: vec2<f32>) -> vec4<f32> {
 }
 
 
+/// The distance to the segment `a`-`b`, which is what a beam is drawn from.
+fn seg_dist(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    let ab = b - a;
+    let t = clamp(dot(p - a, ab) / max(dot(ab, ab), 1.0e-6), 0.0, 1.0);
+    return length(p - (a + ab * t));
+}
+
+/// A cheap half-vector highlight: how squarely the bent normal faces the eye.
+fn specular(n: vec2<f32>, shine: f32) -> f32 {
+    let h = normalize(n + vec2<f32>(0.0, 1.0));
+    return pow(max(h.y, 0.0), max(shine, 0.1));
+}
+
 /// One channel out of a pixel, by the selector the channel effects write in
 /// their files: 0 red, 1 green, 2 blue, 3 alpha, anything else the luma.
 fn channel_of(c: vec4<f32>, which: f32) -> f32 {
@@ -1172,6 +1209,144 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     let mid = textureSampleLevel(t_input, samp, v.uv, 0.0);
 
     switch u.kind {
+        case 117u: {                                                     // diff
+            // The layer minus what is under it, brightness kept positive: the
+            // difference blend, as a colour effect.
+            let under = textureSampleLevel(t_comp, samp, v.uv, 0.0);
+            let a = mid.rgb / max(mid.a, 1.0e-4);
+            let b = under.rgb / max(under.a, 1.0e-4);
+            let out = abs(a - b);
+            let alpha = max(mid.a, under.a);
+            return vec4<f32>(out * alpha, alpha);
+        }
+        case 118u: {                                                     // glass
+            let canvas = max(u.b.zw, vec2<f32>(1.0));
+            let scale = 3.0 / max(u.a.x, 0.005);
+            // A slow noise field is the height of the glass; its slope is the
+            // normal, and the normal is what refracts and catches the light.
+            let h0 = fbm2(v.uv * scale, 4);
+            let e = 1.0 / max(canvas.x, 1.0);
+            let hx = fbm2((v.uv + vec2<f32>(e, 0.0)) * scale, 4);
+            let hy = fbm2((v.uv + vec2<f32>(0.0, e)) * scale, 4);
+            let n = vec2<f32>((hx - h0) / e, (hy - h0) / e) * 0.01;
+            let bent = v.uv + n * clamp(u.a.y, 0.0, 2.0) * 0.05;
+            let src = textureSampleLevel(t_input, samp, bent, 0.0);
+            var out = src.rgb;
+            let amount = clamp(u.a.w, 0.0, 1.0);
+            out = mix(out, u.color.rgb * src.a, amount);
+            let light = specular(n * 8.0, clamp(u.a.z, 1.0, 200.0));
+            out = out + u.color.rgb * light * clamp(u.b.x, 0.0, 4.0) * src.a;
+            out = out + u.c.rgb * (fbm2(bent * scale * 2.0, 2)) * clamp(u.b.y, 0.0, 4.0) * src.a * 0.1;
+            return vec4<f32>(out, src.a);
+        }
+        case 119u: {                                                     // spillcleanup
+            let srgb = mid.rgb / max(mid.a, 1.0e-4);
+            // The spill is how much of the key's channel rides above the other
+            // two: exactly the cast a green screen leaves on hair and edges.
+            let key = u.color.rgb / max(max(u.color.r, max(u.color.g, u.color.b)), 1.0e-4);
+            var spill = 0.0;
+            var out = srgb;
+            if (key.g >= key.r && key.g >= key.b) {
+                spill = max(srgb.g - max(srgb.r, srgb.b), 0.0);
+                out.g = srgb.g - spill * clamp(u.a.x, 0.0, 1.0);
+            } else if (key.b >= key.r) {
+                spill = max(srgb.b - max(srgb.r, srgb.g), 0.0);
+                out.b = srgb.b - spill * clamp(u.a.x, 0.0, 1.0);
+            } else {
+                spill = max(srgb.r - max(srgb.g, srgb.b), 0.0);
+                out.r = srgb.r - spill * clamp(u.a.x, 0.0, 1.0);
+            }
+            return vec4<f32>(out * mid.a, mid.a);
+        }
+        case 120u: {                                                     // lensflare
+            let p = u.a.xy;
+            // The radius comes in thousandths, like the point.
+            let r = max(u.a.z, 0.01) * 0.05;
+            let d = length(v.uv - p);
+            var out = mid.rgb;
+            // The disc, then a bright ring at its edge, then a tail of ghosts
+            // along the line through the middle of the frame.
+            let disc = 1.0 - smoothstep(r * 0.85, r, d);
+            let ring = smoothstep(r * 0.75, r, d) * (1.0 - smoothstep(r, r * 1.15, d));
+            var add = (disc + ring * 0.6) * clamp(u.a.w, 0.0, 8.0) * 0.1;
+            let shine = clamp(u.b.x, -1.0, 1.0);
+            if (shine != 0.0) {
+                let axis = p - vec2<f32>(0.5);
+                let count = max(u.b.y, 1.0);
+                for (var i = 1; i < 8; i = i + 1) {
+                    if (f32(i) > count) {
+                        break;
+                    }
+                    let q = p - axis * (f32(i) / count) * 2.0 * abs(shine);
+                    let dr = length(v.uv - q);
+                    let size = r * (0.15 + 0.1 * f32(i));
+                    add = add + (1.0 - smoothstep(size * 0.6, size, dr)) * 0.04;
+                }
+            }
+            let tint = u.color.rgb;
+            out = out + tint * add * clamp(u.b.z, 0.0, 1.0) * max(mid.a, 0.05);
+            return vec4<f32>(out, max(mid.a, min(add * 3.0, 1.0)));
+        }
+        case 121u: {                                                     // energybeam
+            let a0 = u.a.xy;
+            let b0 = u.a.zw;
+            // A beam wobbles: the horizontal noise is how the line breathes,
+            // the one along it is the crackle.
+            let along = clamp(dot(v.uv - a0, b0 - a0) / max(dot(b0 - a0, b0 - a0), 1.0e-6), 0.0, 1.0);
+            let wob = (vnoise(vec2<f32>(along * 90.0, 0.5)) - 0.5) * clamp(u.c.w, 0.0, 1.0) * 0.12;
+            let p = v.uv + vec2<f32>(wob, wob * 0.5);
+            let core = seg_dist(p, a0, b0);
+            let spread = max(u.b.x, 0.0) / 1000.0;
+            // `progress` is how far down the beam it has grown.
+            let grown = smoothstep(along - 0.02, along, clamp(u.b.w, 0.0, 1.0));
+            var add = 0.0;
+            var out = mid.rgb;
+            if (grown > 0.0) {
+                let core_line = 1.0 - smoothstep(0.0, spread * 0.35, core);
+                let glow = 1.0 - smoothstep(0.0, spread, core);
+                let halo = 1.0 - smoothstep(0.0, spread * 3.0, core);
+                let f = fbm2(vec2<f32>(along * 40.0, v.uv.y * 12.0), 3);
+                let colour = mix(u.color.rgb, u.c.rgb, clamp(f, 0.0, 1.0));
+                out = mix(out, colour, glow * grown * clamp(u.b.y, 0.0, 1.0));
+                add = core_line * grown + halo * clamp(u.b.z, 0.0, 1.0) * 0.3;
+            }
+            out = out + u.d.rgb * add * (1.0 - mid.a * 0.5);
+            return vec4<f32>(out, max(mid.a, min(add, 1.0)));
+        }
+        case 122u: {                                                     // shapefield
+            let aspect = max(u.b.w, 0.1);
+            let layers = clamp(u.b.x, 1.0, 24.0);
+            let seed = u.b.z;
+            let size = clamp(u.a.x, 0.01, 1.0) * 0.5;
+            let p = (v.uv - vec2<f32>(0.5)) * vec2<f32>(aspect, 1.0);
+            var out = mid.rgb;
+            var cover = 0.0;
+            for (var i = 0; i < 24; i = i + 1) {
+                if (f32(i) >= layers) {
+                    break;
+                }
+                let l = f32(i) / layers;
+                // Each layer is one shape somewhere in the frame, its size and
+                // angle scattered by the seed so the stack does not line up.
+                let r1 = fract(sin(dot(vec2<f32>(l, seed), vec2<f32>(12.9898, 78.233))) * 43758.5453);
+                let r2 = fract(sin(dot(vec2<f32>(l, seed + 3.7), vec2<f32>(39.3468, 11.135))) * 24634.6345);
+                let r3 = fract(sin(dot(vec2<f32>(l, seed + 9.1), vec2<f32>(73.1566, 52.235))) * 16317.1234);
+                let centre = (vec2<f32>(r1, r2) - vec2<f32>(0.5)) * 1.6;
+                let sz = size * (1.0 + (r3 - 0.5) * clamp(u.a.z, 0.0, 2.0) * 2.0);
+                let ang = clamp(u.a.y, -6.3, 6.3) + r3 * 3.1;
+                let q = p - centre;
+                let rot = vec2<f32>(q.x * cos(ang) - q.y * sin(ang), q.x * sin(ang) + q.y * cos(ang));
+                // A soft diamond: the shape field's mark, cheap and legible.
+                let d = abs(rot.x) + abs(rot.y);
+                let m = 1.0 - smoothstep(sz * 0.7, sz, d);
+                let fade = 1.0 - clamp(u.a.w, 0.0, 1.0) * l;
+                cover = max(cover, m * fade);
+            }
+            let tint = mix(u.color.rgb, u.c.rgb, cover);
+            out = mix(out, tint, cover * clamp(u.b.y, 0.0, 1.0));
+            return vec4<f32>(out, max(mid.a, cover * clamp(u.b.y, 0.0, 1.0)));
+        }
+
         case 111u: {                                                     // channelmap
             let s = mid;
             var out = vec4<f32>(
@@ -3728,6 +3903,207 @@ mod tests {
             ring
         );
         assert_eq!(out.get(4, 4)[3], 0, "far away stays empty");
+    }
+
+    /// The difference blend is the layer minus what is under it, kept
+    /// positive. Equal pixels go black, opposite pixels go white.
+    #[test]
+    fn diff_subtracts_the_backdrop() {
+        let gpu = gpu();
+        let n = 32;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [255, 255, 255, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let mut under = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = if x < n / 2 { 255 } else { 0 };
+                under.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::Diff,
+            ColorParams::default(),
+            Some(&gpu.upload(&under)),
+        ));
+        assert_eq!(out.get(8, 16)[0], 0, "same colour is no difference");
+        assert_eq!(out.get(24, 16)[0], 255, "opposite is full difference");
+    }
+
+    /// Glass tints what it refracts and picks up a highlight, but the shape of
+    /// the source still comes through.
+    #[test]
+    fn glass_tints_and_catches_the_light() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [60, 60, 60, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |light: f32, fill: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::Glass,
+                ColorParams::new([0.05, 0.2, 30.0, fill])
+                    .with_b([light, 0.0, n as f32, n as f32])
+                    .with_color([1.0, 0.0, 0.0, 0.0]),
+                None,
+            ))
+        };
+        let lit = at(3.0, 0.0);
+        let dark = at(0.0, 0.0);
+        let p = lit.get(32, 32);
+        assert_eq!(p[3], 255, "stays opaque");
+        assert!(
+            p[0] > dark.get(32, 32)[0],
+            "the light adds something, got {p:?}"
+        );
+
+        // The tint is what colours the glass.
+        let tinted = at(0.0, 1.0);
+        let t = tinted.get(32, 32);
+        assert!(t[0] > t[1] && t[0] > t[2], "tinted red, got {t:?}");
+    }
+
+    /// Spill cleanup pulls the key's channel back to where the other two sit;
+    /// a neutral pixel is left alone.
+    #[test]
+    fn spill_cleanup_removes_the_cast() {
+        let gpu = gpu();
+        let n = 32;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(
+                    x,
+                    y,
+                    if x < n / 2 {
+                        [120, 200, 120, 255]
+                    } else {
+                        [120, 120, 120, 255]
+                    },
+                );
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::SpillCleanup,
+            ColorParams::new([1.0, 0.0, 0.0, 0.0]).with_color([0.0, 1.0, 0.0, 0.0]),
+            None,
+        ));
+        assert_eq!(out.get(8, 16)[1], 120, "the green cast is gone");
+        assert_eq!(out.get(8, 16)[0], 120, "the rest is untouched");
+        assert_eq!(out.get(24, 16), src.get(24, 16), "neutral stays neutral");
+    }
+
+    /// A lens flare is brightest at its position and dies away from it.
+    #[test]
+    fn lens_flare_falls_off_from_its_point() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [0, 0, 0, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::LensFlare,
+            ColorParams::new([0.5, 0.5, 1.0, 3.0])
+                .with_b([0.0, 0.0, 1.0, 0.0])
+                .with_color([1.0, 0.0, 0.0, 0.0]),
+            None,
+        ));
+        let centre = out.get(32, 32)[0];
+        let edge = out.get(2, 2)[0];
+        assert!(
+            centre > edge + 10,
+            "centre {centre} brighter than edge {edge}"
+        );
+        assert!(out.get(32, 32)[1] < out.get(32, 32)[0], "tinted red");
+    }
+
+    /// An energy beam lights the line between its points and nothing else.
+    #[test]
+    fn energy_beam_draws_a_line() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [0, 0, 0, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::EnergyBeam,
+            ColorParams::new([0.3, 0.5, 0.7, 0.5])
+                .with_b([40.0, 1.0, 0.0, 1.0])
+                .with_c([0.0, 0.0, 0.0, 0.0])
+                .with_color([1.0, 0.5, 1.0, 0.0])
+                .with_d([1.0, 0.5, 1.0, 0.0]),
+            None,
+        ));
+        // The middle of the line is bright; a corner well off it is not.
+        let mid = (32 * 32 + 32) * 4;
+        let _ = mid;
+        let on = out.get(32, 32);
+        let off = out.get(32, 4);
+        assert!(on[0] > off[0] + 20, "line {on:?} brighter than off {off:?}");
+        assert!(on[3] > 0, "the beam carries its own alpha");
+    }
+
+    /// The shape field scatters shapes, so some of the frame is covered and
+    /// some is left as it was.
+    #[test]
+    fn shape_field_scatters_its_shapes() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [0, 0, 0, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::ShapeField,
+            ColorParams::new([0.3, 0.0, 0.0, 0.5])
+                .with_b([8.0, 1.0, 2.0, 1.0])
+                .with_color([1.0, 0.0, 0.0, 0.0])
+                .with_d([0.0, 1.0, 0.0, 0.0])
+                .with_e([0.0, 0.0, 1.0, 0.0]),
+            None,
+        ));
+        let mut lit = 0;
+        for y in 0..n {
+            for x in 0..n {
+                if out.get(x, y)[0] > 40 {
+                    lit += 1;
+                }
+            }
+        }
+        assert!(lit > 20, "some of it is covered, got {lit}");
+        assert!(lit < n * n, "and some of it is not");
     }
 
     /// A channel map is a wiring job: what goes in on one channel comes out on
