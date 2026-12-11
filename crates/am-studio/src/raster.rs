@@ -1167,6 +1167,77 @@ fn pixel_effects(
                     mirror: float("mirror", 0.0) > 0.5,
                 },
                 EffectKind::TextSpacing | EffectKind::TextProgress => return None,
+                EffectKind::HexArray => {
+                    let colour = |name: &str, d: Color| {
+                        effect.prop(name).map(|p| p.as_color_at(t)).unwrap_or(d)
+                    };
+                    let c1 = colour("color1", Color::rgba(0.0, 0.0, 1.0, 1.0));
+                    let c2 = colour("color2", Color::rgba(1.0, 0.0, 0.0, 1.0));
+                    let c3 = colour("color3", Color::rgba(0.0, 1.0, 0.0, 1.0));
+                    PixelEffect::HexArray {
+                        size: float("size", 10.0),
+                        stretch: float("stretch", 1.0),
+                        line_width: float("lineWidth", 0.1),
+                        feather: float("feather", 0.05),
+                        angle: float("angle", 0.0),
+                        seed: float("test", 0.0),
+                        mode: float("colorMode", 1.0),
+                        color1: [c1.r, c1.g, c1.b],
+                        color2: [c2.r, c2.g, c2.b],
+                        color3: [c3.r, c3.g, c3.b],
+                    }
+                }
+                EffectKind::HexWarp => {
+                    let stretch = effect
+                        .prop("stretch")
+                        .map(|p| p.as_point_at(t))
+                        .unwrap_or([1.0, 1.0]);
+                    let mode = if effect.id.ends_with("hextile") {
+                        0.0
+                    } else if effect.id.ends_with("hexrotate") {
+                        1.0
+                    } else {
+                        2.0
+                    };
+                    PixelEffect::HexWarp {
+                        mode,
+                        size: float("size", 30.0) * 0.1,
+                        rotate: float("rotate", 45.0),
+                        strength: float("strength", 0.1) + (stretch[0] - 1.0) * 0.0,
+                        angle: float("angle", 0.0) + float("warpAngle", 0.0),
+                        seed: float("seed", 0.0),
+                    }
+                }
+                EffectKind::BlockNoise => {
+                    let offset = effect
+                        .prop("position")
+                        .map(|p| p.as_point_at(t))
+                        .map(|p| [p[0] / 1000.0, p[1] / 1000.0])
+                        .unwrap_or([0.0, 0.0]);
+                    PixelEffect::BlockNoise {
+                        size: float("size", 20.0),
+                        stretch: float("stretch", 0.0),
+                        amount: float("amount", 0.25),
+                        overshoot: float("overshoot", 2.0),
+                        mono: float("mono", 0.0) > 0.5,
+                        extremes: float("extremes", 0.0) > 0.5,
+                        offset,
+                    }
+                }
+                EffectKind::Grunge => {
+                    let tint = effect
+                        .prop("t1color")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(1.0, 0.33, 0.4, 1.0));
+                    PixelEffect::Grunge {
+                        strength: float("strength", 0.35),
+                        grain: float("t1grain", 1.0),
+                        scale: float("t1scale", 1.0),
+                        burn: float("t1burn", 0.5),
+                        seed: float("t1offset", 0.0),
+                        tint: [tint.r, tint.g, tint.b],
+                    }
+                }
                 EffectKind::Tunnel => {
                     let centre = effect
                         .prop("center")

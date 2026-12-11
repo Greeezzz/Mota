@@ -234,6 +234,20 @@ pub enum ColorKind {
     /// `pagecurl`: the sheet curled from one edge. `a`: progress, radius,
     /// angle, alpha; `b`: back alpha, shine, shadow; `color`: back colour.
     PageCurl,
+    /// `hexarray`: a honeycomb filled by a colour per cell. `a`: size,
+    /// stretch, line width, feather; `b`: angle, seed; `color`/`c`/`d`: the
+    /// three colours; `e.w`: which colouring mode.
+    HexArray,
+    /// `hextile`, `hexrotate`, `hexshift`: the layer cut into a honeycomb.
+    /// `a`: mode (0 tile, 1 rotate, 2 shift), size, rotate degrees, strength;
+    /// `b`: angle, seed, 0, 0.
+    HexWarp,
+    /// `blocknoise`: square blocks of noise over the layer. `a`: size, stretch,
+    /// amount, overshoot; `b`: mono, extremes, position xy.
+    BlockNoise,
+    /// `grunge`: grain and burn from two procedural layers. `a`: strength,
+    /// grain, scale, burn; `b`: seed, 0, 0, 0; `color.rgb`: the tint.
+    Grunge,
     /// A solid the layer is mapped onto. `a`: shape, rotation xyz in degrees;
     /// `b`: size xyz, camera distance; `c`: centre xyz, texture repeat x;
     /// `d`: repeat y, twirl, light intensity, ambient; `e`: light xy in points,
@@ -289,6 +303,10 @@ impl ColorKind {
             ColorKind::Rays => 93,
             ColorKind::Lightning => 94,
             ColorKind::PageCurl => 95,
+            ColorKind::HexArray => 96,
+            ColorKind::HexWarp => 97,
+            ColorKind::BlockNoise => 98,
+            ColorKind::Grunge => 99,
             ColorKind::Threshold => 15,
             ColorKind::Sharpen => 16,
             ColorKind::Kaleidoscope => 17,
@@ -835,6 +853,33 @@ fn sd_box(p: vec3<f32>, h: vec3<f32>) -> f32 {
     return length(max(q, vec3<f32>(0.0))) + min(max(q.x, max(q.y, q.z)), 0.0);
 }
 
+
+// ---- hexagonal lattices ---------------------------------------------------
+//
+// One cell is a hexagon lying on its side, with centres on two interleaved
+// rectangular grids — the cheapest way to get a seamless honeycomb without a
+// loop per pixel.
+
+fn hex_sd(p: vec2<f32>) -> f32 {
+    let q = abs(p);
+    return max(q.x * 0.8660254 + q.y * 0.5, q.y) - 0.5;
+}
+
+/// `xy`: position inside the cell, about -0.5 .. 0.5. `zw`: which cell.
+fn hex_cell(p: vec2<f32>) -> vec4<f32> {
+    let r = vec2<f32>(1.0, 1.7320508);
+    let a = fmod2(p, r);
+    let b = fmod2(p - r * 0.5, r);
+    var cell = a;
+    var off = vec2<f32>(0.0);
+    if (length(a - r * 0.5) > length(b - r * 0.5)) {
+        cell = b;
+        off = r * 0.5;
+    }
+    let id = floor((p - off) / r);
+    return vec4<f32>(cell - r * 0.5, id);
+}
+
 fn sd_box2(p: vec2<f32>, h: vec2<f32>) -> f32 {
     let q = abs(p) - h;
     return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0);
@@ -1015,6 +1060,96 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     let mid = textureSampleLevel(t_input, samp, v.uv, 0.0);
 
     switch u.kind {
+        case 96u: {                                                      // hexarray
+            let size = max(u.a.x, 0.5);
+            var c = v.uv * u.b.y * size;
+            c = rotate(c, u.b.x * 0.0174533);
+            let cell = hex_cell(c / vec2<f32>(1.0, max(u.a.y, 0.05)));
+            let id = cell.zw;
+            let h = rand2(id);
+            let h2 = rand2(id + vec2<f32>(11.3, 4.7));
+            var fill = mix(u.color.rgb, u.c.rgb, step(0.5, h));
+            if (u.e.w > 0.5 && u.e.w < 1.5) {
+                fill = mix(u.color.rgb, u.c.rgb, h);
+            } else if (u.e.w >= 1.5) {
+                fill = mix(mix(u.color.rgb, u.c.rgb, h), u.d.rgb, h2 * 0.5);
+            }
+            // The line sits just inside the cell boundary. `lineWidth` is a
+            // fraction of the cell, so a big grid still gets thin lines.
+            let width = max(u.a.z, 0.0) * 0.25;
+            let feather = max(u.a.w, 0.001);
+            let d = hex_sd(cell.xy);
+            let edge = 1.0 - smoothstep(-width - feather, -width, d);
+            var alpha = 1.0;
+            if (u.a.z > 0.0) {
+                alpha = edge;
+            }
+            alpha = alpha * max(mid.a, 0.0);
+            return vec4<f32>(fill * alpha, alpha);
+        }
+        case 97u: {                                                      // hextile
+            let size = max(u.a.y, 0.5);
+            var c = v.uv * size;
+            c = rotate(c, u.b.x * 0.0174533);
+            let cell = hex_cell(c);
+            let id = cell.zw;
+            var local = cell.xy;
+            let mode = u32(clamp(u.a.x, 0.0, 2.0));
+            if (mode == 1u) {
+                // Each cell's own content turned: the honeycomb stays put, the
+                // picture inside every cell spins.
+                local = rotate(local, u.a.z * 0.0174533);
+            } else if (mode == 2u) {
+                // Each cell shoves its content by its own hash, so the grid
+                // shivers apart at the seams.
+                let hx = rand2(id + vec2<f32>(u.b.y, 0.0));
+                let hy = rand2(id + vec2<f32>(3.1, u.b.y));
+                local = local + (vec2<f32>(hx, hy) - 0.5) * u.a.w * 2.0;
+            }
+            return textureSampleLevel(t_input, samp, clamp(local + 0.5, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+        }
+        case 98u: {                                                      // blocknoise
+            let size = max(u.a.x, 0.5);
+            let stretch = max(1.0 + u.a.y, 0.05);
+            let p = (v.uv + u.b.zw) * vec2<f32>(size, size / stretch);
+            let block = floor(p);
+            var n = vec3<f32>(rand2(block));
+            if (u.b.x < 0.5) {
+                // Colour: a block's three channels are three different hashes.
+                n = vec3<f32>(
+                    rand2(block),
+                    rand2(block + vec2<f32>(7.0, 0.0)),
+                    rand2(block + vec2<f32>(19.0, 0.0)),
+                );
+            }
+            let amount = u.a.z * (1.0 + u.a.w * 0.5);
+            let srgb = mid.rgb / max(mid.a, 1.0e-3);
+            var out = srgb + (n - 0.5) * amount;
+            if (u.b.y > 0.5) {
+                // Extremes pushes each block to black or white.
+                out = select(vec3<f32>(0.0), vec3<f32>(1.0), out > vec3<f32>(0.5));
+            }
+            return vec4<f32>(clamp(out, vec3<f32>(0.0), vec3<f32>(1.0)) * mid.a, mid.a);
+        }
+        case 99u: {                                                      // grunge
+            let scale = max(u.a.z, 0.01);
+            let oct = 5;
+            let p = v.uv * scale * 6.0 + vec2<f32>(u.b.x);
+            let grain1 = fbm2(p, oct);
+            let grain2 = fbm2(p * 2.3 + vec2<f32>(31.7, 8.1), oct);
+            // Two textures' worth of grain, each with its own contrast and burn:
+            // a positive burn darkens, a negative one lifts.
+            let g1 = smoothstep(0.5 - u.a.y * 0.1, 0.5 + u.a.y * 0.1, grain1) * u.a.x;
+            let g2r = smoothstep(0.5 - u.a.y * 0.05, 0.5 + u.a.y * 0.05, grain2);
+            let burn = u.a.w;
+            let srgb = mid.rgb / max(mid.a, 1.0e-3);
+            var out = mix(srgb, u.color.rgb, g1 * clamp(abs(burn), 0.0, 1.0));
+            // The lift is scaled by the strength as well; without that, zero
+            // strength still shifted the whole picture by half a grain.
+            out = clamp(out + (g2r - 0.5) * burn * 0.5 * u.a.x, vec3<f32>(0.0), vec3<f32>(1.0));
+            return vec4<f32>(out * mid.a, mid.a);
+        }
+
         case 92u: {                                                      // tunnel
             let centre = u.b.xy;
             let d = v.uv - centre;
@@ -3182,6 +3317,172 @@ mod tests {
             ring
         );
         assert_eq!(out.get(4, 4)[3], 0, "far away stays empty");
+    }
+
+    /// The honeycomb fills its cells with more than one colour and draws its
+    /// lines: a single flat tone would mean the grid never made it out.
+    #[test]
+    fn hex_array_paints_a_honeycomb() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [255, 255, 255, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |line_width: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::HexArray,
+                ColorParams::new([6.0, 1.0, line_width, 0.05])
+                    .with_b([0.0, 1.0, 0.0, 0.0])
+                    .with_color([1.0, 0.0, 0.0, 0.0])
+                    .with_c([0.0, 1.0, 0.0, 0.0])
+                    .with_d([0.0, 0.0, 1.0, 0.0])
+                    .with_e([0.0, 0.0, 0.0, 1.0]),
+                None,
+            ))
+        };
+        let filled = at(0.0);
+        let mut tones = std::collections::BTreeSet::new();
+        for y in 0..n {
+            for x in 0..n {
+                tones.insert(filled.get(x, y)[1]);
+            }
+        }
+        assert!(
+            tones.len() > 4,
+            "cells take several colours, got {}",
+            tones.len()
+        );
+
+        // With a line width, part of the frame has to be empty.
+        let lined = at(0.3);
+        let empty = (0..n)
+            .flat_map(|y| (0..n).map(move |x| (x, y)))
+            .filter(|&(x, y)| lined.get(x, y)[3] < 100)
+            .count();
+        assert!(empty > 100, "the lines leave gaps, got {empty}");
+    }
+
+    /// A hex tile cuts the picture into cells: a smooth gradient comes back as a
+    /// handful of flat patches instead of a ramp.
+    #[test]
+    fn hex_tile_cuts_the_picture_into_cells() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = (x * 255 / (n - 1)) as u8;
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::HexWarp,
+            ColorParams::new([0.0, 6.0, 0.0, 0.0]).with_b([0.0, 0.0, 0.0, 0.0]),
+            None,
+        ));
+        let mut tones = std::collections::BTreeSet::new();
+        for y in 0..n {
+            for x in 0..n {
+                tones.insert(out.get(x, y)[0]);
+            }
+        }
+        // The source has 64 tones; the cells keep one tone each and repeat it.
+        assert!(tones.len() > 4, "some tone survives, got {}", tones.len());
+        assert!(
+            tones.len() < 40,
+            "but far fewer than a ramp, got {}",
+            tones.len()
+        );
+        assert_ne!(out.get(4, 32)[0], src.get(4, 32)[0], "the cut is visible");
+    }
+
+    /// Block noise works in blocks: a pixel and its neighbour share a value, and
+    /// two blocks apart they generally do not.
+    #[test]
+    fn block_noise_varies_by_block() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [128, 128, 128, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |amount: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::BlockNoise,
+                ColorParams::new([8.0, 0.0, amount, 0.0]).with_b([1.0, 0.0, 0.0, 0.0]),
+                None,
+            ))
+        };
+        let flat = at(0.0);
+        let changed = (0..n)
+            .flat_map(|y| (0..n).map(move |x| (x, y)))
+            .filter(|&(x, y)| flat.get(x, y)[0] != 128)
+            .count();
+        assert!(
+            changed < 20,
+            "no amount is nearly a pass-through, got {changed}"
+        );
+
+        let noisy = at(1.0);
+        assert_eq!(noisy.get(4, 4), noisy.get(6, 4), "one block is one value");
+        let blocks = [noisy.get(4, 4)[0], noisy.get(20, 4)[0], noisy.get(36, 4)[0]];
+        assert!(
+            blocks.iter().any(|&v| v != blocks[0]),
+            "different blocks differ, got {blocks:?}"
+        );
+    }
+
+    /// Grunge at zero strength leaves the picture alone; at full strength it
+    /// puts grain on it.
+    #[test]
+    fn grunge_grains_at_strength() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [128, 100, 90, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |strength: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::Grunge,
+                ColorParams::new([strength, 1.0, 1.0, 0.5])
+                    .with_b([0.0, 0.0, 0.0, 0.0])
+                    .with_color([0.1, 0.05, 0.05, 0.0]),
+                None,
+            ))
+        };
+        let clean = at(0.0);
+        let touched = (0..n)
+            .flat_map(|y| (0..n).map(move |x| (x, y)))
+            .filter(|&(x, y)| clean.get(x, y) != src.get(x, y))
+            .count();
+        assert!(touched < 50, "no strength, almost no grain, got {touched}");
+
+        let dirty = at(1.0);
+        let grained = (0..n)
+            .flat_map(|y| (0..n).map(move |x| (x, y)))
+            .filter(|&(x, y)| dirty.get(x, y) != src.get(x, y))
+            .count();
+        assert!(grained > 1000, "strength grains it, got {grained}");
     }
 
     /// A tunnel repeats the layer round its middle, so a flat colour stays flat

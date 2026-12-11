@@ -282,6 +282,14 @@ pub enum EffectKind {
     Lightning,
     /// `pagecurl`: the sheet curled from one edge.
     PageCurl,
+    /// `hexarray`: a honeycomb painted a colour per cell.
+    HexArray,
+    /// `hextile`, `hexrotate`, `hexshift`: the layer cut into a honeycomb.
+    HexWarp,
+    /// `blocknoise`: square blocks of noise over the layer.
+    BlockNoise,
+    /// `grunge`: grain and burn.
+    Grunge,
     /// `cube`, `ellipsoid`, `torus`…: a solid the layer is mapped onto.
     Shape3D,
     /// Recognised id, but no renderer yet. The layer is drawn unaltered so the
@@ -483,6 +491,14 @@ pub fn classify(effect_id: &str) -> EffectKind {
         "com.alightcreative.effects.rays" => EffectKind::Rays,
         "com.alightcreative.effects.lightning" => EffectKind::Lightning,
         "com.alightcreative.effects.pagecurl" => EffectKind::PageCurl,
+        "com.alightcreative.effects.hexarray" => EffectKind::HexArray,
+        "com.alightcreative.effects.hextile"
+        | "com.alightcreative.effects.hexrotate"
+        | "com.alightcreative.effects.hexshift" => EffectKind::HexWarp,
+        "com.alightcreative.effects.blocknoise" | "com.alightcreative.effects.blocknoise2" => {
+            EffectKind::BlockNoise
+        }
+        "com.alightcreative.effects.grunge" => EffectKind::Grunge,
         // The whole solid family shares one pass: the shape is a number in the
         // uniform, not a different shader.
         "com.alightcreative.effects.cube"
@@ -1095,6 +1111,49 @@ pub enum PixelEffect {
         shadow: f32,
         back_color: [f32; 3],
     },
+    /// `size`, `stretch`, `line_width`, `feather`, `angle`, `seed`,
+    /// `mode`, and the three colours.
+    HexArray {
+        size: f32,
+        stretch: f32,
+        line_width: f32,
+        feather: f32,
+        angle: f32,
+        seed: f32,
+        mode: f32,
+        color1: [f32; 3],
+        color2: [f32; 3],
+        color3: [f32; 3],
+    },
+    /// `mode` 0 tile, 1 rotate, 2 shift; `size`, `rotate`, `strength`,
+    /// `angle`, `seed`.
+    HexWarp {
+        mode: f32,
+        size: f32,
+        rotate: f32,
+        strength: f32,
+        angle: f32,
+        seed: f32,
+    },
+    /// `size`, `stretch`, `amount`, `overshoot`, `mono`, `extremes`, `offset`.
+    BlockNoise {
+        size: f32,
+        stretch: f32,
+        amount: f32,
+        overshoot: f32,
+        mono: bool,
+        extremes: bool,
+        offset: [f32; 2],
+    },
+    /// `strength`, `grain`, `scale`, `burn`, `seed`, `tint`.
+    Grunge {
+        strength: f32,
+        grain: f32,
+        scale: f32,
+        burn: f32,
+        seed: f32,
+        tint: [f32; 3],
+    },
     /// `shape` is the index the shader's distance field switches on; the rest
     /// is where it sits, how big it is, and how the layer wraps it.
     Shape3D {
@@ -1539,6 +1598,79 @@ pub fn apply_one(
                 .with_b([paper[0], paper[1], paper[2], 0.0])
                 .with_color([ink[0], ink[1], ink[2], 0.0])
                 .with_layer(layer),
+            comp,
+        ),
+        PixelEffect::HexArray {
+            size,
+            stretch,
+            line_width,
+            feather,
+            angle,
+            seed,
+            mode,
+            color1,
+            color2,
+            color3,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::HexArray,
+            ColorParams::new([size, stretch, line_width, feather])
+                .with_b([angle, seed, 0.0, 0.0])
+                .with_color([color1[0], color1[1], color1[2], 0.0])
+                .with_c([color2[0], color2[1], color2[2], 0.0])
+                .with_d([color3[0], color3[1], color3[2], 0.0])
+                .with_e([0.0, 0.0, 0.0, mode]),
+            comp,
+        ),
+        PixelEffect::HexWarp {
+            mode,
+            size,
+            rotate,
+            strength,
+            angle,
+            seed,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::HexWarp,
+            ColorParams::new([mode, size, rotate, strength]).with_b([angle, seed, 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::BlockNoise {
+            size,
+            stretch,
+            amount,
+            overshoot,
+            mono,
+            extremes,
+            offset,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::BlockNoise,
+            ColorParams::new([size, stretch, amount, overshoot]).with_b([
+                if mono { 1.0 } else { 0.0 },
+                if extremes { 1.0 } else { 0.0 },
+                offset[0],
+                offset[1],
+            ]),
+            comp,
+        ),
+        PixelEffect::Grunge {
+            strength,
+            grain,
+            scale,
+            burn,
+            seed,
+            tint,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Grunge,
+            ColorParams::new([strength, grain, scale, burn])
+                .with_b([seed, 0.0, 0.0, 0.0])
+                .with_color([tint[0], tint[1], tint[2], 0.0]),
             comp,
         ),
         PixelEffect::Tunnel {
