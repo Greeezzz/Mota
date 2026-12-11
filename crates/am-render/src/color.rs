@@ -92,6 +92,8 @@ pub enum ColorKind {
     Tile,
     /// `a`: strength, radius fraction.
     Swirl,
+    /// `a`: radius, amount, threshold.
+    UnsharpMask,
     /// `a.x`: fill 0..1. `lift`, which copies the backdrop into the layer —
     /// weighted by the layer's own coverage — so a full-canvas rect with
     /// `fill=0` is a pass-through of everything beneath it, and the effects
@@ -134,6 +136,7 @@ impl ColorKind {
             ColorKind::Mirror => 29,
             ColorKind::Tile => 30,
             ColorKind::Swirl => 31,
+            ColorKind::UnsharpMask => 32,
         }
     }
 }
@@ -538,6 +541,22 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     let mid = textureSampleLevel(t_input, samp, v.uv, 0.0);
 
     switch u.kind {
+        case 32u: {                                                      // unsharpmask
+            let texel = 1.0 / u.b.xy;
+            let r = max(u.a.x, 0.001) * 8.0 * texel;
+            let blur = (
+                textureSampleLevel(t_input, samp, v.uv + vec2<f32>(r.x, 0.0), 0.0)
+                + textureSampleLevel(t_input, samp, v.uv - vec2<f32>(r.x, 0.0), 0.0)
+                + textureSampleLevel(t_input, samp, v.uv + vec2<f32>(0.0, r.y), 0.0)
+                + textureSampleLevel(t_input, samp, v.uv - vec2<f32>(0.0, r.y), 0.0)
+            ) * 0.25;
+            let detail = mid.rgb - blur.rgb;
+            // Only the part of the detail above the threshold is boosted, which
+            // is what keeps flat areas from turning into noise.
+            let gate = smoothstep(vec3<f32>(u.a.z), vec3<f32>(u.a.z + 0.02), abs(detail));
+            let c = mid.rgb + detail * gate * u.a.y;
+            return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(mid.a)), mid.a);
+        }
         case 27u: {                                                      // noise
             let px = floor(v.uv * u.b.xy);
             let seed = u.a.w;
@@ -1446,6 +1465,60 @@ mod tests {
             None,
         ));
         assert_eq!(out.get(20, 20), src.get(20, 20), "no strength, no change");
+    }
+
+    /// The unsharp mask has to lift the detail but leave flat areas alone: the
+    /// threshold is what separates it from a plain sharpen.
+    #[test]
+    fn unsharp_mask_boosts_detail_and_spares_flat_areas() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                // Flat left half, fine stripes on the right.
+                let v = if x < n / 2 {
+                    128
+                } else if (x / 2) % 2 == 0 {
+                    96
+                } else {
+                    160
+                };
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let run = |threshold: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::UnsharpMask,
+                ColorParams::new([0.02, 0.8, threshold, 0.0])
+                    .with_b([n as f32, n as f32, 0.0, 0.0]),
+                None,
+            ))
+        };
+
+        let boosted = run(0.0);
+        let flat_before = src.get(10, 32)[0] as i32;
+        let flat_after = boosted.get(10, 32)[0] as i32;
+        assert!(
+            (flat_after - flat_before).abs() <= 2,
+            "a flat area should not move: {flat_before} -> {flat_after}"
+        );
+        let stripe_before = src.get(n - 3, 32)[0] as i32;
+        let stripe_after = boosted.get(n - 3, 32)[0] as i32;
+        assert!(
+            (stripe_after - 128).abs() >= (stripe_before - 128).abs(),
+            "stripes should gain contrast: {stripe_before} -> {stripe_after}"
+        );
+
+        let gated = run(1.0);
+        assert_eq!(
+            gated.get(n - 3, 32),
+            src.get(n - 3, 32),
+            "a threshold above every edge turns the effect off"
+        );
     }
 
     // ------------------------------------------------------------- tier A #2

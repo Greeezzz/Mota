@@ -152,6 +152,9 @@ pub enum EffectKind {
     Tile,
     /// `swirl`: rotates the layer about its centre, fading with radius.
     Swirl,
+    /// `unsharpmask`: sharpen, but only where the local contrast clears a
+    /// threshold.
+    UnsharpMask,
     /// Recognised id, but no renderer yet. The layer is drawn unaltered so the
     /// preview stays usable instead of showing nothing.
     Unsupported,
@@ -204,6 +207,7 @@ pub fn classify(effect_id: &str) -> EffectKind {
         "com.alightcreative.effects.swirl" | "com.alightcreative.effects.swirl2" => {
             EffectKind::Swirl
         }
+        "com.alightcreative.effects.unsharpmask" => EffectKind::UnsharpMask,
         _ => EffectKind::Unsupported,
     }
 }
@@ -332,6 +336,13 @@ pub enum PixelEffect {
     Swirl {
         strength: f32,
         radius: f32,
+    },
+    /// `a`: radius, amount, threshold; `b.xy`: canvas size in pixels.
+    UnsharpMask {
+        radius: f32,
+        amount: f32,
+        threshold: f32,
+        pixels: [f32; 2],
     },
     Kaleidoscope {
         segments: f32,
@@ -653,6 +664,19 @@ pub fn apply_one(
             input,
             ColorKind::Swirl,
             ColorParams::new([strength, radius, 0.0, 0.0]).with_layer(layer),
+            comp,
+        ),
+        PixelEffect::UnsharpMask {
+            radius,
+            amount,
+            threshold,
+            pixels,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::UnsharpMask,
+            ColorParams::new([radius, amount, threshold, 0.0])
+                .with_b([pixels[0], pixels[1], 0.0, 0.0]),
             comp,
         ),
         PixelEffect::Kaleidoscope {

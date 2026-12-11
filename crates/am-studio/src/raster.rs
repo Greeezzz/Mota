@@ -977,6 +977,12 @@ fn pixel_effects(
                     angle: float("angle", 0.0),
                     mirror: float("mirror", 0.0) > 0.5,
                 },
+                EffectKind::UnsharpMask => PixelEffect::UnsharpMask {
+                    radius: float("strength", 0.02),
+                    amount: float("amount", 0.5),
+                    threshold: float("threshold", 0.5) * 0.5,
+                    pixels,
+                },
                 EffectKind::Swirl => PixelEffect::Swirl {
                     strength: float("strength", 0.1),
                     radius: float("radius", 0.3),

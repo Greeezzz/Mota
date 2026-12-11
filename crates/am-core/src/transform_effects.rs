@@ -52,12 +52,25 @@ pub const SWING2: &str = "com.alightcreative.effects.swing2";
 pub const OSCILLATE3: &str = "com.alightcreative.effects.oscillate3";
 pub const SCALE_ASSIST: &str = "com.alightcreative.effects.scaleassist";
 pub const FADE: &str = "com.alightcreative.effects.fade";
+pub const BLINK: &str = "com.alightcreative.effects.blink";
+pub const BLINK2: &str = "com.alightcreative.effects.blink2";
+pub const FLICKER: &str = "com.alightcreative.effects.flicker";
+pub const FLICKER2: &str = "com.alightcreative.effects.flicker2";
 pub const RANDOM_DISPLACE: &str = "com.alightcreative.effects.randomdisplace";
 
 pub fn is_transform_effect(id: &str) -> bool {
     matches!(
         id,
-        SHAKE2 | SWING2 | OSCILLATE3 | SCALE_ASSIST | FADE | RANDOM_DISPLACE
+        SHAKE2
+            | SWING2
+            | OSCILLATE3
+            | SCALE_ASSIST
+            | FADE
+            | RANDOM_DISPLACE
+            | BLINK
+            | BLINK2
+            | FLICKER
+            | FLICKER2
     )
 }
 
@@ -71,6 +84,10 @@ pub fn apply(effects: &[Effect], xf: &mut TransformSample, env: &Env, t: f32) {
             SCALE_ASSIST => scale_assist(effect, xf, t),
             RANDOM_DISPLACE => random_displace(effect, xf, t),
             FADE => fade(effect, xf, env, t),
+            BLINK => blink(effect, xf, env, t, false),
+            BLINK2 => blink(effect, xf, env, t, true),
+            FLICKER => flicker(effect, xf, env, t, false),
+            FLICKER2 => flicker(effect, xf, env, t, true),
             _ => {}
         }
     }
@@ -127,6 +144,50 @@ fn fade(effect: &Effect, xf: &mut TransformSample, env: &Env, t: f32) {
         alpha *= ease_in_out_quad((1.0 - env.time) / fade_out);
     }
     xf.opacity = (xf.opacity as f64 * alpha) as f32;
+}
+
+/// `blink` / `blink2` — square and smooth opacity gates at `freq` per second.
+///
+/// Both catalogue entries carry only `freq`, so there is nothing else to read.
+/// `blink` is an on/off square; `blink2` is the same rate with a cosine ramp,
+/// which is what the second variant is for in the presets that use it (a soft
+/// pulse rather than a strobe).
+fn blink(effect: &Effect, xf: &mut TransformSample, env: &Env, t: f32, smooth: bool) {
+    let freq = number(effect, "freq", 2.0, t) as f64;
+    if freq <= 0.0 {
+        return;
+    }
+    let phase = (env.seconds() * freq).rem_euclid(1.0);
+    let alpha = if smooth {
+        0.5 - 0.5 * (std::f64::consts::TAU * phase).cos()
+    } else if phase < 0.5 {
+        1.0
+    } else {
+        0.0
+    };
+    xf.opacity = (xf.opacity as f64 * alpha) as f32;
+}
+
+/// `flicker` / `flicker2` — a seeded random dip in opacity, re-drawn `freq`
+/// times a second, never dimmer than `1 - mag`.
+///
+/// The catalogue also lists `basis`, a selector with no documented meaning and
+/// no other parameters to hint at it; both entries behave the same here.
+fn flicker(effect: &Effect, xf: &mut TransformSample, env: &Env, t: f32, _second: bool) {
+    let freq = number(effect, "freq", 7.0, t) as f64;
+    let mag = number(effect, "mag", 0.75, t) as f64;
+    let seed = number(effect, "seed", 0.0, t) as f64;
+    if freq <= 0.0 || mag <= 0.0 {
+        return;
+    }
+    let tick = (env.seconds() * freq).floor();
+    let noise = fract((tick * 12.9898 + seed).sin() * 43758.5453);
+    let alpha = 1.0 - noise * mag.clamp(0.0, 1.0);
+    xf.opacity = (xf.opacity as f64 * alpha) as f32;
+}
+
+fn fract(v: f64) -> f64 {
+    v - v.floor()
 }
 
 /// `shake2` — noise-driven positional wobble.
@@ -396,6 +457,64 @@ mod tests {
     /// `fade` ramps the layer's own alpha on the layer's clock. On a 2 s layer
     /// with a 1 s fade-in, half way through the fade the curve is at 0.5
     /// (`easeInOutQuad(0.5)` is `2t²`), and after the fade-in it is back to 1.
+    /// `blink` cuts the layer on and off at `freq` per second; `blink2` is the
+    /// same rate with a ramp, which is the whole difference between them.
+    #[test]
+    fn blink_gates_the_layer_at_its_frequency() {
+        let square = [effect(BLINK, &[("freq", 2.0)])];
+        let mut on = identity();
+        apply(&square, &mut on, &Env::new(0.1, 2.0, 30.0), 0.1);
+        assert_eq!(on.opacity, 1.0, "first half of the cycle is visible");
+
+        let mut off = identity();
+        apply(&square, &mut off, &Env::new(0.3, 2.0, 30.0), 0.3);
+        assert_eq!(off.opacity, 0.0, "second half is not");
+
+        let ramped = [effect(BLINK2, &[("freq", 2.0)])];
+        let mut half = identity();
+        // Three quarters through the cycle the cosine ramp sits at its middle,
+        // where the square version would already be fully off.
+        apply(&ramped, &mut half, &Env::new(0.375, 2.0, 30.0), 0.375);
+        assert!(
+            (half.opacity - 0.5).abs() < 0.05,
+            "blink2 should be half way down its ramp, got {}",
+            half.opacity
+        );
+    }
+
+    /// Flicker has to be deterministic at a given time, dip often, and be a
+    /// no-op at zero magnitude.
+    #[test]
+    fn flicker_dips_opacity_and_stays_deterministic() {
+        let fx = [effect(
+            FLICKER,
+            &[("freq", 7.0), ("mag", 0.75), ("seed", 0.0)],
+        )];
+        let sample = |s: f64| {
+            let mut x = identity();
+            apply(&fx, &mut x, &Env::new(s, 2.0, 30.0), s as f32);
+            x.opacity
+        };
+        assert_eq!(sample(0.31), sample(0.31), "same time, same dip");
+
+        let dips = (0..100)
+            .filter(|i| sample(*i as f64 / 100.0) < 0.999)
+            .count();
+        assert!(
+            dips > 20,
+            "a 7 Hz flicker should dip often, dipped {dips} times"
+        );
+
+        let mut still = identity();
+        apply(
+            &[effect(FLICKER, &[("mag", 0.0)])],
+            &mut still,
+            &Env::new(0.4, 2.0, 30.0),
+            0.4,
+        );
+        assert_eq!(still.opacity, 1.0, "zero magnitude leaves the layer alone");
+    }
+
     #[test]
     fn fade_ramps_opacity_at_the_edges_of_the_layer() {
         let fx = [effect(FADE, &[("inTime", 1.0), ("outTime", 0.5)])];
