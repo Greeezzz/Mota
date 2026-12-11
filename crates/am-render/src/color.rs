@@ -208,6 +208,19 @@ pub enum ColorKind {
     /// `bendwarp`, `curl`, `spherize`: the layer bent about a point or an axis.
     /// `a`: mode, amount, radius, angle; `b`: centre uv.
     Warp,
+    /// `feather` and `smoothedges`: the edge of the matte softened.
+    /// `a`: radius in uv, iterations.
+    Feather,
+    /// `innerblur`: blurred only where the matte is solid.
+    InnerBlur,
+    /// `maskblur`: blurred only where the composite is bright.
+    MaskBlur,
+    /// `mattechoke`: the matte grown or shrunk. `a`: choke px, feather px, invert.
+    MatteChoke,
+    /// `solidmatte`: the matte filled with one colour. `a`: alpha; `b`: punch out.
+    SolidMatte,
+    /// `differencematte`: the matte kept only where it differs from the backdrop.
+    DifferenceMatte,
     /// A solid the layer is mapped onto. `a`: shape, rotation xyz in degrees;
     /// `b`: size xyz, camera distance; `c`: centre xyz, texture repeat x;
     /// `d`: repeat y, twirl, light intensity, ambient; `e`: light xy in points,
@@ -253,6 +266,12 @@ impl ColorKind {
             ColorKind::FractalWarp => 83,
             ColorKind::DisplaceMap => 84,
             ColorKind::Warp => 85,
+            ColorKind::Feather => 86,
+            ColorKind::InnerBlur => 87,
+            ColorKind::MaskBlur => 88,
+            ColorKind::MatteChoke => 89,
+            ColorKind::SolidMatte => 90,
+            ColorKind::DifferenceMatte => 91,
             ColorKind::Threshold => 15,
             ColorKind::Sharpen => 16,
             ColorKind::Kaleidoscope => 17,
@@ -979,6 +998,113 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     let mid = textureSampleLevel(t_input, samp, v.uv, 0.0);
 
     switch u.kind {
+        case 86u: {                                                      // feather
+            // A soft edge is the matte averaged over a disc: every tap counts,
+            // so a hard boundary becomes a ramp the width of the radius.
+            let radius = max(u.a.x, 0.0);
+            var sum = 0.0;
+            var colour = vec3<f32>(0.0);
+            var n = 0.0;
+            for (var i = 0; i < 12; i = i + 1) {
+                let k = f32(i) / 12.0;
+                let a = k * 6.2831853;
+                let d = vec2<f32>(cos(a), sin(a)) * radius * (0.5 + 0.5 * fract(k * 7.0));
+                let s = textureSampleLevel(t_input, samp, v.uv + d, 0.0);
+                sum = sum + s.a;
+                colour = colour + s.rgb;
+                n = n + 1.0;
+            }
+            let alpha = clamp(sum / max(n, 1.0), 0.0, 1.0);
+            let rgb = colour / max(n, 1.0);
+            return vec4<f32>(rgb, alpha);
+        }
+        case 87u: {                                                      // innerblur
+            // Only the inside is blurred: a tap outside the matte is pulled back
+            // to the centre's colour, so the edge stays where it was.
+            let radius = max(u.a.x, 0.0);
+            var acc = vec4<f32>(0.0);
+            var weight = 0.0;
+            for (var i = 0; i < 8; i = i + 1) {
+                let a = f32(i) * 0.7853982;
+                let d = vec2<f32>(cos(a), sin(a)) * radius;
+                let s = textureSampleLevel(t_input, samp, v.uv + d, 0.0);
+                let w = s.a;
+                acc = acc + s * w;
+                weight = weight + w;
+            }
+            let blurred = acc / max(weight, 1.0e-4);
+            return mix(blurred, mid, 1.0 - clamp(mid.a, 0.0, 1.0));
+        }
+        case 88u: {                                                      // maskblur
+            let radius = max(u.a.x, 0.0);
+            let under = textureSampleLevel(t_comp, samp, v.uv, 0.0);
+            var mask = dot(under.rgb, vec3<f32>(0.299, 0.587, 0.114));
+            if (u.a.z > 1.5) {
+                mask = under.a;
+            } else if (u.a.z > 0.5) {
+                mask = max(under.r, max(under.g, under.b));
+            }
+            var acc = vec4<f32>(0.0);
+            var weight = 0.0;
+            for (var i = 0; i < 8; i = i + 1) {
+                let a = f32(i) * 0.7853982;
+                let d = vec2<f32>(cos(a), sin(a)) * radius;
+                let s = textureSampleLevel(t_input, samp, v.uv + d, 0.0);
+                acc = acc + s;
+                weight = weight + 1.0;
+            }
+            let blurred = acc / max(weight, 1.0);
+            return mix(mid, blurred, clamp(mask, 0.0, 1.0));
+        }
+        case 89u: {                                                      // mattechoke
+            // The matte's own edge, pushed: the smallest alpha nearby closes it
+            // (choke positive), the largest opens it (negative). `feather` sets
+            // how wide the ramp is between the two.
+            let px = 1.0 / max(vec2<f32>(u.b.x, u.b.y), vec2<f32>(1.0, 1.0));
+            let choke = u.a.x;
+            let radius = max(abs(choke), 0.0);
+            var lo = 1.0;
+            var hi = 0.0;
+            for (var i = 0; i < 12; i = i + 1) {
+                let k = f32(i) / 12.0;
+                let a = k * 6.2831853;
+                let d = vec2<f32>(cos(a), sin(a)) * radius * px * (0.5 + 0.5 * fract(k * 5.0));
+                let s = textureSampleLevel(t_input, samp, v.uv + d, 0.0);
+                lo = min(lo, s.a);
+                hi = max(hi, s.a);
+            }
+            var edge = select(mid.a, lo, choke >= 0.0);
+            if (choke < 0.0) {
+                edge = max(mid.a, hi);
+            }
+            let f = clamp(u.a.y, 0.0, 1.0);
+            var alpha = edge;
+            if (f > 0.0001) {
+                alpha = smoothstep(0.5 - f, 0.5 + f, edge);
+            }
+            if (u.a.z > 0.5) {
+                alpha = 1.0 - alpha;
+            }
+            let rgb = mid.rgb * (alpha / max(mid.a, 1.0e-4));
+            return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(4.0)), alpha);
+        }
+        case 90u: {                                                      // solidmatte
+            let solid = clamp(mid.a * clamp(u.a.x, 0.0, 4.0), 0.0, 1.0);
+            let alpha = select(solid, 1.0 - solid, u.b.x > 0.5) * u.color.a;
+            // Punch out is the same fill, with the matte inverted: a hole where
+            // the layer was, and the colour everywhere else.
+            if (u.b.x > 0.5) {
+                return vec4<f32>(u.color.rgb * alpha, alpha);
+            }
+            return vec4<f32>(u.color.rgb * alpha, alpha);
+        }
+        case 91u: {                                                      // differencematte
+            let under = textureSampleLevel(t_comp, samp, v.uv, 0.0);
+            let alpha = clamp(abs(mid.a - under.a), 0.0, 1.0);
+            let rgb = mid.rgb * (alpha / max(mid.a, 1.0e-4));
+            return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(4.0)), alpha);
+        }
+
         case 82u: {                                                      // turbulence
             let oct = i32(clamp(u.a.z, 1.0, 8.0));
             let p = v.uv * max(u.a.x, 1.0e-3) * 4.0
@@ -2930,6 +3056,152 @@ mod tests {
             ring
         );
         assert_eq!(out.get(4, 4)[3], 0, "far away stays empty");
+    }
+
+    /// A feather turns a hard edge into a ramp; without it the edge is one step.
+    #[test]
+    fn feather_softens_the_edge() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let inside = (20..44).contains(&x) && (20..44).contains(&y);
+                src.set(x, y, [255, 255, 255, if inside { 255 } else { 0 }]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |radius: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::Feather,
+                ColorParams::new([radius, 2.0, 0.0, 0.0]).with_b([n as f32, n as f32, 0.0, 0.0]),
+                None,
+            ))
+        };
+        let soft = |frame: &Frame| {
+            (0..n)
+                .flat_map(|y| (0..n).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    let a = frame.get(x, y)[3];
+                    a > 20 && a < 235
+                })
+                .count()
+        };
+        assert_eq!(soft(&src), 0, "the source has no ramp");
+        assert!(
+            soft(&at(0.08)) > 40,
+            "the feather is the ramp, got {}",
+            soft(&at(0.08))
+        );
+    }
+
+    /// A choke shrinks the matte, and a negative one grows it.
+    #[test]
+    fn matte_choke_closes_and_opens_the_matte() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let inside = (24..40).contains(&x) && (24..40).contains(&y);
+                src.set(x, y, [255, 255, 255, if inside { 255 } else { 0 }]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let covered = |choke: f32| {
+            let out = gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::MatteChoke,
+                ColorParams::new([choke, 0.0, 0.0, 0.0]).with_b([n as f32, n as f32, 0.0, 0.0]),
+                None,
+            ));
+            (0..n)
+                .flat_map(|y| (0..n).map(move |x| (x, y)))
+                .filter(|&(x, y)| out.get(x, y)[3] > 128)
+                .count()
+        };
+        let plain = covered(0.0);
+        let closed = covered(3.0);
+        let opened = covered(-3.0);
+        assert_eq!(plain, 16 * 16, "sixteen by sixteen to start with");
+        assert!(
+            closed < plain,
+            "a choke closes it: {closed} against {plain}"
+        );
+        assert!(opened > plain, "a negative choke opens it: {opened}");
+        assert!(opened < 40 * 40, "but only by the choke radius");
+    }
+
+    /// `solidmatte` paints the matte one colour, and punches a hole on request.
+    #[test]
+    fn solid_matte_fills_and_punches_out() {
+        let gpu = gpu();
+        let n = 32;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let inside = (8..24).contains(&x) && (8..24).contains(&y);
+                src.set(x, y, [255, 255, 255, if inside { 255 } else { 0 }]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |punchout: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::SolidMatte,
+                ColorParams::new([1.0, 0.0, 0.0, 0.0])
+                    .with_b([punchout, 0.0, 0.0, 0.0])
+                    .with_color([1.0, 0.0, 0.0, 1.0]),
+                None,
+            ))
+        };
+        let filled = at(0.0);
+        assert_eq!(filled.get(16, 16)[0], 255, "the matte takes the colour");
+        assert_eq!(filled.get(16, 16)[2], 0, "and not the layer's own");
+        assert_eq!(filled.get(2, 2)[3], 0, "outside stays empty");
+
+        let punched = at(1.0);
+        assert_eq!(punched.get(16, 16)[3], 0, "a punch out empties the matte");
+        assert!(punched.get(2, 2)[3] > 200, "and fills what was empty");
+    }
+
+    /// A difference matte leaves nothing where the layer matches its backdrop.
+    #[test]
+    fn difference_matte_keeps_only_the_difference() {
+        let gpu = gpu();
+        let n = 32;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [200, 200, 200, if x < 16 { 255 } else { 0 }]);
+            }
+        }
+        let input = gpu.upload(&src);
+        // A backdrop that matches the left half and is empty on the right.
+        let mut backdrop = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                backdrop.set(x, y, [0, 0, 0, if x < 16 { 255 } else { 0 }]);
+            }
+        }
+        let comp = gpu.upload(&backdrop);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::DifferenceMatte,
+            ColorParams::default(),
+            Some(&comp),
+        ));
+        assert_eq!(out.get(8, 16)[3], 0, "where they agree, nothing is left");
+        assert_eq!(
+            out.get(24, 16)[3],
+            0,
+            "and where both are empty, nothing either"
+        );
     }
 
     /// Turbulence paints both ends of its gradient, and its seed matters.

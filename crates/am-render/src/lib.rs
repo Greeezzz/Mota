@@ -262,6 +262,18 @@ pub enum EffectKind {
     DisplaceMap,
     /// `bendwarp`, `curl`, `spherize`: the layer bent about a point or axis.
     Warp,
+    /// `feather`, `smoothedges`: the matte's edge softened.
+    Feather,
+    /// `innerblur`: blurred only inside the matte.
+    InnerBlur,
+    /// `maskblur`: blurred only where the composite is bright.
+    MaskBlur,
+    /// `mattechoke`: the matte grown (negative) or shrunk (positive).
+    MatteChoke,
+    /// `solidmatte`: the matte filled with one colour.
+    SolidMatte,
+    /// `differencematte`: the matte kept where it differs from the backdrop.
+    DifferenceMatte,
     /// `cube`, `ellipsoid`, `torus`…: a solid the layer is mapped onto.
     Shape3D,
     /// Recognised id, but no renderer yet. The layer is drawn unaltered so the
@@ -449,6 +461,16 @@ pub fn classify(effect_id: &str) -> EffectKind {
         | "com.alightcreative.effects.curl"
         | "com.alightcreative.effects.spherize"
         | "com.alightcreative.effects.spherize2" => EffectKind::Warp,
+        "com.alightcreative.effects.feather" | "com.alightcreative.effects.smoothedges" => {
+            EffectKind::Feather
+        }
+        "com.alightcreative.effects.innerblur" => EffectKind::InnerBlur,
+        "com.alightcreative.effects.maskblur" => EffectKind::MaskBlur,
+        "com.alightcreative.mattechoke" | "com.alightcreative.effects.mattechoke" => {
+            EffectKind::MatteChoke
+        }
+        "com.alightcreative.solidmatte" => EffectKind::SolidMatte,
+        "com.alightcreative.effects.differencematte" => EffectKind::DifferenceMatte,
         // The whole solid family shares one pass: the shape is a number in the
         // uniform, not a different shader.
         "com.alightcreative.effects.cube"
@@ -984,6 +1006,39 @@ pub enum PixelEffect {
         radius: f32,
         centre: [f32; 2],
     },
+    /// `radius` in uv, `iterations`, `pixels`.
+    Feather {
+        radius: f32,
+        iterations: f32,
+        pixels: [f32; 2],
+    },
+    /// `radius` in uv and the canvas size, as `Feather`.
+    InnerBlur {
+        radius: f32,
+        iterations: f32,
+        pixels: [f32; 2],
+    },
+    /// `radius`, `channel` (0 luma, 1 max, 2 alpha), `pixels`.
+    MaskBlur {
+        radius: f32,
+        channel: f32,
+        pixels: [f32; 2],
+    },
+    /// `choke` px, `feather`, `invert`.
+    MatteChoke {
+        choke: f32,
+        feather: f32,
+        invert: bool,
+        pixels: [f32; 2],
+    },
+    /// `alpha`, `punchout`, `colour`.
+    SolidMatte {
+        alpha: f32,
+        punchout: bool,
+        color: [f32; 4],
+    },
+    /// The matte kept where it differs from the composite behind it.
+    DifferenceMatte,
     /// `shape` is the index the shader's distance field switches on; the rest
     /// is where it sits, how big it is, and how the layer wraps it.
     Shape3D {
@@ -1428,6 +1483,74 @@ pub fn apply_one(
                 .with_b([paper[0], paper[1], paper[2], 0.0])
                 .with_color([ink[0], ink[1], ink[2], 0.0])
                 .with_layer(layer),
+            comp,
+        ),
+        PixelEffect::Feather {
+            radius,
+            iterations,
+            pixels,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Feather,
+            ColorParams::new([radius, iterations, 0.0, 0.0])
+                .with_b([pixels[0], pixels[1], 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::InnerBlur {
+            radius,
+            iterations,
+            pixels,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::InnerBlur,
+            ColorParams::new([radius, iterations, 0.0, 0.0])
+                .with_b([pixels[0], pixels[1], 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::MaskBlur {
+            radius,
+            channel,
+            pixels,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::MaskBlur,
+            ColorParams::new([radius, 0.0, channel, 0.0]).with_b([pixels[0], pixels[1], 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::MatteChoke {
+            choke,
+            feather,
+            invert,
+            pixels,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::MatteChoke,
+            ColorParams::new([choke, feather, if invert { 1.0 } else { 0.0 }, 0.0])
+                .with_b([pixels[0], pixels[1], 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::SolidMatte {
+            alpha,
+            punchout,
+            color,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::SolidMatte,
+            ColorParams::new([alpha, 0.0, 0.0, 0.0])
+                .with_b([if punchout { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0])
+                .with_color(color),
+            comp,
+        ),
+        PixelEffect::DifferenceMatte => apply_color(
+            gpu,
+            input,
+            ColorKind::DifferenceMatte,
+            ColorParams::default(),
             comp,
         ),
         PixelEffect::Turbulence {

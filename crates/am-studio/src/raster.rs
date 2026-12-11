@@ -1167,6 +1167,43 @@ fn pixel_effects(
                     mirror: float("mirror", 0.0) > 0.5,
                 },
                 EffectKind::TextSpacing | EffectKind::TextProgress => return None,
+                EffectKind::Feather => PixelEffect::Feather {
+                    // `strength` is a fraction of the canvas, like the blur
+                    // family's, so a feather keeps its look at any resolution.
+                    radius: float("strength", 0.15) * 0.25,
+                    iterations: float("iter", 3.0),
+                    pixels,
+                },
+                EffectKind::InnerBlur => PixelEffect::InnerBlur {
+                    radius: float("strength", 0.15) * 0.25,
+                    iterations: float("iter", 2.0),
+                    pixels,
+                },
+                EffectKind::MaskBlur => PixelEffect::MaskBlur {
+                    radius: float("strength", 0.35) * 0.25,
+                    channel: float("channel", 0.0),
+                    pixels,
+                },
+                EffectKind::MatteChoke => PixelEffect::MatteChoke {
+                    // Choke is in the source's own points, and the canvas is a
+                    // thousand of them across by convention.
+                    choke: float("choke", 5.0),
+                    feather: float("feather", 0.0) / 100.0,
+                    invert: float("invert", 0.0) > 0.5,
+                    pixels,
+                },
+                EffectKind::SolidMatte => {
+                    let colour = effect
+                        .prop("color")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(0.18, 0.12, 0.96, 1.0));
+                    PixelEffect::SolidMatte {
+                        alpha: float("alpha", 1.0),
+                        punchout: float("punchout", 0.0) > 0.5,
+                        color: [colour.r, colour.g, colour.b, colour.a],
+                    }
+                }
+                EffectKind::DifferenceMatte => PixelEffect::DifferenceMatte,
                 EffectKind::Turbulence => {
                     let colour = |name: &str, d: Color| {
                         effect.prop(name).map(|p| p.as_color_at(t)).unwrap_or(d)
