@@ -200,28 +200,67 @@ fn draw_layers(
             let below = index
                 .checked_sub(1)
                 .and_then(|previous| layers.get(previous));
-            match (layer.clipping_mask, below) {
-                (true, Some(below)) => {
-                    // The mask is the layer underneath on its own, drawn the
-                    // same way it would be for real — its transform, its
-                    // children, its effects. Clipping to the composite instead
-                    // would also clip to anything further back, and to the
-                    // backdrop, which is not what the format says.
-                    let mut mask = Frame::new(ctx.canvas_w, ctx.canvas_h);
-                    draw_layers(
-                        &mut mask,
-                        std::slice::from_ref(below),
+            if let Some(rep) = repeat_params(layer, t) {
+                // Farthest copy first, so the original sits on top of its
+                // trail. The lag only moves the content each copy shows; the
+                // layer's own keyframes are read at `t` either way, because a
+                // copy is the same layer and not a different moment of it.
+                for i in (0..rep.count).rev() {
+                    let copy = rep.copy(&xf, i);
+                    let lag = rep.lag_ms * i as f64;
+                    draw_one(
+                        canvas,
+                        layer,
                         ctx,
-                        scene,
-                        playhead_ms,
+                        parent.mul(Mat::from_transform(&copy)),
+                        &copy,
+                        t,
+                        (time_s - lag / 1000.0).max(0.0),
+                        playhead_ms - lag,
+                        parent_opacity,
                         gpu,
                         media,
-                        parent,
-                        parent_opacity,
                     );
-                    let mut own = Frame::new(ctx.canvas_w, ctx.canvas_h);
-                    draw_one(
-                        &mut own,
+                }
+            } else {
+                match (layer.clipping_mask, below) {
+                    (true, Some(below)) => {
+                        // The mask is the layer underneath on its own, drawn the
+                        // same way it would be for real — its transform, its
+                        // children, its effects. Clipping to the composite instead
+                        // would also clip to anything further back, and to the
+                        // backdrop, which is not what the format says.
+                        let mut mask = Frame::new(ctx.canvas_w, ctx.canvas_h);
+                        draw_layers(
+                            &mut mask,
+                            std::slice::from_ref(below),
+                            ctx,
+                            scene,
+                            playhead_ms,
+                            gpu,
+                            media,
+                            parent,
+                            parent_opacity,
+                        );
+                        let mut own = Frame::new(ctx.canvas_w, ctx.canvas_h);
+                        draw_one(
+                            &mut own,
+                            layer,
+                            ctx,
+                            matrix,
+                            &xf,
+                            t,
+                            time_s,
+                            playhead_ms,
+                            parent_opacity,
+                            gpu,
+                            media,
+                        );
+                        clip_by_alpha(&mut own, &mask);
+                        composite(canvas, &own, layer.blend, ctx.bg);
+                    }
+                    _ => draw_one(
+                        canvas,
                         layer,
                         ctx,
                         matrix,
@@ -232,23 +271,8 @@ fn draw_layers(
                         parent_opacity,
                         gpu,
                         media,
-                    );
-                    clip_by_alpha(&mut own, &mask);
-                    composite(canvas, &own, layer.blend, ctx.bg);
+                    ),
                 }
-                _ => draw_one(
-                    canvas,
-                    layer,
-                    ctx,
-                    matrix,
-                    &xf,
-                    t,
-                    time_s,
-                    playhead_ms,
-                    parent_opacity,
-                    gpu,
-                    media,
-                ),
             }
         }
 
@@ -871,6 +895,112 @@ fn layer_box(
         ex: [(ex[0] - center[0]) / w, (ex[1] - center[1]) / h],
         ey: [(ey[0] - center[0]) / w, (ey[1] - center[1]) / h],
     }
+}
+
+/// A `repeat` effect: how many copies of the layer to draw, and where.
+///
+/// This is a layer iterator, not a pixel pass — the original's own definition
+/// says `shader=false` — because each copy has its own transform, its own
+/// opacity and its own point in time. Sampling one texture several times would
+/// give copies of the same frame instead of copies of an animation.
+struct Repeat {
+    count: i32,
+    /// Offset of each copy from the one before, in scene units. Ignored by the
+    /// radial and scatter variants, which place copies by angle.
+    step: [f32; 2],
+    /// `scale` per copy: below one, a trail that shrinks.
+    shrink: f32,
+    /// `alpha` per copy: below one, a trail that fades.
+    fade: f32,
+    /// One second per copy, if the effect asks for a lag.
+    lag_ms: f64,
+    /// `radius`, `startAngle`, `sweep` — copies on a circle.
+    radial: Option<[f32; 3]>,
+    /// `radius`, `seed` — copies scattered over a disc.
+    scatter: Option<[f32; 2]>,
+}
+
+impl Repeat {
+    /// The `i`-th copy's transform, and how far back in time it looks.
+    fn copy(&self, xf: &am_core::TransformSample, i: i32) -> am_core::TransformSample {
+        let k = i as f32;
+        let delta = if let Some([radius, start, sweep]) = self.radial {
+            let a = (start + sweep * k / self.count.max(1) as f32).to_radians();
+            [a.sin() * radius, -a.cos() * radius]
+        } else if let Some([radius, seed]) = self.scatter {
+            // A hash rather than a random number: a copy has to land in the
+            // same place on every frame or the scatter would crawl.
+            let h = (k + 1.0) * 12.9898 + seed;
+            let a = (h.sin() * 43_758.545).fract();
+            let b = ((h * 1.7 + 4.1).sin() * 43_758.545).fract();
+            [(a * 2.0 - 1.0) * radius, (b * 2.0 - 1.0) * radius]
+        } else {
+            [self.step[0] * k, self.step[1] * k]
+        };
+        let shrink = self.shrink.clamp(0.01, 4.0).powf(k);
+        am_core::TransformSample {
+            location: [xf.location[0] + delta[0], xf.location[1] + delta[1]],
+            scale: [xf.scale[0] * shrink, xf.scale[1] * shrink],
+            opacity: xf.opacity * self.fade.clamp(0.0, 1.0).powf(k),
+            ..*xf
+        }
+    }
+}
+
+/// The ids the layer iterator answers to. They are not pixel passes, so they are
+/// listed here rather than in `classify`.
+const REPEAT_IDS: [&str; 7] = [
+    "com.alightcreative.effects.repeat",
+    "com.alightcreative.effects.repeat.echokf",
+    "com.alightcreative.effects.repeat.grid",
+    "com.alightcreative.effects.repeat.line",
+    "com.alightcreative.effects.repeat.path",
+    "com.alightcreative.effects.repeat.radial",
+    "com.alightcreative.effects.repeat.scatter",
+];
+
+fn repeat_params(layer: &Layer, t: f32) -> Option<Repeat> {
+    let effect = layer
+        .effects
+        .iter()
+        .find(|e| REPEAT_IDS.contains(&e.id.as_str()))?;
+    let float = |name: &str, default: f32| effect.float_at(name, t).unwrap_or(default);
+    let point = |name: &str| {
+        effect
+            .prop(name)
+            .map(|p| p.as_point_at(t))
+            .unwrap_or([0.0, 0.0])
+    };
+    let count = float("count", 1.0).clamp(1.0, 48.0) as i32;
+    if count <= 1 {
+        return None;
+    }
+    let radial = effect.id.ends_with(".radial").then(|| {
+        [
+            float("radius", 300.0),
+            float("startAngle", 0.0),
+            float("sweep", 360.0),
+        ]
+    });
+    let scatter = effect
+        .id
+        .ends_with(".scatter")
+        .then(|| [float("radius", 300.0), float("scatterSeed", 0.0)]);
+    // `line` and `grid` walk along `position`, the plain effect along `offset`.
+    let step = if effect.id.ends_with(".line") || effect.id.ends_with(".grid") {
+        point("position")
+    } else {
+        point("offset")
+    };
+    Some(Repeat {
+        count,
+        step,
+        shrink: float("scale", 1.0),
+        fade: float("alpha", 1.0),
+        lag_ms: float("time", 0.0) as f64,
+        radial,
+        scatter,
+    })
 }
 
 fn layer_duration_secs(layer: &Layer) -> f64 {
@@ -3586,6 +3716,133 @@ mod tests {
             &plate[0..3],
             &[191, 108, 210],
             "the plate survives beside it"
+        );
+    }
+
+    /// `repeat` draws the layer more than once. Each copy is a real draw with
+    /// its own transform, which is why the effect cannot be a shader pass.
+    #[test]
+    fn repeat_draws_one_copy_per_count() {
+        let xml = |effect: &str| {
+            format!(
+                r##"<scene title="r" width="400" height="200" bgcolor="#ff000000" totalTime="1000" fps="30">
+  <shape id="1" label="bar" startTime="0" endTime="1000" fillType="color" s=".rect">
+    <transform><location value="100.0,100.0,0.0" /></transform>
+    <fillColor value="#ffffffff" />
+    <property name="size" type="vec2" value="40.0,40.0" />
+    {effect}
+  </shape>
+</scene>"##
+            )
+        };
+        // `size` is half extents, so one bar covers 60..140 and a copy every 130
+        // lands clear of the one before it: three separate spans across the row.
+        let runs = |effect: &str| {
+            let scene = parse_scene(&xml(effect)).expect("parses");
+            let frame = render_with(&scene, 100.0, None, None);
+            let mut runs = 0;
+            let mut inside = false;
+            for x in 0..400 {
+                // A white bar on a black background: the canvas itself is
+                // opaque, so brightness is what says whether the layer is here.
+                let lit = frame.get(x, 100)[0] > 128;
+                if lit && !inside {
+                    runs += 1;
+                }
+                inside = lit;
+            }
+            runs
+        };
+
+        assert_eq!(runs(""), 1, "one layer, one bar");
+        assert_eq!(runs(""), 1, "one layer, one bar");
+        {
+            let sc = parse_scene(&xml("")).expect("parses");
+            let f = render_with(&sc, 100.0, None, None);
+            let cols: Vec<u32> = (0..400).filter(|&x| f.get(x, 100)[3] > 128).collect();
+            eprintln!("plain cols {cols:?}");
+            eprintln!(
+                "poly {:?}",
+                layer_polygon(
+                    &sc.layers[0],
+                    &Ctx {
+                        canvas_w: 400,
+                        canvas_h: 200,
+                        scale: 1.0,
+                        bg: [0.0; 4],
+                        scene_center: [200.0, 100.0],
+                        fps: 30.0
+                    }
+                )
+            );
+        }
+        assert_eq!(
+            runs(
+                r##"<effect id="com.alightcreative.effects.repeat.line">
+      <property name="count" type="spinner" value="3"/>
+      <property name="position" type="point" value="130.0,0.0"/>
+      <property name="alpha" type="spinner" value="1.0"/>
+    </effect>"##
+            ),
+            3,
+            "three copies along the line"
+        );
+    }
+
+    /// The copies are placed by the effect's own geometry: a line walks, a
+    /// radial sits on a circle, a scatter spreads over a disc without moving
+    /// between frames.
+    #[test]
+    fn repeat_places_copies_by_its_own_variant() {
+        let xf = am_core::TransformSample::default();
+        let base = Repeat {
+            count: 4,
+            step: [10.0, 0.0],
+            shrink: 1.0,
+            fade: 1.0,
+            lag_ms: 0.0,
+            radial: None,
+            scatter: None,
+        };
+        assert_eq!(base.copy(&xf, 2).location, [20.0, 0.0], "a line walks");
+
+        let radial = Repeat {
+            radial: Some([100.0, 0.0, 360.0]),
+            ..base
+        };
+        // Four copies over a full turn: the second one is a quarter of the way
+        // round, which the transform measures clockwise from the top.
+        let right = radial.copy(&xf, 1).location;
+        assert!(
+            (right[0] - 100.0).abs() < 1.0 && right[1].abs() < 1.0,
+            "sits on the circle, got {right:?}"
+        );
+
+        let scatter = Repeat {
+            scatter: Some([100.0, 7.0]),
+            ..base
+        };
+        let a = scatter.copy(&xf, 2).location;
+        let b = scatter.copy(&xf, 2).location;
+        assert_eq!(a, b, "the same copy stays put");
+        assert!(
+            a[0].hypot(a[1]) <= 100.0 * 1.5,
+            "and lands near the disc, got {a:?}"
+        );
+
+        let faded = Repeat {
+            fade: 0.5,
+            shrink: 0.5,
+            ..base
+        };
+        let copy = faded.copy(&xf, 2);
+        assert!(
+            (copy.opacity - 0.25).abs() < 1.0e-6,
+            "alpha falls off per copy"
+        );
+        assert!(
+            (copy.scale[0] - 0.25).abs() < 1.0e-6,
+            "and so does the scale"
         );
     }
 
