@@ -32,6 +32,8 @@ pub(crate) enum Work {
     Load(PathBuf),
     /// Put this picture in place of the one `u32` layer was authored with.
     Relink(u32, PathBuf),
+    /// Frames written, and where.
+    Exported(u32, PathBuf),
 }
 
 struct Loaded {
@@ -257,6 +259,12 @@ impl Player {
                 ));
             }
             Ok(Work::Relink(layer_id, path)) => self.relink(layer_id, &path),
+            Ok(Work::Exported(frames, path)) => {
+                self.notice = Some(format!(
+                    "wrote {frames} frames to {}",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                ));
+            }
             Err(message) => {
                 self.notice = Some(message.clone());
                 self.url_error = Some(message);
@@ -281,6 +289,55 @@ impl Player {
             };
             if let Ok(mut slot) = job.lock() {
                 *slot = Some(outcome);
+            }
+        });
+    }
+
+    /// Renders the project to an mp4 beside it, on a worker thread.
+    ///
+    /// The worker re-opens the project itself: the scene and its decoded media
+    /// live in UI state, which cannot cross a thread boundary, and opening a
+    /// package is cheap next to rendering every frame of it.
+    pub(crate) fn begin_export(&mut self) {
+        let Some(loaded) = &self.loaded else {
+            self.notice = Some("nothing to export".into());
+            return;
+        };
+        let source = loaded.source.clone();
+        let out = source.with_extension("mp4");
+        let options = export::Options {
+            out: out.to_string_lossy().to_string(),
+            fps: None,
+            long_side: None,
+            from_ms: None,
+            to_ms: None,
+        };
+        let job = self.job.clone();
+        self.notice = Some(format!(
+            "exporting to {}...",
+            out.file_name().unwrap_or_default().to_string_lossy()
+        ));
+        std::thread::spawn(move || {
+            let outcome = export_to(&source, &options)
+                .map(|frames| Work::Exported(frames, out))
+                .map_err(|error| format!("export failed: {error}"));
+            if let Ok(mut slot) = job.lock() {
+                *slot = Some(outcome);
+            }
+        });
+    }
+
+    /// A project from this machine.
+    pub(crate) fn begin_open_file(&mut self) {
+        let job = self.job.clone();
+        self.notice = Some("choosing a project...".into());
+        std::thread::spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .add_filter("project", &["alight", "xml"])
+                .add_filter("all files", &["*"])
+                .pick_file();
+            if let (Some(path), Ok(mut slot)) = (picked, job.lock()) {
+                *slot = Some(Ok(Work::Load(path)));
             }
         });
     }
@@ -583,6 +640,19 @@ fn main() {
         },
         (None, source) => source,
     };
+
+    if let (Some(source), Some(options)) = (&source, options) {
+        std::process::exit(match export_to(source, &options) {
+            Ok(frames) => {
+                println!("wrote {} frames to {}", frames, options.out);
+                0
+            }
+            Err(message) => {
+                eprintln!("export failed: {message}");
+                1
+            }
+        });
+    }
 
     if let Some(p) = &source {
         println!("opening {}", p.display());

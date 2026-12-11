@@ -194,7 +194,11 @@ fn header(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
                         .bg(t::accent_fill())
                         .text_color(t::on_accent())
                         .text_xs()
-                        .child("Export"),
+                        .child("Export")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.begin_export();
+                            cx.notify();
+                        })),
                 ),
         )
 }
@@ -811,6 +815,24 @@ fn import_sheet(
                         .text_xs()
                         .text_color(t::faint())
                         .child("a .alight project or a preset .xml - Enter to fetch, Esc to close"),
+                )
+                .child(
+                    div()
+                        .id("open-file")
+                        .h(px(28.0))
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .border_1()
+                        .border_color(t::border())
+                        .text_xs()
+                        .text_color(t::muted())
+                        .child("OPEN A FILE INSTEAD")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.begin_open_file();
+                            cx.notify();
+                        })),
                 )
                 .child(if let Some(error) = error {
                     div().text_xs().text_color(t::danger()).child(error)
