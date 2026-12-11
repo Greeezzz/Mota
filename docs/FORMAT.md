@@ -117,6 +117,20 @@ The `e=` attribute is a space-separated program:
 `cubicBezier` short-circuits to the identity when `x1==y1 && x2==y2`, and
 extrapolates negative times with the initial slope.
 
+## Layer attributes worth knowing
+
+| Attribute | Meaning |
+| --- | --- |
+| `blending="screen"` | blend mode, 25 of them; `exclude` is Exclusion |
+| `clippingMask="true"` | this layer shows only where the layer below shows |
+| `fillImage` | a still's media reference |
+| `fillVideo` | a movie's media reference |
+| `mediaFillMode="fill"` | cover-crop the picture into the box (`stretch` distorts) |
+
+Scene-level, outside any layer: `<audio src="amproj:…" startTime endTime outTime>`
+for the soundtrack and `<bookmark t="550"/>` for the ruler's beat markers, which
+is what cut-to-the-beat presets are timed against. Both are parsed and kept.
+
 ## Media
 
 `mediaFillMode` decides what happens when the picture's shape is not the layer's
