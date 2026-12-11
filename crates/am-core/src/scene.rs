@@ -40,6 +40,11 @@ pub enum Fill {
     Gradient(Gradient),
     Media {
         uri: String,
+        /// `mediaFillMode="fill"`: keep the picture's proportions and crop what
+        /// does not fit, instead of stretching it to the layer's box. The
+        /// difference only shows on media whose shape differs from the box, but
+        /// that is exactly the case when someone swaps in their own photo.
+        cover: bool,
     },
 }
 

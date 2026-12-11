@@ -427,8 +427,15 @@ fn draw_one(
     // it is; everything else paints a colour. A layer whose bytes never arrived
     // keeps the placeholder tint, so timing and layout can still be checked
     // instead of the frame going blank.
+    let mut cover = false;
     let mut picture = media.and_then(|store| match &layer.fill {
-        Fill::Media { uri } => store.video_frame(uri, time_s).or_else(|| store.image(uri)),
+        Fill::Media {
+            uri,
+            cover: fill_cover,
+        } => {
+            cover = *fill_cover;
+            store.video_frame(uri, time_s).or_else(|| store.image(uri))
+        }
         _ => None,
     });
     let mut poly = layer_polygon(layer, ctx);
@@ -517,7 +524,9 @@ fn draw_one(
             // so rotation and scale carry the texture with them. A text mask
             // arrives white and gets the layer's fill colour here, which is why
             // one cached mask serves every colour.
-            draw_image(frame, &points, bounds, canvas_mat, image, tint, opacity);
+            draw_image(
+                frame, &points, bounds, canvas_mat, image, tint, opacity, cover,
+            );
         }
         (None, Some(color)) => match gradient {
             Some(grad) => draw_gradient(frame, &points, bounds, canvas_mat, grad, opacity),
@@ -603,6 +612,7 @@ fn draw_image(
     image: &Image,
     tint: Option<[f32; 4]>,
     alpha: f32,
+    cover: bool,
 ) {
     let [x0, y0, x1, y1] = bounds;
     let (w, h) = (x1 - x0, y1 - y0);
@@ -610,9 +620,25 @@ fn draw_image(
         return;
     }
     let inverse = matrix.inverse();
+    // Cover keeps the picture's proportions: it is scaled until the smaller
+    // side fills the box and the rest hangs over the edge, so the visible span
+    // of the texture shrinks on one axis.
+    let span = if cover && image.width > 0 && image.height > 0 {
+        let image_aspect = image.width as f32 / image.height as f32;
+        let box_aspect = w / h;
+        if image_aspect > box_aspect {
+            [(box_aspect / image_aspect) as f32, 1.0]
+        } else {
+            [1.0, (image_aspect / box_aspect) as f32]
+        }
+    } else {
+        [1.0, 1.0]
+    };
     fill_polygon_with(frame, points, |sx, sy| {
         let local = inverse.apply([sx, sy]);
-        let mut px = image.sample((local[0] - x0) / w, (local[1] - y0) / h);
+        let u = 0.5 + ((local[0] - x0) / w - 0.5) * span[0];
+        let v = 0.5 + ((local[1] - y0) / h - 0.5) * span[1];
+        let mut px = image.sample(u, v);
         // A tinted sample is premultiplied, so scaling rgb and alpha by the
         // tint keeps the invariant the compositor relies on.
         if let Some(tint) = tint {
@@ -2592,6 +2618,65 @@ mod tests {
             frame.get(175, 175)[0..3],
             [255, 255, 255],
             "bottom right is white"
+        );
+    }
+
+    /// `mediaFillMode="fill"` crops instead of stretching, so a photo whose
+    /// shape is not the layer's does not arrive squashed. The picture here is
+    /// twice as wide as tall; in a square box, cover shows only its middle half.
+    #[test]
+    fn fill_mode_crops_the_picture_instead_of_stretching_it() {
+        use am_media::MediaStore;
+
+        // 4x2, one column per colour: red, green, blue, white.
+        let columns = [
+            [255u8, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 255, 255, 255],
+        ];
+        let mut rgba = Vec::new();
+        for _row in 0..2 {
+            for px in columns {
+                rgba.extend_from_slice(&px);
+            }
+        }
+        let buffer = image::RgbaImage::from_raw(4, 2, rgba).expect("buffer");
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(buffer)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("encode png");
+
+        let mut store = MediaStore::new();
+        store.insert("0123456789ABCDEF", Some("image/png"), png);
+        let stat = |mode: &str| {
+            let xml = format!(
+                r##"<?xml version='1.0' encoding='UTF-8' ?>
+<scene title="cover" width="200" height="200" totalTime="1000" fps="30">
+  <media uri="am-internal:///0123456789ABCDEF.png" type="image/png"
+         sig="0123456789ABCDEF"/>
+  <shape id="1" label="pic" startTime="0" endTime="1000" fillType="media"
+         fillImage="am-internal:///0123456789ABCDEF.png" mediaFillMode="{mode}">
+    <transform><location value="100.000000,100.000000"/></transform>
+    <path d="M -100.0 -100.0L 100.0 -100.0L 100.0 100.0L -100.0 100.0L -100.0 -100.0Z"/>
+  </shape>
+</scene>"##
+            );
+            let scene = parse_scene(&xml).expect("parses");
+            render_with(&scene, 100.0, None, Some(&store)).get(150, 100)[0..3].to_vec()
+        };
+
+        // Three quarters across: stretch has reached the blue/white seam and
+        // blurred between them, cover is squarely inside the blue column.
+        assert!(
+            stat("stretch")[0] > 60,
+            "stretch drags the neighbour in: {:?}",
+            stat("stretch")
+        );
+        let fill = stat("fill");
+        assert!(
+            fill[2] == 255 && fill[0] < 10,
+            "cover sits inside the blue column, got {fill:?}"
         );
     }
 

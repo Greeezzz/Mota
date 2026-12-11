@@ -253,7 +253,7 @@ fn cmd_dump(path: &str) -> Result<(), String> {
         for l in layers {
             let pad = "  ".repeat(depth);
             let media = match &l.fill {
-                am_core::scene::Fill::Media { uri } => format!(" media={uri}"),
+                am_core::scene::Fill::Media { uri, .. } => format!(" media={uri}"),
                 _ => String::new(),
             };
             println!(

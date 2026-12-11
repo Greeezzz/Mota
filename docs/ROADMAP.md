@@ -40,6 +40,16 @@ plus most distort/light effects take a second texture called `comp`, which is
 the composite of everything below the layer. **151** are single-input
 single-pass, which is exactly the shape the current pipeline already handles.
 
+### Easing and fill mode, measured
+
+Two conventions were decided by scoring rather than by eye, both against the
+app's own recording of the sample preset at 720p:
+
+* The curve belongs to the keyframe a segment **arrives** at (0.724) rather than
+  the one it leaves (0.650). Default curve when a keyframe says nothing: linear.
+* `mediaFillMode="fill"` crops to cover the box; the old code stretched every
+  picture, which only bites when the media's shape differs from the layer's.
+
 ### The gap that matters most
 
 The renderer draws one layer into its own buffer, runs the effect chain on it,

@@ -89,7 +89,12 @@ Any of these can instead carry `<kf t v e>` children.
   version of it: the same 0..1 range covers its shorter window. That is what the
   preset's beat-cut layers do — one long keyframe line, then cut into pieces.
 * Keyframes may be out of order in the file; sort after reading.
-* The easing on a keyframe governs the segment **starting** at that keyframe.
+* The easing on a keyframe governs the segment **ending** at that keyframe. The
+  first keyframe has nothing arriving at it, so its curve is unused — a preset
+  that sets one there does not stretch the first segment. This was measured, not
+  assumed: reading the curve off the leaving keyframe scored 0.650 against the
+  app's own recording of the same preset, reading it off the arriving keyframe
+  scored 0.724 (`tools/ease_score.py`).
 * A property with `<kf>` children ignores its `value=` attribute.
 
 ## Easing strings
@@ -113,6 +118,16 @@ The `e=` attribute is a space-separated program:
 extrapolates negative times with the initial slope.
 
 ## Media
+
+`mediaFillMode` decides what happens when the picture's shape is not the layer's
+box:
+
+| Value | Behaviour |
+| --- | --- |
+| `fill` | scale until the box is covered, crop the overhang (default in practice) |
+| `stretch` | scale each axis separately, distorting the picture |
+
+`fill` is what keeps a swapped-in photo from arriving squashed.
 
 ```xml
 <media uri="am-internal:///9969FE59...png" filename="9969FE59...PNG"

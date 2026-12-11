@@ -448,6 +448,7 @@ fn layer_from_attrs(e: &BytesStart<'_>, tag: &str) -> Layer {
     let fill = match attr(e, "fillType").as_deref() {
         Some("media") => Fill::Media {
             uri: attr(e, "fillImage").unwrap_or_default(),
+            cover: attr(e, "mediaFillMode").as_deref() == Some("fill"),
         },
         _ => Fill::None,
     };
