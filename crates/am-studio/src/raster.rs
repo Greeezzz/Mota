@@ -219,7 +219,7 @@ fn draw_layers(
                         media,
                     );
                     clip_by_alpha(&mut own, &mask);
-                    composite(canvas, &own);
+                    composite(canvas, &own, layer.blend);
                 }
                 _ => draw_one(
                     canvas,
@@ -555,7 +555,15 @@ fn draw_one(
                 bounds,
                 comp.as_ref(),
             );
-            composite(canvas, &gpu.read(&effected));
+            composite(canvas, &gpu.read(&effected), layer.blend);
+        }
+        // A blended layer cannot be painted straight onto the canvas: it has to
+        // meet the backdrop through its curve, so it is drawn aside first even
+        // when it has no effects.
+        _ if layer.blend != am_core::Blend::Normal => {
+            let mut layer_frame = Frame::new(ctx.canvas_w, ctx.canvas_h);
+            draw(&mut layer_frame);
+            composite(canvas, &layer_frame, layer.blend);
         }
         _ => draw(canvas),
     }
@@ -1205,7 +1213,11 @@ fn clip_by_alpha(dst: &mut Frame, mask: &Frame) {
     }
 }
 
-fn composite(dst: &mut Frame, src: &Frame) {
+fn composite(dst: &mut Frame, src: &Frame, mode: am_core::Blend) {
+    if mode != am_core::Blend::Normal {
+        composite_blended(dst, src, mode);
+        return;
+    }
     let n = dst.data.len().min(src.data.len());
     for i in (0..n).step_by(4) {
         let a = src.data[i + 3] as f32 / 255.0;
@@ -1217,6 +1229,36 @@ fn composite(dst: &mut Frame, src: &Frame) {
             let s = src.data[i + k] as f32 / 255.0;
             let d = dst.data[i + k] as f32 / 255.0;
             dst.data[i + k] = to_u8(s + d * inv);
+        }
+        let d = dst.data[i + 3] as f32 / 255.0;
+        dst.data[i + 3] = to_u8(a + d * inv);
+    }
+}
+
+/// Blend modes need straight colour on both sides, so a blended layer takes the
+/// slow path: divide the source back to straight, mix it with the backdrop
+/// through the mode's curve, then lay it down with the usual alpha ramp.
+fn composite_blended(dst: &mut Frame, src: &Frame, mode: am_core::Blend) {
+    let n = dst.data.len().min(src.data.len());
+    for i in (0..n).step_by(4) {
+        let a = src.data[i + 3] as f32 / 255.0;
+        if a <= 0.0 {
+            continue;
+        }
+        let straight = [
+            src.data[i] as f32 / 255.0 / a,
+            src.data[i + 1] as f32 / 255.0 / a,
+            src.data[i + 2] as f32 / 255.0 / a,
+        ];
+        let backdrop = [
+            dst.data[i] as f32 / 255.0,
+            dst.data[i + 1] as f32 / 255.0,
+            dst.data[i + 2] as f32 / 255.0,
+        ];
+        let mixed = am_core::blend::blend(mode, backdrop, straight);
+        let inv = 1.0 - a;
+        for k in 0..3 {
+            dst.data[i + k] = to_u8(mixed[k] * a + backdrop[k] * inv);
         }
         let d = dst.data[i + 3] as f32 / 255.0;
         dst.data[i + 3] = to_u8(a + d * inv);
@@ -2564,6 +2606,32 @@ mod tests {
         assert!(
             corner < middle - 20,
             "corner should be noticeably darker: {corner} vs {middle}"
+        );
+    }
+
+    /// A blended layer mixes with the backdrop instead of covering it. Multiply
+    /// of red over mid-grey keeps the grey in the red channel and kills the
+    /// others, which no amount of alpha can produce.
+    #[test]
+    fn a_multiply_layer_mixes_with_what_is_beneath_it() {
+        let scene = parse_scene(
+            r##"<scene title="blend" width="100" height="100" bgcolor="#ff808080" totalTime="1000" fps="30">
+  <shape id="1" label="red" startTime="0" endTime="1000" fillType="color" blending="multiply" s=".rect">
+    <transform><location value="50.0,50.0" /></transform>
+    <fillColor value="#ffff0000" />
+    <property name="size" type="vec2" value="50.0,50.0" />
+  </shape>
+</scene>"##,
+        )
+        .expect("parses");
+
+        let frame = render_with(&scene, 100.0, None, None);
+        let px = frame.get(50, 50);
+        assert_eq!(px[3], 255, "still opaque: {px:?}");
+        assert_eq!(px[0], 128, "red channel keeps the grey: {px:?}");
+        assert!(
+            px[1] < 6 && px[2] < 6,
+            "the other channels go to zero: {px:?}"
         );
     }
 

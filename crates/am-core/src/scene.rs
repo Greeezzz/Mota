@@ -289,6 +289,8 @@ pub struct Layer {
     pub path: Option<String>,
     pub transform: Transform,
     pub fill: Fill,
+    /// `blending="screen"`: how this layer combines with what is beneath it.
+    pub blend: crate::blend::Blend,
     pub effects: Vec<Effect>,
     pub children: Vec<Layer>,
     pub hidden: bool,
@@ -367,6 +369,23 @@ pub struct Scene {
     pub am_version: Option<u32>,
     pub media: Vec<MediaRef>,
     pub layers: Vec<Layer>,
+    /// `<audio>` clips. Parsed so a project keeps its soundtrack and so the
+    /// timeline knows where it sits; mixing it into the export is separate work.
+    pub audio: Vec<AudioClip>,
+    /// `<bookmark t="550"/>` in milliseconds — the beat markers the editor puts
+    /// on the ruler, which is what "cut to the beat" presets are built around.
+    pub bookmarks: Vec<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AudioClip {
+    pub label: String,
+    /// Media reference, usually `amproj:<file>`.
+    pub src: String,
+    pub start_time: i64,
+    pub end_time: i64,
+    /// Where playback starts inside the file, in milliseconds.
+    pub in_time: i64,
 }
 
 impl Default for Scene {
@@ -383,6 +402,8 @@ impl Default for Scene {
             am_version: None,
             media: Vec::new(),
             layers: Vec::new(),
+            audio: Vec::new(),
+            bookmarks: Vec::new(),
         }
     }
 }
@@ -450,6 +471,7 @@ mod tests {
             path: None,
             transform: Transform::default(),
             fill: Fill::None,
+            blend: crate::blend::Blend::Normal,
             effects: Vec::new(),
             children: Vec::new(),
             hidden: false,

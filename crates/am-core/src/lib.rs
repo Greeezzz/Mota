@@ -15,11 +15,13 @@
 //! assert!((v.sample(0.5) - 50.0).abs() < 1.0);
 //! ```
 
+pub mod blend;
 pub mod easing;
 pub mod keyframe;
 pub mod scene;
 pub mod transform_effects;
 
+pub use blend::Blend;
 pub use easing::Easing;
 pub use keyframe::{Animated, Color, Keyframe};
 pub use scene::{

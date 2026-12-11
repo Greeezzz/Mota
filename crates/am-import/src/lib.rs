@@ -125,6 +125,11 @@ pub fn parse_scene(xml: &str) -> Result<Scene, ImportError> {
                             s.media.push(media_from_attrs(&e));
                         }
                     }
+                    // The soundtrack and the ruler's beat markers live on the
+                    // scene, not on a layer: they are what "cut to the beat"
+                    // presets are timed against.
+                    "audio" => push_audio(&mut nesting, &mut scene, &e),
+                    "bookmark" => push_bookmark(&mut nesting, &mut scene, &e),
                     "shape" | "text" | "group" | "brush" | "solid" | "image" | "embedScene" => {
                         stack.push(layer_from_attrs(&e, &name));
                     }
@@ -215,6 +220,8 @@ pub fn parse_scene(xml: &str) -> Result<Scene, ImportError> {
                             s.media.push(media_from_attrs(&e));
                         }
                     }
+                    "audio" => push_audio(&mut nesting, &mut scene, &e),
+                    "bookmark" => push_bookmark(&mut nesting, &mut scene, &e),
                     "location" | "scale" | "rotation" | "anchor" | "opacity" | "skew" | "z" => {
                         if let Some(l) = stack.last_mut() {
                             apply_transform_channel(l, &name, &e);
@@ -412,6 +419,8 @@ fn scene_from_attrs(e: &BytesStart<'_>) -> Scene {
         am_version: attr(e, "amver").and_then(|v| v.trim().parse().ok()),
         media: Vec::new(),
         layers: Vec::new(),
+        audio: Vec::new(),
+        bookmarks: Vec::new(),
     }
 }
 
@@ -447,7 +456,10 @@ fn layer_from_attrs(e: &BytesStart<'_>, tag: &str) -> Layer {
 
     let fill = match attr(e, "fillType").as_deref() {
         Some("media") => Fill::Media {
-            uri: attr(e, "fillImage").unwrap_or_default(),
+            // A still arrives as `fillImage`, a movie as `fillVideo`.
+            uri: attr(e, "fillImage")
+                .or_else(|| attr(e, "fillVideo"))
+                .unwrap_or_default(),
             cover: attr(e, "mediaFillMode").as_deref() == Some("fill"),
         },
         _ => Fill::None,
@@ -464,12 +476,45 @@ fn layer_from_attrs(e: &BytesStart<'_>, tag: &str) -> Layer {
         path: None,
         transform: Transform::default(),
         fill,
+        blend: attr(e, "blending")
+            .map(|name| am_core::blend::Blend::from_attr(&name))
+            .unwrap_or_default(),
         effects: Vec::new(),
         children: Vec::new(),
         hidden: attr(e, "hidden").map(|v| v == "true").unwrap_or(false),
         clipping_mask: attr(e, "clippingMask")
             .map(|v| v == "true")
             .unwrap_or(false),
+    }
+}
+
+fn scene_target<'a>(
+    nesting: &'a mut [(Scene, usize)],
+    scene: &'a mut Option<Scene>,
+) -> Option<&'a mut Scene> {
+    match nesting.last_mut() {
+        Some((s, _)) => Some(s),
+        None => scene.as_mut(),
+    }
+}
+
+fn push_audio(nesting: &mut Vec<(Scene, usize)>, scene: &mut Option<Scene>, e: &BytesStart<'_>) {
+    if let Some(s) = scene_target(nesting, scene) {
+        s.audio.push(am_core::scene::AudioClip {
+            label: attr(e, "label").unwrap_or_default(),
+            src: attr(e, "src").unwrap_or_default(),
+            start_time: attr_i64(e, "startTime").unwrap_or(0),
+            end_time: attr_i64(e, "endTime").unwrap_or(0),
+            in_time: attr_i64(e, "inTime").unwrap_or(0),
+        });
+    }
+}
+
+fn push_bookmark(nesting: &mut Vec<(Scene, usize)>, scene: &mut Option<Scene>, e: &BytesStart<'_>) {
+    if let Some(s) = scene_target(nesting, scene) {
+        if let Some(t) = attr(e, "t").and_then(|v| v.trim().parse::<f64>().ok()) {
+            s.bookmarks.push(t);
+        }
     }
 }
 
@@ -730,6 +775,61 @@ mod tests {
     <content>1000000</content>
   </text>
 </scene>"##;
+
+    #[test]
+    fn a_layer_carries_its_blend_mode() {
+        let scene = parse_scene(
+            r##"<scene title="blend" width="1080" height="1080" totalTime="2032" fps="30">
+  <shape id="1" label="a" startTime="0" endTime="2032" fillType="color" blending="multiply" s=".rect">
+    <fillColor value="#ffa0985f" />
+    <property name="size" type="vec2" value="100.0,100.0" />
+  </shape>
+  <shape id="2" label="b" startTime="0" endTime="2032" fillType="color" blending="hue" s=".rect">
+    <fillColor value="#ffa0985f" />
+    <property name="size" type="vec2" value="100.0,100.0" />
+  </shape>
+</scene>"##,
+        )
+        .expect("parses");
+        assert_eq!(scene.layers[0].blend, am_core::Blend::Multiply);
+        assert_eq!(scene.layers[1].blend, am_core::Blend::Hue);
+    }
+
+    /// A movie layer names its media with `fillVideo`, not `fillImage`. Reading
+    /// only the image attribute left every video layer pointing at nothing.
+    #[test]
+    fn a_video_layer_resolves_its_media() {
+        let scene = parse_scene(
+            r##"<scene title="video" width="1080" height="1080" totalTime="3465" fps="30">
+  <media uri="amproj:VID.mp4" filename="VID.mp4" type="video/mp4" duration="10008000" sig="26B09C13" width="1024" height="576" />
+  <shape id="1" label="vid" startTime="0" endTime="3465" fillType="media" fillVideo="amproj:VID.mp4" outTime="3465" mediaFillMode="fill" s=".rect">
+    <property name="size" type="vec2" value="540.0,303.5" />
+  </shape>
+</scene>"##,
+        )
+        .expect("parses");
+        match &scene.layers[0].fill {
+            am_core::Fill::Media { uri, .. } => assert_eq!(uri, "amproj:VID.mp4"),
+            other => panic!("expected media fill, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_soundtrack_and_its_beat_markers_are_kept() {
+        let scene = parse_scene(
+            r##"<scene title="audio" width="1080" height="1080" totalTime="2899" fps="30">
+  <media uri="amproj:song.mp4" filename="song.mp4" type="video/mp4" sig="F461BC6E" />
+  <bookmark t="550" />
+  <bookmark t="1050" />
+  <audio id="7" label="song.mp4" startTime="0" endTime="2899" src="amproj:song.mp4" outTime="2899" />
+</scene>"##,
+        )
+        .expect("parses");
+        assert_eq!(scene.audio.len(), 1);
+        assert_eq!(scene.audio[0].src, "amproj:song.mp4");
+        assert_eq!(scene.audio[0].end_time, 2899);
+        assert_eq!(scene.bookmarks, vec![550.0, 1050.0]);
+    }
 
     #[test]
     fn parses_scene_header() {
