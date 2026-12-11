@@ -316,6 +316,21 @@ pub enum ColorKind {
     /// `shapefield`: scattered shapes stacked into a field. `a`: size, angle,
     /// size variance, fade; `b`: layers, alpha, seed, 0; `color`/`c`/`d`.
     ShapeField,
+    /// `shadow`: the layer's own alpha, offset and blurred, under it.
+    /// `a`: radius, dx, dy, alpha; `b`: canvas; `color`: the shade.
+    Shadow,
+    /// `halftonedotscmyk`: four dot screens, one per ink. `a`: amount,
+    /// strength, angle, phase.
+    HalftoneDotsCmyk,
+    /// `halftonelines`: a line screen. `a`: amount, strength, angle, phase;
+    /// `color`/`c`: the inks.
+    HalftoneLines,
+    /// `warpblur`: taps along a noise gradient. `a`: intensity, evolution,
+    /// scale, 0; `b.x`: direction selector.
+    WarpBlur,
+    /// `contourgrad`: a ramp that follows the edge. `a`: width, offset, alpha,
+    /// fill; `b.x`: reverse; `color`/`c`: the ends.
+    ContourGrad,
     /// A solid the layer is mapped onto. `a`: shape, rotation xyz in degrees;
     /// `b`: size xyz, camera distance; `c`: centre xyz, texture repeat x;
     /// `d`: repeat y, twirl, light intensity, ambient; `e`: light xy in points,
@@ -397,6 +412,11 @@ impl ColorKind {
             ColorKind::LensFlare => 120,
             ColorKind::EnergyBeam => 121,
             ColorKind::ShapeField => 122,
+            ColorKind::Shadow => 123,
+            ColorKind::HalftoneDotsCmyk => 125,
+            ColorKind::HalftoneLines => 126,
+            ColorKind::WarpBlur => 127,
+            ColorKind::ContourGrad => 128,
             ColorKind::Threshold => 15,
             ColorKind::Sharpen => 16,
             ColorKind::Kaleidoscope => 17,
@@ -1209,6 +1229,120 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     let mid = textureSampleLevel(t_input, samp, v.uv, 0.0);
 
     switch u.kind {
+        case 123u: {                                                     // shadow
+            // A drop shadow is the layer's own alpha, read a little to one
+            // side, laid under it: no second buffer, just one more tap.
+            let shift = vec2<f32>(u.a.y, u.a.z) / max(u.b.xy, vec2<f32>(1.0));
+            let soft = max(u.a.x, 0.0) / max(u.b.y, 1.0);
+            var cover = 0.0;
+            // A few taps on a ring, so a hard-edged layer gets a soft edge.
+            for (var i = 0; i < 8; i = i + 1) {
+                let a = f32(i) * 0.7853982;
+                let tap = shift + vec2<f32>(cos(a), sin(a)) * soft;
+                cover = max(cover, textureSampleLevel(t_input, samp, v.uv - tap, 0.0).a);
+            }
+            let shade = u.color.rgb * u.color.a * cover * clamp(u.a.w, 0.0, 1.0);
+            // The layer over its own shadow, both premultiplied.
+            let out = mid.rgb + shade * (1.0 - mid.a);
+            let alpha = mid.a + u.color.a * cover * (1.0 - mid.a) * clamp(u.a.w, 0.0, 1.0);
+            return vec4<f32>(out, alpha);
+        }
+        case 125u: {                                                     // halftonedotscmyk
+            let srgb = mid.rgb / max(mid.a, 1.0e-4);
+            let amount = max(u.a.x, 1.0);
+            let strength = clamp(u.a.y, 0.0, 1.0);
+            let angle = u.a.z * 0.0174532925;
+            let phase = u.a.w;
+            // Ink per channel is what the paper does not reflect; the dot on
+            // each screen is as big as that channel's ink.
+            let ink = array<f32, 3>(1.0 - srgb.r, 1.0 - srgb.g, 1.0 - srgb.b);
+            var dots = array<f32, 3>(0.0, 0.0, 0.0);
+            for (var i = 0; i < 3; i = i + 1) {
+                // Each screen is turned a little further round, the way a press
+                // sets them, so the patterns do not beat into a moire.
+                let t = angle + f32(i) * 0.2618;
+                let p = mat2x2<f32>(cos(t), -sin(t), sin(t), cos(t)) * v.uv * amount;
+                let cell = fract(p + phase * 0.0) - vec2<f32>(0.5);
+                let radius = 0.5 * sqrt(clamp(ink[i], 0.0, 1.0));
+                dots[i] = 1.0 - smoothstep(radius - 0.04, radius + 0.04, length(cell));
+            }
+            // Recombine: what is left is the paper, minus each ink's dot.
+            let screened = vec3<f32>(
+                1.0 - dots[0],
+                1.0 - dots[1],
+                1.0 - dots[2],
+            );
+            let out = mix(srgb, screened, strength);
+            return vec4<f32>(out * mid.a, mid.a);
+        }
+        case 126u: {                                                     // halftonelines
+            let srgb = mid.rgb / max(mid.a, 1.0e-4);
+            let amount = max(u.a.x, 1.0);
+            let strength = clamp(u.a.y, 0.0, 1.0);
+            let angle = u.a.z * 0.0174532925;
+            let phase = u.a.w;
+            // A line screen: the source decides how wide the ink of each line
+            // is, the angle decides which way they run.
+            let p = mat2x2<f32>(cos(angle), -sin(angle), sin(angle), cos(angle)) * v.uv * amount;
+            let along = fract(p.y + phase) - 0.5;
+            let luma = clamp(dot(srgb, vec3<f32>(0.299, 0.587, 0.114)), 0.0, 1.0);
+            // Bright source, thin line; dark source, wide line.
+            let width = mix(0.05, 0.5, 1.0 - luma);
+            let ink = 1.0 - smoothstep(width - 0.03, width + 0.03, abs(along));
+            let tint = mix(u.color.rgb, u.c.rgb, luma);
+            let out = mix(srgb, tint * ink, strength);
+            return vec4<f32>(out * mid.a, mid.a);
+        }
+        case 127u: {                                                     // warpblur
+            let intensity = max(u.a.x, 0.0);
+            let evolution = u.a.y;
+            let scale = max(u.a.z, 0.01);
+            let direction = u.b.x;
+            // The blur runs along the gradient of a noise field, so it smears
+            // the way a heat haze does instead of in one fixed direction.
+            let n0 = fbm2(v.uv * scale + evolution, 3);
+            let e = 0.01;
+            let nx = fbm2((v.uv + vec2<f32>(e, 0.0)) * scale + evolution, 3) - n0;
+            let ny = fbm2((v.uv + vec2<f32>(0.0, e)) * scale + evolution, 3) - n0;
+            var dir = vec2<f32>(nx, ny) / e;
+            if (direction < 0.5) {
+                dir = vec2<f32>(1.0, 0.0);
+            } else if (direction < 1.5) {
+                dir = vec2<f32>(0.0, 1.0);
+            } else if (direction < 2.5) {
+                dir = vec2<f32>(1.0, 1.0);
+            } else if (direction > 3.5) {
+                dir = normalize(vec2<f32>(1.0, 1.0));
+            }
+            let len = length(dir);
+            if (len < 1.0e-4) {
+                return mid;
+            }
+            dir = dir / len;
+            var sum = vec4<f32>(0.0);
+            let taps = 8;
+            for (var i = 0; i < taps; i = i + 1) {
+                let k = (f32(i) / f32(taps - 1) - 0.5) * intensity;
+                sum = sum + textureSampleLevel(t_input, samp, v.uv + dir * k, 0.0);
+            }
+            return sum / f32(taps);
+        }
+        case 128u: {                                                     // contourgrad
+            // A gradient that follows the layer's outline: the further inside
+            // the edge a pixel sits, the further along the ramp it reads.
+            let edge = edge_at(v.uv, vec2<f32>(0.01));
+            let d = smoothstep(0.0, 1.0, edge);
+            var t = fract(d * max(u.a.x, 0.001) + u.a.y);
+            if (u.b.x > 0.5) {
+                t = 1.0 - t;
+            }
+            let tint = mix(u.color.rgb, u.c.rgb, t);
+            let amount = clamp(u.a.z, 0.0, 1.0);
+            let out = mix(mid.rgb / max(mid.a, 1.0e-4), tint, amount);
+            let alpha = mid.a * mix(1.0, edge, clamp(u.a.w, 0.0, 1.0));
+            return vec4<f32>(out * alpha, alpha);
+        }
+
         case 117u: {                                                     // diff
             // The layer minus what is under it, brightness kept positive: the
             // difference blend, as a colour effect.
@@ -3622,7 +3756,18 @@ mod tests {
     /// `create_shader_module` only says "parsing error", naga says where.
     #[test]
     fn the_effect_shader_parses() {
-        if let Err(e) = wgpu::naga::front::wgsl::parse_str(WGSL) {
+        let module = match wgpu::naga::front::wgsl::parse_str(WGSL) {
+            Ok(module) => module,
+            Err(e) => panic!("{}", e.emit_to_string(WGSL)),
+        };
+        // Parsing is not validation: a module can parse and still be rejected
+        // when the device compiles it, and the device only says "validation
+        // error". This catches it with a message that names the line.
+        let mut validator = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        );
+        if let Err(e) = validator.validate(&module) {
             panic!("{}", e.emit_to_string(WGSL));
         }
     }
@@ -4104,6 +4249,198 @@ mod tests {
         }
         assert!(lit > 20, "some of it is covered, got {lit}");
         assert!(lit < n * n, "and some of it is not");
+    }
+
+    /// A drop shadow is the layer's alpha, shifted: it must land outside the
+    /// layer where the original alpha was zero, and leave the layer itself
+    /// untouched.
+    #[test]
+    fn a_shadow_falls_to_one_side_of_the_layer() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                // A square on the left third only.
+                if x < n / 3 {
+                    src.set(x, y, [255, 255, 255, 255]);
+                }
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::Shadow,
+            ColorParams::new([0.0, 12.0, 0.0, 1.0])
+                .with_b([n as f32, n as f32, 0.0, 0.0])
+                .with_color([0.0, 0.0, 0.0, 1.0]),
+            None,
+        ));
+        let inside = out.get(n / 4, 32);
+        assert_eq!(
+            &inside[..3],
+            &[255, 255, 255],
+            "the layer itself is untouched"
+        );
+        let beside = out.get(n / 3 + 6, 32);
+        assert!(
+            beside[3] > 100,
+            "the shadow fell to the right, got {beside:?}"
+        );
+        let far = out.get(n - 4, 32);
+        assert_eq!(far[3], 0, "and not all the way across");
+    }
+
+    /// The dot screen turns each channel into its own dot at its own angle, so
+    /// a flat colour comes back as a pattern rather than a wash.
+    #[test]
+    fn a_cmyk_dot_screen_patters_a_flat_colour() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [140, 90, 60, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::HalftoneDotsCmyk,
+            ColorParams::new([8.0, 1.0, 45.0, 0.0]),
+            None,
+        ));
+        let mut values = std::collections::HashSet::new();
+        for x in 0..n {
+            values.insert(out.get(x, 32)[0]);
+        }
+        assert!(
+            values.len() > 3,
+            "a screen is not a flat colour, got {values:?}"
+        );
+        // And it does not run away from the source: the mean stays close.
+        let mean: f32 = (0..n).map(|x| out.get(x, 32)[0] as f32).sum::<f32>() / n as f32;
+        assert!(
+            (mean - 140.0).abs() < 60.0,
+            "screened mean {mean} drifted from 140"
+        );
+    }
+
+    /// A line screen stripes along one axis and is constant along the other.
+    #[test]
+    fn a_line_screen_stripes_across_its_angle() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [128, 128, 128, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        // 90 degrees turns the lines upright, so they repeat across x.
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::HalftoneLines,
+            ColorParams::new([8.0, 1.0, 90.0, 0.0])
+                .with_color([0.0, 0.0, 0.0, 0.0])
+                .with_c([1.0, 1.0, 1.0, 0.0]),
+            None,
+        ));
+        let across: Vec<u8> = (0..n).map(|x| out.get(x, 32)[0]).collect();
+        let along: Vec<u8> = (0..n).map(|y| out.get(32, y)[0]).collect();
+        let spread = |v: &[u8]| {
+            let max = *v.iter().max().unwrap() as i32;
+            let min = *v.iter().min().unwrap() as i32;
+            max - min
+        };
+        assert!(
+            spread(&across) > 40,
+            "stripes across, spread {}",
+            spread(&across)
+        );
+        assert!(
+            spread(&along) <= 1,
+            "flat along the lines, spread {}",
+            spread(&along)
+        );
+    }
+
+    /// The warped blur moves pixels around; a hard edge must come out softer.
+    #[test]
+    fn a_warp_blur_softens_an_edge() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = if x < n / 2 { 0 } else { 255 };
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |intensity: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::WarpBlur,
+                ColorParams::new([intensity, 0.0, 1.0, 0.0]).with_b([0.0, 0.0, 0.0, 0.0]),
+                None,
+            ))
+        };
+        let before = at(0.0);
+        let after = at(0.25);
+        // Count how many columns sit between black and white: the blur widens
+        // that band, whatever direction the noise sent the taps.
+        let band = |f: &Frame| {
+            (0..n)
+                .filter(|x| {
+                    let v = f.get(*x, 32)[0];
+                    v > 20 && v < 235
+                })
+                .count()
+        };
+        assert!(band(&after) > band(&before), "the edge should blur wider");
+    }
+
+    /// The contour gradient reads the distance to the edge, so the two ends of
+    /// the ramp have to differ across the same flat layer.
+    #[test]
+    fn a_contour_gradient_changes_with_distance_from_the_edge() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                // A hard seam down the middle: the only place with an edge.
+                let v = if x < n / 2 { 0 } else { 255 };
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::ContourGrad,
+            ColorParams::new([1.0, 0.0, 1.0, 0.0])
+                .with_color([0.0, 0.0, 1.0, 0.0])
+                .with_c([1.0, 0.0, 0.0, 0.0]),
+            None,
+        ));
+        let seam = out.get(n / 2, 32);
+        let flat = out.get(4, 32);
+        assert_ne!(seam, flat, "the ramp follows the distance from the edge");
+        assert!(
+            flat[2] > flat[0],
+            "flat areas sit at the first end, got {flat:?}"
+        );
+        assert!(
+            seam[0] > seam[2],
+            "the seam sits further along, got {seam:?}"
+        );
     }
 
     /// A channel map is a wiring job: what goes in on one channel comes out on

@@ -335,6 +335,16 @@ pub enum EffectKind {
     ChromaKeyAdv,
     /// `fillbehind`: the layer's holes filled from the composite.
     FillBehind,
+    /// `shadow`: a drop shadow from the layer's own alpha.
+    SoftShadow,
+    /// `halftonedotscmyk`: four dot screens.
+    HalftoneDotsCmyk,
+    /// `halftonelines`: a line screen.
+    HalftoneLines,
+    /// `warpblur`: a blur along a noise gradient.
+    WarpBlur,
+    /// `contourgrad`: a ramp that follows the layer's edge.
+    ContourGrad,
     /// `diff`: the difference blend, as a colour effect.
     Diff,
     /// `glass`, `glass2`, `ominoglass`.
@@ -379,6 +389,7 @@ pub fn classify(effect_id: &str) -> EffectKind {
         "com.alightcreative.effects.satvib" => EffectKind::VibranceSaturation,
         "com.alightcreative.effects.rgb-gamma" => EffectKind::RgbGamma,
         "com.alightcreative.effects.highlight-shadow" => EffectKind::HighlightShadow,
+        "com.alightcreative.effects.highlightshadow" => EffectKind::HighlightShadow,
         "com.alightcreative.effects.threshold" => EffectKind::Threshold,
         "com.alightcreative.effects.sharpen" => EffectKind::Sharpen,
         "com.alightcreative.effects.kaleidoscope" => EffectKind::Kaleidoscope,
@@ -589,6 +600,13 @@ pub fn classify(effect_id: &str) -> EffectKind {
         "com.alightcreative.effects.lensflare" => EffectKind::LensFlare,
         "com.alightcreative.effects.energybeam" => EffectKind::EnergyBeam,
         "com.alightcreative.effects.shapefield" => EffectKind::ShapeField,
+        "com.alightcreative.effects.shadow" | "com.alightcreative.internal.shadow" => {
+            EffectKind::SoftShadow
+        }
+        "com.alightcreative.effects.halftonedotscmyk" => EffectKind::HalftoneDotsCmyk,
+        "com.alightcreative.effects.halftonelines" => EffectKind::HalftoneLines,
+        "com.alightcreative.effects.warpblur" => EffectKind::WarpBlur,
+        "com.alightcreative.contourgrad" => EffectKind::ContourGrad,
         // The whole solid family shares one pass: the shape is a number in the
         // uniform, not a different shader.
         "com.alightcreative.effects.cube"
@@ -1324,6 +1342,46 @@ pub enum PixelEffect {
     },
     /// `diff`: the difference blend, as a colour effect.
     Diff,
+    /// `radius`, `dx`, `dy`, `alpha`, `canvas`, `color`.
+    SoftShadow {
+        radius: f32,
+        dx: f32,
+        dy: f32,
+        alpha: f32,
+        canvas: [f32; 2],
+        color: [f32; 4],
+    },
+    /// `amount`, `strength`, `angle`, `phase`.
+    HalftoneDotsCmyk {
+        amount: f32,
+        strength: f32,
+        angle: f32,
+        phase: f32,
+    },
+    /// `amount`, `strength`, `angle`, `phase`, two inks.
+    HalftoneLines {
+        amount: f32,
+        strength: f32,
+        angle: f32,
+        phase: f32,
+        inks: [[f32; 3]; 2],
+    },
+    /// `intensity`, `evolution`, `scale`, `direction`.
+    WarpBlur {
+        intensity: f32,
+        evolution: f32,
+        scale: f32,
+        direction: f32,
+    },
+    /// `width`, `offset`, `alpha`, `fill`, `reverse`, two ends.
+    ContourGrad {
+        width: f32,
+        offset: f32,
+        alpha: f32,
+        fill: f32,
+        reverse: bool,
+        ends: [[f32; 3]; 2],
+    },
     /// `radius` uv, `refract`, `spec`, `fill`, `light`, `shine`, `canvas`,
     /// `tint`, `body`.
     Glass {
@@ -1879,6 +1937,78 @@ pub fn apply_one(
                 .with_b([paper[0], paper[1], paper[2], 0.0])
                 .with_color([ink[0], ink[1], ink[2], 0.0])
                 .with_layer(layer),
+            comp,
+        ),
+        PixelEffect::SoftShadow {
+            radius,
+            dx,
+            dy,
+            alpha,
+            canvas,
+            color,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Shadow,
+            ColorParams::new([radius, dx, dy, alpha])
+                .with_b([canvas[0], canvas[1], 0.0, 0.0])
+                .with_color(color),
+            comp,
+        ),
+        PixelEffect::HalftoneDotsCmyk {
+            amount,
+            strength,
+            angle,
+            phase,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::HalftoneDotsCmyk,
+            ColorParams::new([amount, strength, angle, phase]),
+            comp,
+        ),
+        PixelEffect::HalftoneLines {
+            amount,
+            strength,
+            angle,
+            phase,
+            inks,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::HalftoneLines,
+            ColorParams::new([amount, strength, angle, phase])
+                .with_color([inks[0][0], inks[0][1], inks[0][2], 0.0])
+                .with_c([inks[1][0], inks[1][1], inks[1][2], 0.0]),
+            comp,
+        ),
+        PixelEffect::WarpBlur {
+            intensity,
+            evolution,
+            scale,
+            direction,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::WarpBlur,
+            ColorParams::new([intensity, evolution, scale, 0.0]).with_b([direction, 0.0, 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::ContourGrad {
+            width,
+            offset,
+            alpha,
+            fill,
+            reverse,
+            ends,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::ContourGrad,
+            ColorParams::new([width, offset, alpha, fill])
+                .with_b([if reverse { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0])
+                .with_color([ends[0][0], ends[0][1], ends[0][2], 0.0])
+                .with_c([ends[1][0], ends[1][1], ends[1][2], 0.0]),
             comp,
         ),
         PixelEffect::Diff => apply_color(gpu, input, ColorKind::Diff, ColorParams::default(), comp),

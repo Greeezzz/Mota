@@ -1321,6 +1321,65 @@ fn pixel_effects(
                         tint_color: [tint.r, tint.g, tint.b],
                     }
                 }
+                EffectKind::SoftShadow => {
+                    let colour = effect
+                        .prop("color")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(0.0, 0.0, 0.0, 0.67));
+                    PixelEffect::SoftShadow {
+                        radius: float("radius", 5.0) + float("sigma", 1.0),
+                        dx: float("sdx", 5.0),
+                        dy: float("sdy", 5.0),
+                        alpha: float("alpha", 1.0),
+                        canvas: pixels,
+                        color: [colour.r, colour.g, colour.b, colour.a],
+                    }
+                }
+                EffectKind::HalftoneDotsCmyk => PixelEffect::HalftoneDotsCmyk {
+                    amount: float("amount", 100.0).max(1.0),
+                    strength: float("strength", 0.5),
+                    angle: float("angle", 45.0),
+                    phase: float("phase", 0.5),
+                },
+                EffectKind::HalftoneLines => {
+                    let ink = |name: &str, d: Color| {
+                        let c = effect.prop(name).map(|p| p.as_color_at(t)).unwrap_or(d);
+                        [c.r, c.g, c.b]
+                    };
+                    PixelEffect::HalftoneLines {
+                        amount: float("amount", 100.0).max(1.0),
+                        strength: float("strength", 0.5),
+                        angle: float("angle", 45.0),
+                        phase: float("phase", 0.0),
+                        inks: [
+                            ink("color1", Color::rgba(0.07, 0.2, 0.33, 1.0)),
+                            ink("color2", Color::rgba(1.0, 0.93, 0.87, 1.0)),
+                        ],
+                    }
+                }
+                EffectKind::WarpBlur => PixelEffect::WarpBlur {
+                    intensity: float("intensity", 0.25),
+                    evolution: float("evolution", 0.0),
+                    scale: float("scale", 1.0),
+                    direction: float("direction", 4.0),
+                },
+                EffectKind::ContourGrad => {
+                    let end = |name: &str, d: Color| {
+                        let c = effect.prop(name).map(|p| p.as_color_at(t)).unwrap_or(d);
+                        [c.r, c.g, c.b]
+                    };
+                    PixelEffect::ContourGrad {
+                        width: float("width", 25.0) / 100.0,
+                        offset: float("offset", 0.0),
+                        alpha: float("alpha", 1.0),
+                        fill: float("fill", 1.0),
+                        reverse: float("fade", 0.0) > 0.5,
+                        ends: [
+                            end("color1", Color::rgba(0.98, 0.91, 0.4, 1.0)),
+                            end("color2", Color::rgba(0.95, 0.4, 0.32, 1.0)),
+                        ],
+                    }
+                }
                 EffectKind::Diff => PixelEffect::Diff,
                 EffectKind::Glass => {
                     let tint = effect
