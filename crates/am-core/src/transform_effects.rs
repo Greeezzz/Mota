@@ -56,6 +56,11 @@ pub const BLINK: &str = "com.alightcreative.effects.blink";
 pub const BLINK2: &str = "com.alightcreative.effects.blink2";
 pub const FLICKER: &str = "com.alightcreative.effects.flicker";
 pub const FLICKER2: &str = "com.alightcreative.effects.flicker2";
+pub const PULSATE: &str = "com.alightcreative.effects.pulsate";
+pub const PULSATE2: &str = "com.alightcreative.effects.pulsate2";
+pub const PULSE_OPACITY: &str = "com.alightcreative.effects.pulseopacity";
+pub const PULSE_OPACITY2: &str = "com.alightcreative.effects.pulseopacity2";
+pub const OSCILLATE2: &str = "com.alightcreative.effects.oscillate2";
 pub const RANDOM_DISPLACE: &str = "com.alightcreative.effects.randomdisplace";
 
 pub fn is_transform_effect(id: &str) -> bool {
@@ -71,6 +76,11 @@ pub fn is_transform_effect(id: &str) -> bool {
             | BLINK2
             | FLICKER
             | FLICKER2
+            | PULSATE
+            | PULSATE2
+            | PULSE_OPACITY
+            | PULSE_OPACITY2
+            | OSCILLATE2
     )
 }
 
@@ -88,6 +98,9 @@ pub fn apply(effects: &[Effect], xf: &mut TransformSample, env: &Env, t: f32) {
             BLINK2 => blink(effect, xf, env, t, true),
             FLICKER => flicker(effect, xf, env, t, false),
             FLICKER2 => flicker(effect, xf, env, t, true),
+            PULSATE | PULSATE2 => pulsate(effect, xf, env, t),
+            PULSE_OPACITY | PULSE_OPACITY2 => pulse_opacity(effect, xf, env, t),
+            OSCILLATE2 => oscillate2(effect, xf, env, t),
             _ => {}
         }
     }
@@ -188,6 +201,62 @@ fn flicker(effect: &Effect, xf: &mut TransformSample, env: &Env, t: f32, _second
 
 fn fract(v: f64) -> f64 {
     v - v.floor()
+}
+
+/// The oscillator the pulsing scripts share, in 0..1.
+///
+/// `type = 0` is a sine, anything else the triangle already used by `oscillate3`
+/// — the catalogue ships both curves on every one of these effects, so the
+/// selector means the same thing in all of them.
+fn pulse01(kind: f32, phase: f64) -> f64 {
+    let raw = if kind as i32 == 0 {
+        (std::f64::consts::TAU * phase).sin()
+    } else {
+        triangle(phase)
+    };
+    raw * 0.5 + 0.5
+}
+
+/// `pulsate` / `pulsate2` — the layer breathes between `minsize` and `maxsize`.
+fn pulsate(effect: &Effect, xf: &mut TransformSample, env: &Env, t: f32) {
+    let freq = number(effect, "freq", 2.0, t) as f64;
+    let min = number(effect, "minsize", 0.9, t) as f64;
+    let max = number(effect, "maxsize", 1.1, t) as f64;
+    let phase = number(effect, "phase", 0.0, t) as f64;
+    let kind = number(effect, "type", 0.0, t);
+    let k = pulse01(kind, env.seconds() * freq + phase);
+    let s = (min + (max - min) * k) as f32;
+    xf.scale = [xf.scale[0] * s, xf.scale[1] * s];
+}
+
+/// `pulseopacity` / `pulseopacity2` — the alpha follows the same curve, dipping
+/// by `strength` at the trough.
+fn pulse_opacity(effect: &Effect, xf: &mut TransformSample, env: &Env, t: f32) {
+    let freq = number(effect, "freq", 2.0, t) as f64;
+    let strength = number(effect, "strength", 1.0, t) as f64;
+    let phase = number(effect, "phase", 0.0, t) as f64;
+    let kind = number(effect, "type", 0.0, t);
+    let k = pulse01(kind, env.seconds() * freq + phase);
+    let alpha = 1.0 - strength * (1.0 - k);
+    xf.opacity = (xf.opacity as f64 * alpha.clamp(0.0, 1.0)) as f32;
+}
+
+/// `oscillate2` — a positional swing along `angle`, no noise involved.
+fn oscillate2(effect: &Effect, xf: &mut TransformSample, env: &Env, t: f32) {
+    let mag = number(effect, "mag", 25.0, t) as f64;
+    let freq = number(effect, "freq", 2.0, t) as f64;
+    let angle = number(effect, "angle", 45.0, t) as f64;
+    let phase = number(effect, "phase", 0.0, t) as f64;
+    let kind = number(effect, "type", 0.0, t);
+    let raw = if kind as i32 == 0 {
+        (std::f64::consts::TAU * (env.seconds() * freq + phase)).sin()
+    } else {
+        triangle(env.seconds() * freq + phase)
+    };
+    let rad = angle.to_radians();
+    let dx = mag * rad.cos() * raw;
+    let dy = mag * rad.sin() * raw;
+    xf.location = [xf.location[0] + dx as f32, xf.location[1] + dy as f32];
 }
 
 /// `shake2` — noise-driven positional wobble.
@@ -480,6 +549,45 @@ mod tests {
             "blink2 should be half way down its ramp, got {}",
             half.opacity
         );
+    }
+
+    /// The breath has to actually move: at two moments, two different scales.
+    #[test]
+    fn pulsate_breathes_between_its_bounds() {
+        let fx = [effect(
+            PULSATE,
+            &[("freq", 0.5), ("minsize", 0.9), ("maxsize", 1.1)],
+        )];
+        let at = |seconds: f64| {
+            let mut xf = identity();
+            apply(&fx, &mut xf, &Env::new(seconds, 2.0, 60.0), seconds as f32);
+            xf.scale[0]
+        };
+        assert!((at(0.5) - 1.1).abs() < 0.02, "peak was {}", at(0.5));
+        assert!((at(1.5) - 0.9).abs() < 0.02, "trough was {}", at(1.5));
+    }
+
+    /// `strength` is how far the alpha falls at the trough, not the alpha
+    /// itself: the top of the curve has to stay fully opaque.
+    #[test]
+    fn pulse_opacity_dips_by_strength() {
+        let fx = [effect(PULSE_OPACITY, &[("freq", 0.5), ("strength", 0.5)])];
+        let at = |seconds: f64| {
+            let mut xf = identity();
+            apply(&fx, &mut xf, &Env::new(seconds, 2.0, 60.0), seconds as f32);
+            xf.opacity
+        };
+        assert!((at(0.5) - 1.0).abs() < 0.02, "top stays opaque");
+        assert!((at(1.5) - 0.5).abs() < 0.02, "trough is 1 - strength");
+    }
+
+    /// An oscillator with no amplitude is not allowed to move the layer.
+    #[test]
+    fn oscillate2_with_zero_amplitude_stays_put() {
+        let fx = [effect(OSCILLATE2, &[("mag", 0.0)])];
+        let mut xf = identity();
+        apply(&fx, &mut xf, &Env::new(0.37, 2.0, 60.0), 0.37);
+        assert_eq!(xf.location, [0.0, 0.0]);
     }
 
     /// Flicker has to be deterministic at a given time, dip often, and be a

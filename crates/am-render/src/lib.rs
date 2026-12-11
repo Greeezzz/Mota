@@ -161,6 +161,10 @@ pub enum EffectKind {
     LumaKey,
     /// `halftonedots`: two-tone dot screen.
     HalftoneDots,
+    /// `spinblur`: smears along an arc about a point.
+    SpinBlur,
+    /// `colortune`: lift/gamma/gain per channel.
+    ColorTune,
     /// Recognised id, but no renderer yet. The layer is drawn unaltered so the
     /// preview stays usable instead of showing nothing.
     Unsupported,
@@ -219,6 +223,12 @@ pub fn classify(effect_id: &str) -> EffectKind {
         | "com.alightcreative.effects.lumakey2"
         | "com.alightcreative.effects.lumakey3" => EffectKind::LumaKey,
         "com.alightcreative.effects.halftonedots" => EffectKind::HalftoneDots,
+        "com.alightcreative.effects.spinblur" | "com.alightcreative.effects.spinblur2" => {
+            EffectKind::SpinBlur
+        }
+        "com.alightcreative.effects.colortune" | "com.alightcreative.effects.colortune2" => {
+            EffectKind::ColorTune
+        }
         // The box-blur family ships three variants of the same box kernel. They
         // are mapped onto the gaussian already here: a box blur and a gaussian
         // of the same radius differ in the corners of the kernel, not in what
@@ -376,6 +386,18 @@ pub enum PixelEffect {
         threshold: f32,
         feather: f32,
         invert: bool,
+    },
+    /// `a`: angle degrees, radius fraction, centre x, centre y.
+    SpinBlur {
+        angle: f32,
+        radius: f32,
+        center: [f32; 2],
+    },
+    /// `a.rgb`: lift; `b.rgb`: gain; `color.rgb`: gamma.
+    ColorTune {
+        lift: [f32; 3],
+        gain: [f32; 3],
+        gamma: [f32; 3],
     },
     /// `a`: cell size, strength, angle degrees, phase; `color.rgb` and `b.rgb`
     /// are the two inks.
@@ -761,6 +783,26 @@ pub fn apply_one(
                 .with_b([paper[0], paper[1], paper[2], 0.0])
                 .with_color([ink[0], ink[1], ink[2], 0.0])
                 .with_layer(layer),
+            comp,
+        ),
+        PixelEffect::SpinBlur {
+            angle,
+            radius,
+            center,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::SpinBlur,
+            ColorParams::new([angle, radius, center[0], center[1]]),
+            comp,
+        ),
+        PixelEffect::ColorTune { lift, gain, gamma } => apply_color(
+            gpu,
+            input,
+            ColorKind::ColorTune,
+            ColorParams::new([lift[0], lift[1], lift[2], 0.0])
+                .with_b([gain[0], gain[1], gain[2], 0.0])
+                .with_color([gamma[0], gamma[1], gamma[2], 0.0]),
             comp,
         ),
         PixelEffect::Kaleidoscope {

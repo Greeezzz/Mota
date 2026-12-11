@@ -977,6 +977,31 @@ fn pixel_effects(
                     angle: float("angle", 0.0),
                     mirror: float("mirror", 0.0) > 0.5,
                 },
+                EffectKind::SpinBlur => {
+                    let c = effect
+                        .prop("centerPoint")
+                        .map(|p| p.as_point_at(t))
+                        .unwrap_or([float("cx", 0.5), float("cy", 0.5)]);
+                    PixelEffect::SpinBlur {
+                        angle: float("angle", 5.0),
+                        radius: float("radius", 0.15),
+                        center: c,
+                    }
+                }
+                EffectKind::ColorTune => {
+                    let channel = |name: &str, default: f32| -> [f32; 3] {
+                        effect
+                            .prop(name)
+                            .map(|p| p.as_color_at(t))
+                            .map(|c| [c.r, c.g, c.b])
+                            .unwrap_or([default; 3])
+                    };
+                    PixelEffect::ColorTune {
+                        lift: channel("lift", 0.0),
+                        gain: channel("gain", 1.0),
+                        gamma: channel("gamma", 1.0),
+                    }
+                }
                 EffectKind::ChromaKey => {
                     let key = effect
                         .prop("keyColor")

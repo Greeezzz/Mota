@@ -100,6 +100,10 @@ pub enum ColorKind {
     LumaKey,
     /// `a`: cell, strength, angle, phase; `color.rgb` ink, `b.rgb` paper.
     HalftoneDots,
+    /// `a`: angle degrees, radius fraction, centre x, centre y.
+    SpinBlur,
+    /// `a.rgb` lift, `b.rgb` gain, `color.rgb` gamma.
+    ColorTune,
     /// `a.x`: fill 0..1. `lift`, which copies the backdrop into the layer —
     /// weighted by the layer's own coverage — so a full-canvas rect with
     /// `fill=0` is a pass-through of everything beneath it, and the effects
@@ -146,6 +150,8 @@ impl ColorKind {
             ColorKind::ChromaKey => 33,
             ColorKind::LumaKey => 34,
             ColorKind::HalftoneDots => 35,
+            ColorKind::SpinBlur => 36,
+            ColorKind::ColorTune => 37,
         }
     }
 }
@@ -550,6 +556,32 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     let mid = textureSampleLevel(t_input, samp, v.uv, 0.0);
 
     switch u.kind {
+        case 36u: {                                                      // spinblur
+            let c = vec2<f32>(u.a.z, u.a.w);
+            let d = v.uv - c;
+            let sweep = u.a.x * 0.0174533;
+            let taps = 12;
+            var sum = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+            for (var i = 0; i < taps; i = i + 1) {
+                let k = f32(i) / f32(taps - 1) - 0.5;
+                let a = sweep * k;
+                let cs = cos(a);
+                let sn = sin(a);
+                let uv = c + vec2<f32>(d.x * cs - d.y * sn, d.x * sn + d.y * cs);
+                sum = sum + textureSampleLevel(t_input, samp, uv, 0.0);
+            }
+            return sum / f32(taps);
+        }
+        case 37u: {                                                      // colortune
+            // Unpremultiply: `normalize` here would divide by length and drag
+            // every grey towards 0.577, which is exactly what the neutral-grade
+            // test caught.
+            let srgb = mid.rgb / max(mid.a, 1.0e-3);
+            // Lift, gamma, gain in the usual order, on straight colour.
+            var c = srgb * u.b.rgb + u.a.rgb;
+            c = pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0) / max(u.color.rgb, vec3<f32>(0.01)));
+            return vec4<f32>(clamp(c * mid.a, vec3<f32>(0.0), vec3<f32>(mid.a)), mid.a);
+        }
         case 33u: {                                                      // chromakey
             // Distance in the app's hue-disc space is overkill here: keying a
             // green screen is decided by how close the colour is to the key, and
@@ -1566,6 +1598,76 @@ mod tests {
             src.get(n - 3, 32),
             "a threshold above every edge turns the effect off"
         );
+    }
+
+    /// A spin blur with no sweep is the identity; otherwise the frame turns into
+    /// a smear and the test would not know which half is broken.
+    #[test]
+    fn spin_blur_with_no_angle_leaves_the_frame_alone() {
+        let gpu = gpu();
+        let mut src = Frame::new(32, 32);
+        for y in 0..32 {
+            for x in 0..32 {
+                let v = if (x / 4 + y / 4) % 2 == 0 { 20 } else { 230 };
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let same = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::SpinBlur,
+            ColorParams::new([0.0, 0.15, 0.5, 0.5]),
+            None,
+        ));
+        assert_eq!(same.get(8, 8), src.get(8, 8));
+
+        let swept = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::SpinBlur,
+            ColorParams::new([40.0, 0.15, 0.5, 0.5]),
+            None,
+        ));
+        assert!(
+            swept.get(8, 8) != src.get(8, 8),
+            "a 40 degree sweep has to mix neighbours"
+        );
+    }
+
+    /// Gain below one darkens, lift raises; both have to move in the direction
+    /// their name promises, and a neutral grade has to be a no-op.
+    #[test]
+    fn colour_tune_gain_and_gamma_move_the_right_way() {
+        let gpu = gpu();
+        let mut src = Frame::new(32, 32);
+        for y in 0..32 {
+            for x in 0..32 {
+                src.set(x, y, [128, 128, 128, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let mid = |lift: [f32; 3], gain: [f32; 3], gamma: [f32; 3]| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::ColorTune,
+                ColorParams::new([lift[0], lift[1], lift[2], 0.0])
+                    .with_b([gain[0], gain[1], gain[2], 0.0])
+                    .with_color([gamma[0], gamma[1], gamma[2], 0.0]),
+                None,
+            ))
+            .get(16, 16)[0] as i32
+        };
+        let flat = mid([0.0; 3], [1.0; 3], [1.0; 3]);
+        assert!(
+            (flat - 128).abs() <= 2,
+            "a neutral grade is a no-op, got {flat}"
+        );
+        let darker = mid([0.0; 3], [0.5; 3], [1.0; 3]);
+        assert!(darker < flat - 40, "half gain should darken, got {darker}");
+        let lifted = mid([0.1; 3], [1.0; 3], [1.0; 3]);
+        assert!(lifted > flat + 10, "lift should raise, got {lifted}");
     }
 
     /// A green screen has to come out transparent while the subject survives.
