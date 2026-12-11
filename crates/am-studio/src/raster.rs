@@ -1037,6 +1037,44 @@ fn pixel_effects(
                     mirror: float("mirror", 0.0) > 0.5,
                 },
                 EffectKind::TextSpacing | EffectKind::TextProgress => return None,
+                EffectKind::TileRotate => PixelEffect::TileRotate {
+                    rotation: float("rotation", 45.0),
+                    cell: float("amount", 10.0),
+                    stretch: float("stretch", 1.0),
+                    angle: float("angle", 0.0),
+                    offset: float("offset", 0.0),
+                    strength: float("strength", 0.0),
+                    seed: float("seed", 0.0),
+                    pixels,
+                },
+                EffectKind::TileShift => PixelEffect::TileShift {
+                    cell: float("amount", 10.0),
+                    stretch: float("stretch", 1.0),
+                    angle: float("angle", 0.0),
+                    strength: float("strength", 0.1),
+                    seed: float("seed", 0.0),
+                    pixels,
+                },
+                EffectKind::CircularRipple => PixelEffect::CircularRipple {
+                    frequency: float("frequency", 20.0),
+                    strength: float("strength", 0.025),
+                    phase: float("phase", 0.0),
+                    radius: float("radius", 0.3),
+                    feather: float("feather", 0.1),
+                    center: effect
+                        .prop("centerPoint")
+                        .map(|p| p.as_point_at(t))
+                        .unwrap_or([0.5, 0.5]),
+                    pixels,
+                },
+                EffectKind::CheckerDissolve => PixelEffect::CheckerDissolve {
+                    amount: float("amount", 0.75),
+                    cell: float("size", 10.0),
+                    stretch: float("stretch", 0.0),
+                    fade: float("fade", 0.0),
+                    seed: float("seed", 0.0),
+                    pixels,
+                },
                 EffectKind::GradientOverlay => {
                     let end = |name: &str, fallback: Color| {
                         let c = effect

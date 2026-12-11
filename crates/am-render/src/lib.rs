@@ -234,6 +234,14 @@ pub enum EffectKind {
     GradientOverlay,
     /// `fourcolorgradient`: four corners, interpolated.
     FourColorGradient,
+    /// `tilerotate`: every cell of a grid turned by its own angle.
+    TileRotate,
+    /// `tileshift`: every cell of a grid shoved sideways.
+    TileShift,
+    /// `circularripple`: rings travelling out from a point.
+    CircularRipple,
+    /// `checkerdissolve`: erases the layer in squares.
+    CheckerDissolve,
     /// Recognised id, but no renderer yet. The layer is drawn unaltered so the
     /// preview stays usable instead of showing nothing.
     Unsupported,
@@ -374,6 +382,16 @@ pub fn classify(effect_id: &str) -> EffectKind {
             EffectKind::GradientOverlay
         }
         "com.alightcreative.fourcolorgradient" => EffectKind::FourColorGradient,
+        "com.alightcreative.effects.tilerotate" | "com.alightcreative.effects.tilerotate2" => {
+            EffectKind::TileRotate
+        }
+        "com.alightcreative.effects.tileshift" | "com.alightcreative.effects.tileshift2" => {
+            EffectKind::TileShift
+        }
+        "com.alightcreative.effects.circularripple"
+        | "com.alightcreative.effects.circularripple2" => EffectKind::CircularRipple,
+        "com.alightcreative.effects.checkerdissolve"
+        | "com.alightcreative.effects.checkerdissolve2" => EffectKind::CheckerDissolve,
         // The box-blur family ships three variants of the same box kernel. They
         // are mapped onto the gaussian already here: a box blur and a gaussian
         // of the same radius differ in the corners of the kernel, not in what
@@ -774,6 +792,47 @@ pub enum PixelEffect {
     FourColorGradient {
         corners: [[f32; 3]; 4],
         alpha: f32,
+    },
+    /// `a`: rotation degrees, cell px, stretch, angle; `b`: offset, strength,
+    /// seed; `pixels`: canvas.
+    TileRotate {
+        rotation: f32,
+        cell: f32,
+        stretch: f32,
+        angle: f32,
+        offset: f32,
+        strength: f32,
+        seed: f32,
+        pixels: [f32; 2],
+    },
+    /// `a`: cell px, stretch, angle, strength; `seed`; `pixels`: canvas.
+    TileShift {
+        cell: f32,
+        stretch: f32,
+        angle: f32,
+        strength: f32,
+        seed: f32,
+        pixels: [f32; 2],
+    },
+    /// `a`: frequency, strength, phase, radius; `b`: feather, centre;
+    /// `pixels`: canvas.
+    CircularRipple {
+        frequency: f32,
+        strength: f32,
+        phase: f32,
+        radius: f32,
+        feather: f32,
+        center: [f32; 2],
+        pixels: [f32; 2],
+    },
+    /// `a`: amount, cell px, stretch, fade; `seed`; `pixels`: canvas.
+    CheckerDissolve {
+        amount: f32,
+        cell: f32,
+        stretch: f32,
+        fade: f32,
+        seed: f32,
+        pixels: [f32; 2],
     },
     /// `a`: intensity, scale, evolution (seconds), octaves; `b.x`: stretch.
     TurbulentDisplace {
@@ -1186,6 +1245,71 @@ pub fn apply_one(
                 .with_layer(layer),
             comp,
         ),
+        PixelEffect::TileRotate {
+            rotation,
+            cell,
+            stretch,
+            angle,
+            offset,
+            strength,
+            seed,
+            pixels,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::TileRotate,
+            ColorParams::new([rotation, cell, stretch, angle])
+                .with_b([offset, strength, seed, 0.0])
+                .with_c([pixels[0], pixels[1], 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::TileShift {
+            cell,
+            stretch,
+            angle,
+            strength,
+            seed,
+            pixels,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::TileShift,
+            ColorParams::new([cell, stretch, angle, strength])
+                .with_b([seed, pixels[0], pixels[1], 0.0]),
+            comp,
+        ),
+        PixelEffect::CircularRipple {
+            frequency,
+            strength,
+            phase,
+            radius,
+            feather,
+            center,
+            pixels,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::CircularRipple,
+            ColorParams::new([frequency, strength, phase, radius])
+                .with_b([feather, center[0], center[1], 0.0])
+                .with_c([pixels[0], pixels[1], 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::CheckerDissolve {
+            amount,
+            cell,
+            stretch,
+            fade,
+            seed,
+            pixels,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::CheckerDissolve,
+            ColorParams::new([amount, cell, stretch, fade])
+                .with_b([seed, pixels[0], pixels[1], 0.0]),
+            comp,
+        ),
         PixelEffect::GradientOverlay {
             angle,
             scale,
@@ -1212,16 +1336,6 @@ pub fn apply_one(
                 .with_c([corners[1][0], corners[1][1], corners[1][2], 0.0])
                 .with_d([corners[2][0], corners[2][1], corners[2][2], 0.0])
                 .with_e([corners[3][0], corners[3][1], corners[3][2], 0.0]),
-            comp,
-        ),
-        PixelEffect::HighlightShadow {
-            highlights,
-            shadows,
-        } => apply_color(
-            gpu,
-            input,
-            ColorKind::HighlightShadow,
-            ColorParams::new([highlights, shadows, 0.0, 0.0]),
             comp,
         ),
         PixelEffect::LensBlur {

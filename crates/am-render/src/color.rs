@@ -173,6 +173,15 @@ pub enum ColorKind {
     GradientOverlay,
     /// The four corners are `color`, `c`, `d`, `e`; `a.x`: alpha, `a.y`: mix.
     FourColorGradient,
+    /// `a`: rotation degrees, cell px, stretch, angle; `b`: offset, strength,
+    /// seed.
+    TileRotate,
+    /// `a`: cell px, stretch, angle, strength; `b.x`: seed.
+    TileShift,
+    /// `a`: frequency, strength, phase, radius; `b`: feather, centre x, centre y.
+    CircularRipple,
+    /// `a`: amount, cell px, stretch, fade; `b.x`: seed.
+    CheckerDissolve,
     /// `a.x`: fill 0..1. `lift`, which copies the backdrop into the layer —
     /// weighted by the layer's own coverage — so a full-canvas rect with
     /// `fill=0` is a pass-through of everything beneath it, and the effects
@@ -198,6 +207,10 @@ impl ColorKind {
             ColorKind::VibranceSaturation => 12,
             ColorKind::RgbGamma => 13,
             ColorKind::HighlightShadow => 14,
+            ColorKind::TileRotate => 71,
+            ColorKind::TileShift => 72,
+            ColorKind::CircularRipple => 73,
+            ColorKind::CheckerDissolve => 74,
             ColorKind::Threshold => 15,
             ColorKind::Sharpen => 16,
             ColorKind::Kaleidoscope => 17,
@@ -718,6 +731,55 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     let mid = textureSampleLevel(t_input, samp, v.uv, 0.0);
 
     switch u.kind {
+        case 71u: {                                                      // tilerotate
+            // Work in cells, turn each cell's own coordinates about its centre,
+            // then map back. The per-cell angle comes from the cell's index, so
+            // neighbours turn by different amounts.
+            let cell = max(u.a.y, 1.0);
+            let g = v.uv * u.c.xy / cell;
+            let base = floor(g);
+            let local = (g - base) - vec2<f32>(0.5, 0.5);
+            let turn = (u.a.x * (1.0 + u.b.x * (base.x + base.y) * 0.1)) * 0.0174533;
+            let spun = vec2<f32>(
+                local.x * cos(turn) - local.y * sin(turn),
+                local.x * sin(turn) + local.y * cos(turn),
+            );
+            let uv = (base + spun + vec2<f32>(0.5, 0.5)) * cell / u.c.xy;
+            return textureSampleLevel(t_input, samp, uv, 0.0);
+        }
+        case 72u: {                                                      // tileshift
+            let cell = max(u.a.x, 1.0);
+            let g = v.uv * u.b.yz / cell;
+            let base = floor(g);
+            let h = vec2<f32>(
+                rand2(base + vec2<f32>(u.b.x, 0.0)),
+                rand2(base + vec2<f32>(0.0, u.b.x + 11.0)),
+            );
+            let shift = (h - vec2<f32>(0.5, 0.5)) * 2.0 * clamp(u.a.w, 0.0, 1.0) * cell;
+            return textureSampleLevel(t_input, samp, v.uv + shift / u.b.yz, 0.0);
+        }
+        case 73u: {                                                      // circularripple
+            let c = vec2<f32>(u.b.y, u.b.z);
+            let d = v.uv - c;
+            let len = length(d);
+            let r = max(u.a.w, 1.0e-3);
+            let falloff = 1.0 - smoothstep(r - max(u.b.x, 1.0e-4), r, len);
+            let wave = sin(len * u.a.x * 6.2831853 + u.a.z) * u.a.y * falloff;
+            let uv = v.uv + normalize(d + vec2<f32>(1.0e-6, 0.0)) * wave;
+            return textureSampleLevel(t_input, samp, uv, 0.0);
+        }
+        case 74u: {                                                      // checkerdissolve
+            let cell = max(u.a.y, 1.0);
+            let g = (v.uv - vec2<f32>(0.5, 0.5)) * 600.0 / cell * vec2<f32>(1.0, 1.0 / max(u.a.z, 0.05));
+            let base = floor(g);
+            let h = rand2(base + vec2<f32>(u.b.x, u.b.x * 1.7));
+            // The threshold walks across the field: squares below it are erased,
+            // and `fade` widens the band where the erasure is partial.
+            let edge = max(u.a.w, 1.0e-4);
+            let keep = smoothstep(u.a.x - edge, u.a.x + edge, h);
+            return mid * keep;
+        }
+
         case 68u: {                                                      // gradientoverlay
             let ang = u.a.x * 0.0174533;
             let d = (v.uv - vec2<f32>(0.5, 0.5)) * max(u.a.y, 1.0e-3)
@@ -2313,6 +2375,157 @@ mod tests {
             gated.get(n - 3, 32),
             src.get(n - 3, 32),
             "a threshold above every edge turns the effect off"
+        );
+    }
+
+    /// Tiling at rotation zero is the identity; any rotation has to move pixels
+    /// inside a cell without moving the cell's neighbours apart.
+    #[test]
+    fn tilerotate_turns_cells_by_their_own_angle() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = if (x / 3 + y / 3) % 2 == 0 { 30 } else { 220 };
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |rotation: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::TileRotate,
+                ColorParams::new([rotation, 16.0, 1.0, 0.0])
+                    .with_b([0.0, 0.0, 0.0, 0.0])
+                    .with_c([n as f32, n as f32, 0.0, 0.0]),
+                None,
+            ))
+        };
+        let still = at(0.0);
+        let mut same = 0;
+        for y in 0..n {
+            for x in 0..n {
+                if still.get(x, y) == src.get(x, y) {
+                    same += 1;
+                }
+            }
+        }
+        assert_eq!(same, n * n, "zero rotation leaves every pixel where it was");
+
+        let turned = at(40.0);
+        let moved = (0..n)
+            .flat_map(|y| (0..n).map(move |x| (x, y)))
+            .filter(|&(x, y)| turned.get(x, y) != still.get(x, y))
+            .count();
+        assert!(moved > 200, "a rotation has to move pixels, got {moved}");
+    }
+
+    /// A tile shift with no strength is the identity.
+    #[test]
+    fn tileshift_is_the_identity_at_zero_strength() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = ((x * 7 + y * 3) % 255) as u8;
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |strength: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::TileShift,
+                ColorParams::new([16.0, 1.0, 0.0, strength]).with_b([0.0, n as f32, n as f32, 0.0]),
+                None,
+            ))
+        };
+        assert_eq!(
+            at(0.0).get(32, 32),
+            src.get(32, 32),
+            "no strength, no shift"
+        );
+        let shifted = at(1.0);
+        let moved = (0..n)
+            .flat_map(|y| (0..n).map(move |x| (x, y)))
+            .filter(|&(x, y)| shifted.get(x, y) != src.get(x, y))
+            .count();
+        assert!(moved > 100, "strength shifts the cells, got {moved}");
+    }
+
+    /// The ripple travels: two phases give two different pictures, and no
+    /// strength gives none at all.
+    #[test]
+    fn circular_ripple_travels_with_phase() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = (x * 4) as u8;
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |phase: f32, strength: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::CircularRipple,
+                ColorParams::new([4.0, strength, phase, 0.5])
+                    .with_b([0.1, 0.5, 0.5, 0.0])
+                    .with_c([n as f32, n as f32, 0.0, 0.0]),
+                None,
+            ))
+            .get(40, 32)[0]
+        };
+        assert_eq!(at(0.0, 0.0), src.get(40, 32)[0], "no strength, no ripple");
+        assert_ne!(at(0.0, 0.2), at(1.0, 0.2), "the phase moves the rings");
+    }
+
+    /// The dissolve erases in squares: at zero nothing is gone, at one the layer
+    /// is gone.
+    #[test]
+    fn checker_dissolve_erases_progressively() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [200, 200, 200, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |amount: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::CheckerDissolve,
+                ColorParams::new([amount, 12.0, 0.0, 0.02]).with_b([0.0, n as f32, n as f32, 0.0]),
+                None,
+            ))
+        };
+        let intact = at(0.0);
+        let gone = at(1.0);
+        let kept = (0..n)
+            .flat_map(|y| (0..n).map(move |x| (x, y)))
+            .filter(|&(x, y)| intact.get(x, y)[3] > 250)
+            .count();
+        assert!(
+            kept > (n * n) as usize * 98 / 100,
+            "nothing much is erased at zero, kept {kept}"
+        );
+        let alive = (0..n)
+            .flat_map(|y| (0..n).map(move |x| (x, y)))
+            .filter(|&(x, y)| gone.get(x, y)[3] > 10)
+            .count();
+        assert!(
+            alive < (n * n) as usize / 50,
+            "everything is erased at one, got {alive}"
         );
     }
 
