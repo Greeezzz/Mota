@@ -182,6 +182,14 @@ pub enum ColorKind {
     CircularRipple,
     /// `a`: amount, cell px, stretch, fade; `b.x`: seed.
     CheckerDissolve,
+    /// `a`: levels, 0, 0, 0; `color.rgb`: outline colour.
+    Cartoon,
+    /// `a`: scale, intensity, octaves, evolution; `b`: stretch, offset y.
+    Ridges,
+    /// `a`: size, feather, alpha, brightness; `b`: count, seed; `color.rgb`: tint.
+    SimpleStars,
+    /// `a`: gain, lacunarity, amp, frequency; `b`: speed, luma, seconds.
+    Irridescence,
     /// `a.x`: fill 0..1. `lift`, which copies the backdrop into the layer —
     /// weighted by the layer's own coverage — so a full-canvas rect with
     /// `fill=0` is a pass-through of everything beneath it, and the effects
@@ -211,6 +219,10 @@ impl ColorKind {
             ColorKind::TileShift => 72,
             ColorKind::CircularRipple => 73,
             ColorKind::CheckerDissolve => 74,
+            ColorKind::Cartoon => 75,
+            ColorKind::Ridges => 76,
+            ColorKind::SimpleStars => 77,
+            ColorKind::Irridescence => 78,
             ColorKind::Threshold => 15,
             ColorKind::Sharpen => 16,
             ColorKind::Kaleidoscope => 17,
@@ -731,6 +743,63 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     let mid = textureSampleLevel(t_input, samp, v.uv, 0.0);
 
     switch u.kind {
+        case 75u: {                                                      // cartoon
+            let levels = clamp(u.a.x, 2.0, 64.0);
+            let srgb = mid.rgb / max(mid.a, 1.0e-3);
+            // Quantise the colour and darken where the picture changes: cel
+            // shading is flats with drawn edges, nothing in between.
+            let flat = floor(srgb * levels) / levels;
+            let e = edge_lum(v.uv);
+            let edge = smoothstep(0.25, 0.6, e);
+            let c = mix(flat, u.color.rgb, edge * 0.85);
+            return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)) * mid.a, mid.a);
+        }
+        case 76u: {                                                      // ridges
+            let oct = i32(clamp(u.a.z, 1.0, 8.0));
+            let p = v.uv * max(u.a.x, 1.0e-3) * 6.0
+                + vec2<f32>(u.a.w * 0.7, u.b.y * 6.0);
+            let n = fbm2(vec2<f32>(p.x, p.y / max(1.0 + u.b.x, 0.05)), oct);
+            // The fold: |2n - 1| has a sharp kink where the noise crosses a half,
+            // and that kink is what makes ridges look like ridges rather than
+            // like clouds. `intensity` is contrast about the midpoint.
+            let crest = abs(n * 2.0 - 1.0);
+            let f = clamp((crest - 0.5) * max(u.a.y, 0.0) * 3.0 + 0.5, 0.0, 1.0);
+            let out = mix(u.color.rgb, u.c.rgb, f);
+            return vec4<f32>(out * mid.a, mid.a);
+        }
+        case 77u: {                                                      // simplestars
+            let count = max(u.b.x, 1.0);
+            let cell = 1.0 / count;
+            let p = v.uv / cell;
+            let base = floor(p);
+            let local = p - base;
+            let hx = rand2(base);
+            let hy = rand2(base + vec2<f32>(5.3, 1.7));
+            let centre = vec2<f32>(0.25 + hx * 0.5, 0.25 + hy * 0.5);
+            let d = length(local - centre);
+            let size = clamp(u.a.x, 0.001, 0.5);
+            let feather = max(u.a.y, 0.001);
+            var star = 1.0 - smoothstep(size, size + feather * 0.25, d);
+            star = clamp(star * clamp(u.a.w, 0.0, 4.0), 0.0, 1.0) * clamp(u.a.z, 0.0, 1.0);
+            let out = mix(mid.rgb / max(mid.a, 1.0e-3), u.color.rgb, star);
+            return vec4<f32>(clamp(out, vec3<f32>(0.0), vec3<f32>(1.0)) * mid.a, mid.a);
+        }
+        case 78u: {                                                      // irridescence
+            let oct = 6;
+            let p = v.uv * max(u.a.w, 1.0e-3) * 3.0
+                + vec2<f32>(u.b.z * max(u.b.x, 0.0) * 0.15, 0.0);
+            var n = fbm2(p, oct);
+            // An fbm whose octaves are scaled by the effect's own `lacunarity`
+            // reads as film; the value then turns the hue.
+            n = n + (u.a.y - 2.0) * 0.05;
+            let shift = (n - 0.5) * 2.0 * max(u.a.z + 1.0, 0.0) + u.b.y;
+            let srgb = mid.rgb / max(mid.a, 1.0e-3);
+            let hsv = rgb2hsv(srgb);
+            let turned = hsv2rgb(vec3<f32>(fract(hsv.x + shift), hsv.y, hsv.z));
+            let c = mix(srgb, turned, clamp(abs(shift), 0.0, 1.0) * max(u.a.x + 1.0, 0.0));
+            return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)) * mid.a, mid.a);
+        }
+
         case 71u: {                                                      // tilerotate
             // Work in cells, turn each cell's own coordinates about its centre,
             // then map back. The per-cell angle comes from the cell's index, so
@@ -2376,6 +2445,135 @@ mod tests {
             src.get(n - 3, 32),
             "a threshold above every edge turns the effect off"
         );
+    }
+
+    /// Cel shading leaves a handful of flat levels, not a gradient.
+    #[test]
+    fn cartoon_quantises_the_colour() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                // Two flats with a hard seam: within a flat there is nothing for
+                // the quantiser to do but land on one level.
+                let v = if x < n / 2 { 90 } else { 200 };
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::Cartoon,
+            ColorParams::new([4.0, 0.0, 0.0, 0.0]).with_color([0.0, 0.0, 0.0, 0.0]),
+            None,
+        ));
+
+        let mut seen = std::collections::BTreeSet::new();
+        for x in 2..(n / 2 - 2) {
+            seen.insert(out.get(x, 8)[0]);
+        }
+        assert_eq!(seen.len(), 1, "one flat, one level, got {:?}", seen);
+        // And the two flats land on different levels, or nothing was quantised.
+        assert_ne!(out.get(8, 8)[0], out.get(n - 8, 8)[0]);
+    }
+
+    /// Ridges use both ends of their gradient, the way clouds do.
+    #[test]
+    fn ridges_use_both_ends_of_their_gradient() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [0, 0, 0, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::Ridges,
+            ColorParams::new([1.0, 1.0, 5.0, 0.0])
+                .with_b([0.0, 0.0, 0.0, 0.0])
+                .with_color([0.0, 0.0, 0.0, 0.0])
+                .with_c([1.0, 1.0, 1.0, 0.0]),
+            None,
+        ));
+
+        let mut dark = 0;
+        let mut light = 0;
+        for y in 0..n {
+            for x in 0..n {
+                let v = out.get(x, y)[0];
+                if v < 40 {
+                    dark += 1;
+                } else if v > 180 {
+                    light += 1;
+                }
+            }
+        }
+        assert!(dark > 30, "crests leave dark, got {dark}");
+        assert!(light > 30, "and light, got {light}");
+    }
+
+    /// The simple star field puts bright points in a dark field, and none at
+    /// zero alpha.
+    #[test]
+    fn simple_stars_put_points_in_the_field() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [0, 0, 0, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |alpha: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::SimpleStars,
+                ColorParams::new([0.06, 0.4, alpha, 1.0])
+                    .with_b([16.0, 3.0, 0.0, 0.0])
+                    .with_color([1.0, 1.0, 1.0, 0.0]),
+                None,
+            ))
+        };
+        let lit = (0..n)
+            .flat_map(|y| (0..n).map(move |x| (x, y)))
+            .filter(|&(x, y)| at(1.0).get(x, y)[0] > 120)
+            .count();
+        assert!(lit > 10, "there have to be stars, got {lit}");
+        assert_eq!(at(0.0).get(8, 8)[0], 0, "no alpha means no stars");
+    }
+
+    /// Iridescence has to turn the hue over time; a still frame would mean the
+    /// clock is not reaching the shader.
+    #[test]
+    fn irridescence_turns_with_the_clock() {
+        let gpu = gpu();
+        let n = 32;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [120, 160, 200, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |seconds: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::Irridescence,
+                ColorParams::new([0.45, 4.0, -0.5, 1.35]).with_b([1.0, 1.17, seconds, 0.0]),
+                None,
+            ))
+            .get(16, 16)
+        };
+        assert_ne!(at(0.0), at(1.5), "the hue has to move with time");
     }
 
     /// Tiling at rotation zero is the identity; any rotation has to move pixels

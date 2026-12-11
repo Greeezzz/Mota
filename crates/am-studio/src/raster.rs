@@ -1037,6 +1037,64 @@ fn pixel_effects(
                     mirror: float("mirror", 0.0) > 0.5,
                 },
                 EffectKind::TextSpacing | EffectKind::TextProgress => return None,
+                EffectKind::Cartoon => {
+                    let outline = effect
+                        .prop("outline_color")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(1.0, 0.0, 0.0, 1.0));
+                    PixelEffect::Cartoon {
+                        levels: float("strength", 20.0),
+                        outline: [outline.r, outline.g, outline.b],
+                    }
+                }
+                EffectKind::Ridges => {
+                    let color1 = effect
+                        .prop("color1")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(0.0, 0.0, 0.0, 1.0));
+                    let color2 = effect
+                        .prop("color2")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(1.0, 1.0, 1.0, 1.0));
+                    let offs = effect
+                        .prop("offs")
+                        .map(|p| p.as_point_at(t))
+                        .unwrap_or([0.0, 0.0]);
+                    PixelEffect::Ridges {
+                        scale: float("scale", 1.0),
+                        intensity: float("intensity", 1.0),
+                        octaves: float("octaves", 6.0),
+                        evolution: float("evolution", 0.0) + seconds as f32,
+                        stretch: float("stretch", 0.0),
+                        offset_y: offs[1],
+                        color1: [color1.r, color1.g, color1.b],
+                        color2: [color2.r, color2.g, color2.b],
+                    }
+                }
+                EffectKind::SimpleStars => {
+                    let tint = effect
+                        .prop("color")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(1.0, 1.0, 1.0, 1.0));
+                    PixelEffect::SimpleStars {
+                        size: float("starSize", 0.1),
+                        feather: float("starFeather", 1.0),
+                        alpha: float("alpha", 1.0),
+                        brightness: float("brightness", 1.0),
+                        count: float("starCount", 25.0),
+                        seed: float("starDepth", 0.0),
+                        tint: [tint.r, tint.g, tint.b],
+                    }
+                }
+                EffectKind::Irridescence => PixelEffect::Irridescence {
+                    gain: float("GAIN", 0.452),
+                    lacunarity: float("LACUNARITY", 4.012),
+                    amp: float("AMP", -0.5),
+                    freq: float("FREQ", 1.352),
+                    speed: float("SPEED", 1.0),
+                    luma: float("LUMA", 1.172),
+                    seconds: seconds as f32,
+                },
                 EffectKind::TileRotate => PixelEffect::TileRotate {
                     rotation: float("rotation", 45.0),
                     cell: float("amount", 10.0),

@@ -242,6 +242,14 @@ pub enum EffectKind {
     CircularRipple,
     /// `checkerdissolve`: erases the layer in squares.
     CheckerDissolve,
+    /// `cartoon`: quantised colour with drawn edges.
+    Cartoon,
+    /// `ridges`: folded noise between two colours.
+    Ridges,
+    /// `simplestars`: a sparse field of stars.
+    SimpleStars,
+    /// `irridescence`: noise that turns the hue.
+    Irridescence,
     /// Recognised id, but no renderer yet. The layer is drawn unaltered so the
     /// preview stays usable instead of showing nothing.
     Unsupported,
@@ -392,6 +400,16 @@ pub fn classify(effect_id: &str) -> EffectKind {
         | "com.alightcreative.effects.circularripple2" => EffectKind::CircularRipple,
         "com.alightcreative.effects.checkerdissolve"
         | "com.alightcreative.effects.checkerdissolve2" => EffectKind::CheckerDissolve,
+        "com.alightcreative.effects.cartoon" => EffectKind::Cartoon,
+        "com.alightcreative.effects.ridges" | "com.alightcreative.effects.ridges2" => {
+            EffectKind::Ridges
+        }
+        "com.alightcreative.effects.simplestars" | "com.alightcreative.effects.simplestars2" => {
+            EffectKind::SimpleStars
+        }
+        "com.alightcreative.effects.irridescence" | "com.alightcreative.effects.irridescence2" => {
+            EffectKind::Irridescence
+        }
         // The box-blur family ships three variants of the same box kernel. They
         // are mapped onto the gaussian already here: a box blur and a gaussian
         // of the same radius differ in the corners of the kernel, not in what
@@ -834,6 +852,43 @@ pub enum PixelEffect {
         seed: f32,
         pixels: [f32; 2],
     },
+    /// `levels` for the quantiser; `outline` is the colour the edges take.
+    Cartoon {
+        levels: f32,
+        outline: [f32; 3],
+    },
+    /// `scale`, `intensity`, `octaves`, `evolution`, `stretch`, `offset_y`,
+    /// and the gradient's two ends.
+    Ridges {
+        scale: f32,
+        intensity: f32,
+        octaves: f32,
+        evolution: f32,
+        stretch: f32,
+        offset_y: f32,
+        color1: [f32; 3],
+        color2: [f32; 3],
+    },
+    /// `size`, `feather`, `alpha`, `brightness`, `count`, `seed`, `tint`.
+    SimpleStars {
+        size: f32,
+        feather: f32,
+        alpha: f32,
+        brightness: f32,
+        count: f32,
+        seed: f32,
+        tint: [f32; 3],
+    },
+    /// `gain`, `lacunarity`, `amp`, `freq`, `speed`, `luma`, `seconds`.
+    Irridescence {
+        gain: f32,
+        lacunarity: f32,
+        amp: f32,
+        freq: f32,
+        speed: f32,
+        luma: f32,
+        seconds: f32,
+    },
     /// `a`: intensity, scale, evolution (seconds), octaves; `b.x`: stretch.
     TurbulentDisplace {
         intensity: f32,
@@ -1243,6 +1298,65 @@ pub fn apply_one(
                 .with_b([paper[0], paper[1], paper[2], 0.0])
                 .with_color([ink[0], ink[1], ink[2], 0.0])
                 .with_layer(layer),
+            comp,
+        ),
+        PixelEffect::Cartoon { levels, outline } => apply_color(
+            gpu,
+            input,
+            ColorKind::Cartoon,
+            ColorParams::new([levels, 0.0, 0.0, 0.0])
+                .with_color([outline[0], outline[1], outline[2], 0.0]),
+            comp,
+        ),
+        PixelEffect::Ridges {
+            scale,
+            intensity,
+            octaves,
+            evolution,
+            stretch,
+            offset_y,
+            color1,
+            color2,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Ridges,
+            ColorParams::new([scale, intensity, octaves, evolution])
+                .with_b([stretch, offset_y, 0.0, 0.0])
+                .with_color([color1[0], color1[1], color1[2], 0.0])
+                .with_c([color2[0], color2[1], color2[2], 0.0]),
+            comp,
+        ),
+        PixelEffect::SimpleStars {
+            size,
+            feather,
+            alpha,
+            brightness,
+            count,
+            seed,
+            tint,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::SimpleStars,
+            ColorParams::new([size, feather, alpha, brightness])
+                .with_b([count, seed, 0.0, 0.0])
+                .with_color([tint[0], tint[1], tint[2], 0.0]),
+            comp,
+        ),
+        PixelEffect::Irridescence {
+            gain,
+            lacunarity,
+            amp,
+            freq,
+            speed,
+            luma,
+            seconds,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Irridescence,
+            ColorParams::new([gain, lacunarity, amp, freq]).with_b([speed, luma, seconds, 0.0]),
             comp,
         ),
         PixelEffect::TileRotate {
