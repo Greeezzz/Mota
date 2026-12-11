@@ -1037,6 +1037,27 @@ fn pixel_effects(
                     mirror: float("mirror", 0.0) > 0.5,
                 },
                 EffectKind::TextSpacing | EffectKind::TextProgress => return None,
+                EffectKind::Streaks => PixelEffect::Streaks {
+                    strength: float("strength", 0.15),
+                    angle: float("angle", 0.0),
+                    alpha: float("alpha", 1.0),
+                    bias: float("bias", 0.0),
+                    pixels,
+                },
+                EffectKind::Contour => {
+                    let color = effect
+                        .prop("color")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(0.18, 0.12, 0.96, 1.0));
+                    PixelEffect::Contour {
+                        offset: float("offset", 10.0),
+                        alpha: float("alpha", 1.0),
+                        fade: float("fade", 0.0),
+                        width: float("width", 5.0),
+                        pixels,
+                        color: [color.r, color.g, color.b],
+                    }
+                }
                 EffectKind::Cartoon => {
                     let outline = effect
                         .prop("outline_color")

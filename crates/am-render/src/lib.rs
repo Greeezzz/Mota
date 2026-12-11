@@ -250,6 +250,10 @@ pub enum EffectKind {
     SimpleStars,
     /// `irridescence`: noise that turns the hue.
     Irridescence,
+    /// `streaks`: smears the layer along a direction.
+    Streaks,
+    /// `contour`: draws a ring around the layer's own edge.
+    Contour,
     /// Recognised id, but no renderer yet. The layer is drawn unaltered so the
     /// preview stays usable instead of showing nothing.
     Unsupported,
@@ -410,6 +414,15 @@ pub fn classify(effect_id: &str) -> EffectKind {
         "com.alightcreative.effects.irridescence" | "com.alightcreative.effects.irridescence2" => {
             EffectKind::Irridescence
         }
+        // The three streak ids differ in which way the smear is bent; the pass
+        // is the same and the bend is what the presets animate.
+        "com.alightcreative.effects.streaks"
+        | "com.alightcreative.effects.streaks-spin"
+        | "com.alightcreative.effects.streaks-zoom"
+        | "com.alightcreative.effects.streakstrips" => EffectKind::Streaks,
+        "com.alightcreative.contour"
+        | "com.alightcreative.effects.contour"
+        | "com.alightcreative.effects.contourgrad" => EffectKind::Contour,
         // The box-blur family ships three variants of the same box kernel. They
         // are mapped onto the gaussian already here: a box blur and a gaussian
         // of the same radius differ in the corners of the kernel, not in what
@@ -879,6 +892,23 @@ pub enum PixelEffect {
         seed: f32,
         tint: [f32; 3],
     },
+    /// `strength`, `angle`, `alpha`, `bias`, `pixels`.
+    Streaks {
+        strength: f32,
+        angle: f32,
+        alpha: f32,
+        bias: f32,
+        pixels: [f32; 2],
+    },
+    /// `offset`, `alpha`, `fade`, `width`, `pixels`, `color`.
+    Contour {
+        offset: f32,
+        alpha: f32,
+        fade: f32,
+        width: f32,
+        pixels: [f32; 2],
+        color: [f32; 3],
+    },
     /// `gain`, `lacunarity`, `amp`, `freq`, `speed`, `luma`, `seconds`.
     Irridescence {
         gain: f32,
@@ -1298,6 +1328,36 @@ pub fn apply_one(
                 .with_b([paper[0], paper[1], paper[2], 0.0])
                 .with_color([ink[0], ink[1], ink[2], 0.0])
                 .with_layer(layer),
+            comp,
+        ),
+        PixelEffect::Streaks {
+            strength,
+            angle,
+            alpha,
+            bias,
+            pixels,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Streaks,
+            ColorParams::new([strength, angle, alpha, bias])
+                .with_b([pixels[0], pixels[1], 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::Contour {
+            offset,
+            alpha,
+            fade,
+            width,
+            pixels,
+            color,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Contour,
+            ColorParams::new([offset, alpha, fade, 0.0])
+                .with_b([width, pixels[0], pixels[1], 0.0])
+                .with_color([color[0], color[1], color[2], 0.0]),
             comp,
         ),
         PixelEffect::Cartoon { levels, outline } => apply_color(

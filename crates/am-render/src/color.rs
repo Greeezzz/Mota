@@ -190,6 +190,11 @@ pub enum ColorKind {
     SimpleStars,
     /// `a`: gain, lacunarity, amp, frequency; `b`: speed, luma, seconds.
     Irridescence,
+    /// `a`: strength, angle degrees, alpha, bias; `b.xy`: canvas.
+    Streaks,
+    /// `a`: offset px, alpha, fade, 0; `b`: width px, canvas x, canvas y;
+    /// `color.rgb`: the ring.
+    Contour,
     /// `a.x`: fill 0..1. `lift`, which copies the backdrop into the layer —
     /// weighted by the layer's own coverage — so a full-canvas rect with
     /// `fill=0` is a pass-through of everything beneath it, and the effects
@@ -223,6 +228,8 @@ impl ColorKind {
             ColorKind::Ridges => 76,
             ColorKind::SimpleStars => 77,
             ColorKind::Irridescence => 78,
+            ColorKind::Streaks => 79,
+            ColorKind::Contour => 80,
             ColorKind::Threshold => 15,
             ColorKind::Sharpen => 16,
             ColorKind::Kaleidoscope => 17,
@@ -743,6 +750,50 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     let mid = textureSampleLevel(t_input, samp, v.uv, 0.0);
 
     switch u.kind {
+        case 79u: {                                                      // streaks
+            let ang = u.a.y * 0.0174533;
+            let dir = vec2<f32>(cos(ang), sin(ang));
+            // `strength` is a fraction of the canvas: the taps live in uv space,
+            // so multiplying by pixels here would reach across the whole layer.
+            let len = max(u.a.x, 0.0);
+            var acc = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+            var weight = 0.0;
+            for (var i = 0; i < 16; i = i + 1) {
+                let k = f32(i) / 15.0;
+                let s = textureSampleLevel(t_input, samp, v.uv + dir * len * k, 0.0);
+                // The weight falls off along the ray; `bias` pushes the falloff
+                // towards the far end instead of the near one.
+                let w = 1.0 - clamp(k * (1.0 + u.a.w), 0.0, 1.0);
+                acc = acc + s * w;
+                weight = weight + w;
+            }
+            let smear = acc / max(weight, 1.0e-4) * clamp(u.a.z, 0.0, 1.0);
+            return mid + smear * (1.0 - mid.a);
+        }
+        case 80u: {                                                      // contour
+            let px = 1.0 / max(vec2<f32>(u.b.y, u.b.z), vec2<f32>(1.0, 1.0));
+            let r = max(u.a.x, 0.0);
+            let width = max(u.b.x, 0.0);
+            var near = 0.0;
+            var far = 0.0;
+            for (var i = 0; i < 8; i = i + 1) {
+                let a = f32(i) * 0.7853982;
+                let dir = vec2<f32>(cos(a), sin(a));
+                near = near + textureSampleLevel(t_input, samp, v.uv + dir * (r - width) * px, 0.0).a;
+                far = far + textureSampleLevel(t_input, samp, v.uv + dir * (r + width) * px, 0.0).a;
+            }
+            // The ring is where the two rings around it differ in coverage: a
+            // drawable outline, not just a dilated blob.
+            let band = clamp(abs(near - far) / 8.0 * 4.0, 0.0, 1.0);
+            let cov = band * clamp(u.a.y, 0.0, 1.0) * (1.0 - clamp(mid.a, 0.0, 1.0));
+            let fade_back = 1.0 - clamp(u.a.z, 0.0, 1.0);
+            // Blending into rgb would be a no-op on a transparent pixel: the
+            // texture is straight alpha, so rgb is whatever the empty area
+            // happens to hold. Mix instead.
+            let c = mix(mid.rgb, u.color.rgb, cov * fade_back);
+            return vec4<f32>(c, clamp(mid.a + cov * fade_back, 0.0, 1.0));
+        }
+
         case 75u: {                                                      // cartoon
             let levels = clamp(u.a.x, 2.0, 64.0);
             let srgb = mid.rgb / max(mid.a, 1.0e-3);
@@ -2445,6 +2496,72 @@ mod tests {
             src.get(n - 3, 32),
             "a threshold above every edge turns the effect off"
         );
+    }
+
+    /// A streak has to smear a bright point along the angle and nowhere else.
+    #[test]
+    fn streaks_smear_along_their_angle() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let lit = x == n / 2 && y == n / 2;
+                src.set(x, y, [255, 255, 255, if lit { 255 } else { 0 }]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |angle: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::Streaks,
+                ColorParams::new([0.3, angle, 1.0, 0.0]).with_b([n as f32, n as f32, 0.0, 0.0]),
+                None,
+            ))
+        };
+        let right = at(0.0);
+        let down = at(90.0);
+        assert!(
+            right.get(20, 32)[3] > 0,
+            "a streak to the left at zero degrees"
+        );
+        assert_eq!(right.get(32, 12)[3], 0, "and nothing above it");
+        assert!(down.get(32, 18)[3] > 0, "a streak upwards at ninety");
+        assert_eq!(down.get(18, 32)[3], 0, "and nothing to the left");
+    }
+
+    /// A contour draws a ring outside the shape and leaves the inside alone.
+    #[test]
+    fn contour_draws_outside_the_shape_only() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let inside = (16..48).contains(&x) && (16..48).contains(&y);
+                src.set(x, y, [255, 255, 255, if inside { 255 } else { 0 }]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::Contour,
+            ColorParams::new([4.0, 1.0, 0.0, 0.0])
+                .with_b([1.0, n as f32, n as f32, 0.0])
+                .with_color([1.0, 0.0, 0.0, 0.0]),
+            None,
+        ));
+
+        assert_eq!(out.get(32, 32), src.get(32, 32), "the middle is untouched");
+        let ring = out.get(32, 13);
+        assert!(
+            ring[0] as i32 > ring[2] as i32 + 40,
+            "the ring is red, got {:?}",
+            ring
+        );
+        assert_eq!(out.get(4, 4)[3], 0, "far away stays empty");
     }
 
     /// Cel shading leaves a handful of flat levels, not a gradient.
