@@ -155,6 +155,12 @@ pub enum EffectKind {
     /// `unsharpmask`: sharpen, but only where the local contrast clears a
     /// threshold.
     UnsharpMask,
+    /// `chromakey`: knock out a colour range.
+    ChromaKey,
+    /// `lumakey`: knock out a brightness range.
+    LumaKey,
+    /// `halftonedots`: two-tone dot screen.
+    HalftoneDots,
     /// Recognised id, but no renderer yet. The layer is drawn unaltered so the
     /// preview stays usable instead of showing nothing.
     Unsupported,
@@ -208,6 +214,20 @@ pub fn classify(effect_id: &str) -> EffectKind {
             EffectKind::Swirl
         }
         "com.alightcreative.effects.unsharpmask" => EffectKind::UnsharpMask,
+        "com.alightcreative.effects.chromakey" => EffectKind::ChromaKey,
+        "com.alightcreative.effects.lumakey"
+        | "com.alightcreative.effects.lumakey2"
+        | "com.alightcreative.effects.lumakey3" => EffectKind::LumaKey,
+        "com.alightcreative.effects.halftonedots" => EffectKind::HalftoneDots,
+        // The box-blur family ships three variants of the same box kernel. They
+        // are mapped onto the gaussian already here: a box blur and a gaussian
+        // of the same radius differ in the corners of the kernel, not in what
+        // the layer looks like at rest, and writing a second blur pipeline would
+        // buy that difference and nothing else.
+        "com.alightcreative.effects.boxblur"
+        | "com.alightcreative.effects.boxblur2"
+        | "com.alightcreative.effects.boxblur3"
+        | "com.alightcreative.effects.fastboxblur" => EffectKind::GaussianBlur,
         _ => EffectKind::Unsupported,
     }
 }
@@ -343,6 +363,29 @@ pub enum PixelEffect {
         amount: f32,
         threshold: f32,
         pixels: [f32; 2],
+    },
+    /// `a`: threshold, feather, invert switch; `color.rgb`: the key.
+    ChromaKey {
+        threshold: f32,
+        feather: f32,
+        invert: bool,
+        key: [f32; 3],
+    },
+    /// `a`: threshold, feather, invert switch.
+    LumaKey {
+        threshold: f32,
+        feather: f32,
+        invert: bool,
+    },
+    /// `a`: cell size, strength, angle degrees, phase; `color.rgb` and `b.rgb`
+    /// are the two inks.
+    HalftoneDots {
+        cell: f32,
+        strength: f32,
+        angle: f32,
+        phase: f32,
+        ink: [f32; 3],
+        paper: [f32; 3],
     },
     Kaleidoscope {
         segments: f32,
@@ -677,6 +720,47 @@ pub fn apply_one(
             ColorKind::UnsharpMask,
             ColorParams::new([radius, amount, threshold, 0.0])
                 .with_b([pixels[0], pixels[1], 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::ChromaKey {
+            threshold,
+            feather,
+            invert,
+            key,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::ChromaKey,
+            ColorParams::new([threshold, feather, flag(invert), 0.0])
+                .with_color([key[0], key[1], key[2], 0.0]),
+            comp,
+        ),
+        PixelEffect::LumaKey {
+            threshold,
+            feather,
+            invert,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::LumaKey,
+            ColorParams::new([threshold, feather, flag(invert), 0.0]),
+            comp,
+        ),
+        PixelEffect::HalftoneDots {
+            cell,
+            strength,
+            angle,
+            phase,
+            ink,
+            paper,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::HalftoneDots,
+            ColorParams::new([cell, strength, angle, phase])
+                .with_b([paper[0], paper[1], paper[2], 0.0])
+                .with_color([ink[0], ink[1], ink[2], 0.0])
+                .with_layer(layer),
             comp,
         ),
         PixelEffect::Kaleidoscope {

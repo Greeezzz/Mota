@@ -977,6 +977,41 @@ fn pixel_effects(
                     angle: float("angle", 0.0),
                     mirror: float("mirror", 0.0) > 0.5,
                 },
+                EffectKind::ChromaKey => {
+                    let key = effect
+                        .prop("keyColor")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(0.0, 1.0, 0.0, 1.0));
+                    PixelEffect::ChromaKey {
+                        threshold: float("threshold", 0.1),
+                        feather: float("feather", 0.05),
+                        invert: float("invert", 0.0) > 0.5,
+                        key: [key.r, key.g, key.b],
+                    }
+                }
+                EffectKind::LumaKey => PixelEffect::LumaKey {
+                    threshold: float("threshold", 0.5),
+                    feather: float("feather", 0.05),
+                    invert: float("invert", 0.0) > 0.5,
+                },
+                EffectKind::HalftoneDots => {
+                    let ink = effect
+                        .prop("color1")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(0.07, 0.2, 0.33, 1.0));
+                    let paper = effect
+                        .prop("color2")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(1.0, 0.93, 0.87, 1.0));
+                    PixelEffect::HalftoneDots {
+                        cell: float("amount", 100.0),
+                        strength: float("strength", 0.5),
+                        angle: float("angle", 45.0),
+                        phase: float("phase", 0.5),
+                        ink: [ink.r, ink.g, ink.b],
+                        paper: [paper.r, paper.g, paper.b],
+                    }
+                }
                 EffectKind::UnsharpMask => PixelEffect::UnsharpMask {
                     radius: float("strength", 0.02),
                     amount: float("amount", 0.5),

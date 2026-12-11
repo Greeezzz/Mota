@@ -94,6 +94,12 @@ pub enum ColorKind {
     Swirl,
     /// `a`: radius, amount, threshold.
     UnsharpMask,
+    /// `a`: threshold, feather, invert switch; `color.rgb`: the key colour.
+    ChromaKey,
+    /// `a`: threshold, feather, invert switch.
+    LumaKey,
+    /// `a`: cell, strength, angle, phase; `color.rgb` ink, `b.rgb` paper.
+    HalftoneDots,
     /// `a.x`: fill 0..1. `lift`, which copies the backdrop into the layer —
     /// weighted by the layer's own coverage — so a full-canvas rect with
     /// `fill=0` is a pass-through of everything beneath it, and the effects
@@ -137,6 +143,9 @@ impl ColorKind {
             ColorKind::Tile => 30,
             ColorKind::Swirl => 31,
             ColorKind::UnsharpMask => 32,
+            ColorKind::ChromaKey => 33,
+            ColorKind::LumaKey => 34,
+            ColorKind::HalftoneDots => 35,
         }
     }
 }
@@ -541,6 +550,44 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     let mid = textureSampleLevel(t_input, samp, v.uv, 0.0);
 
     switch u.kind {
+        case 33u: {                                                      // chromakey
+            // Distance in the app's hue-disc space is overkill here: keying a
+            // green screen is decided by how close the colour is to the key, and
+            // straight RGB distance does that without a colour-space round trip.
+            let key = u.color.rgb;
+            let d = length(mid.rgb / max(mid.a, 1.0e-3) - key);
+            var m = smoothstep(u.a.x, u.a.x + max(u.a.y, 1.0e-3), d);
+            if (u.a.z > 0.5) {
+                m = 1.0 - m;
+            }
+            return vec4<f32>(mid.rgb * m, mid.a * m);
+        }
+        case 34u: {                                                      // lumakey
+            let l = dot(LUMINANCE * mid.rgb, vec3<f32>(1.0)) / max(mid.a, 1.0e-3);
+            var m = smoothstep(u.a.x, u.a.x + max(u.a.y, 1.0e-3), l);
+            if (u.a.z > 0.5) {
+                m = 1.0 - m;
+            }
+            return vec4<f32>(mid.rgb * m, mid.a * m);
+        }
+        case 35u: {                                                      // halftonedots
+            let ang = -u.a.z * 0.0174533;
+            let c = layer_norm(v.uv) - vec2<f32>(0.5, 0.5);
+            let r = vec2<f32>(
+                c.x * cos(ang) - c.y * sin(ang),
+                c.x * sin(ang) + c.y * cos(ang),
+            );
+            let n = max(u.a.x, 1.0) * 0.01;
+            let cell = r * n + vec2<f32>(u.a.w, u.a.w);
+            let cellp = fract(cell) - vec2<f32>(0.5, 0.5);
+            // Ink coverage from the local brightness: dark -> big dot.
+            let l = dot(LUMINANCE * mid.rgb, vec3<f32>(1.0)) / max(mid.a, 1.0e-3);
+            let radius = clamp((1.0 - l) * 0.5, 0.0, 0.5) * clamp(u.a.y, 0.0, 4.0);
+            let d = length(cellp);
+            let dot = 1.0 - smoothstep(radius - 0.06, radius + 0.06, d);
+            let mixed = mix(u.b.rgb, u.color.rgb, dot);
+            return vec4<f32>(mixed * mid.a, mid.a);
+        }
         case 32u: {                                                      // unsharpmask
             let texel = 1.0 / u.b.xy;
             let r = max(u.a.x, 0.001) * 8.0 * texel;
@@ -1519,6 +1566,107 @@ mod tests {
             src.get(n - 3, 32),
             "a threshold above every edge turns the effect off"
         );
+    }
+
+    /// A green screen has to come out transparent while the subject survives.
+    #[test]
+    fn chroma_key_removes_the_key_colour_only() {
+        let gpu = gpu();
+        let n = 32;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = if x < n / 2 {
+                    [0, 255, 0, 255]
+                } else {
+                    [220, 30, 30, 255]
+                };
+                src.set(x, y, v);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::ChromaKey,
+            ColorParams::new([0.1, 0.05, 0.0, 0.0]).with_color([0.0, 1.0, 0.0, 0.0]),
+            None,
+        ));
+
+        assert_eq!(out.get(4, 16)[3], 0, "the green is keyed out");
+        assert_eq!(out.get(n - 5, 16)[3], 255, "the subject is untouched");
+    }
+
+    /// Luma keying drops everything darker than the threshold.
+    #[test]
+    fn luma_key_drops_the_dark_half() {
+        let gpu = gpu();
+        let n = 32;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = if x < n / 2 { 20 } else { 230 };
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::LumaKey,
+            ColorParams::new([0.5, 0.05, 0.0, 0.0]),
+            None,
+        ));
+
+        assert_eq!(out.get(4, 16)[3], 0, "the dark half goes");
+        assert_eq!(out.get(n - 5, 16)[3], 255, "the bright half stays");
+    }
+
+    /// The halftone screen may only use its two inks; a third colour would mean
+    /// the mix is not a screen at all.
+    #[test]
+    fn halftone_dots_paint_in_two_inks() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = (x * 255 / (n - 1)) as u8;
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::HalftoneDots,
+            ColorParams::new([80.0, 1.0, 45.0, 0.5])
+                .with_b([1.0, 0.93, 0.87, 0.0])
+                .with_color([0.07, 0.2, 0.33, 0.0])
+                .with_layer(LayerBox::default()),
+            None,
+        ));
+
+        let ink = [18, 51, 84];
+        let paper = [255, 237, 222];
+        // Dot edges are antialiased, so a sample may land between the two inks;
+        // what it may not do is leave their range.
+        let between = |p: [u8; 4]| {
+            (0..3).all(|k| {
+                let (lo, hi) = (ink[k].min(paper[k]) - 8, ink[k].max(paper[k]) + 8);
+                (p[k] as i32) >= lo && (p[k] as i32) <= hi
+            })
+        };
+        let mut counted = 0;
+        for y in (0..n).step_by(3) {
+            for x in (0..n).step_by(3) {
+                let p = out.get(x, y);
+                assert!(p[3] == 255, "the screen stays opaque");
+                assert!(between(p), "unexpected colour {p:?} at ({x},{y})");
+                counted += 1;
+            }
+        }
+        assert!(counted > 100, "checked enough pixels");
     }
 
     // ------------------------------------------------------------- tier A #2
