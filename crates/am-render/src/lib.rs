@@ -224,6 +224,12 @@ pub enum EffectKind {
     Stretch,
     /// `polar`: wraps the picture into a disc.
     Polar,
+    /// `lensblur`: a disc-shaped blur, the bokeh kernel rather than a gaussian.
+    LensBlur,
+    /// `darkglow`: a tinted halo that darkens instead of lighting.
+    DarkGlow,
+    /// `inner-glow`: a halo that lives inside the coverage.
+    InnerGlow,
     /// Recognised id, but no renderer yet. The layer is drawn unaltered so the
     /// preview stays usable instead of showing nothing.
     Unsupported,
@@ -273,9 +279,18 @@ pub fn classify(effect_id: &str) -> EffectKind {
         "com.alightcreative.effects.findedges" => EffectKind::FindEdges,
         "com.alightcreative.effects.mirror" => EffectKind::Mirror,
         "com.alightcreative.effects.tile" => EffectKind::Tile,
-        "com.alightcreative.effects.swirl" | "com.alightcreative.effects.swirl2" => {
-            EffectKind::Swirl
+        "com.alightcreative.effects.brightcont" | "com.alightcreative.effects.brightcont2" => {
+            EffectKind::BrightnessContrast
         }
+        // `motionblur2` and `motionblur3` read the layer's own velocity the same
+        // way `motionblur4` does, so they share its pass.
+        "com.alightcreative.effects.motionblur2" | "com.alightcreative.effects.motionblur3" => {
+            EffectKind::MotionBlur
+        }
+        "com.alightcreative.effects.swirl"
+        | "com.alightcreative.effects.swirl2"
+        | "com.alightcreative.effects.swirl3"
+        | "com.alightcreative.effects.swirl4" => EffectKind::Swirl,
         "com.alightcreative.effects.unsharpmask" => EffectKind::UnsharpMask,
         "com.alightcreative.effects.chromakey" => EffectKind::ChromaKey,
         "com.alightcreative.effects.lumakey"
@@ -343,6 +358,14 @@ pub fn classify(effect_id: &str) -> EffectKind {
         | "com.alightcreative.effects.stretch2"
         | "com.alightcreative.effects.stretchsegment" => EffectKind::Stretch,
         "com.alightcreative.effects.polar" => EffectKind::Polar,
+        "com.alightcreative.effects.lensblur" | "com.alightcreative.effects.lensblur2" => {
+            EffectKind::LensBlur
+        }
+        "com.alightcreative.effects.zoomblur3" => EffectKind::ZoomBlur,
+        "com.alightcreative.effects.darkglow" => EffectKind::DarkGlow,
+        "com.alightcreative.effects.inner-glow" | "com.alightcreative.effects.glowscan" => {
+            EffectKind::InnerGlow
+        }
         // The box-blur family ships three variants of the same box kernel. They
         // are mapped onto the gaussian already here: a box blur and a gaussian
         // of the same radius differ in the corners of the kernel, not in what
@@ -706,6 +729,28 @@ pub enum PixelEffect {
         scale: f32,
         repeat: f32,
         center: [f32; 2],
+    },
+    /// `a`: strength, radius fraction, centre x, centre y.
+    LensBlur {
+        strength: f32,
+        radius: f32,
+        center: [f32; 2],
+    },
+    /// `a`: radius px, alpha, threshold, 0; `color.rgb`: tint; `b.xy`: canvas.
+    DarkGlow {
+        radius: f32,
+        alpha: f32,
+        threshold: f32,
+        tint: [f32; 3],
+        pixels: [f32; 2],
+    },
+    /// `a`: radius px, alpha, hardness, 0; `color.rgb`: tint; `b.xy`: canvas.
+    InnerGlow {
+        radius: f32,
+        alpha: f32,
+        hardness: f32,
+        tint: [f32; 3],
+        pixels: [f32; 2],
     },
     /// `a`: intensity, scale, evolution (seconds), octaves; `b.x`: stretch.
     TurbulentDisplace {
@@ -1116,6 +1161,47 @@ pub fn apply_one(
                 .with_b([paper[0], paper[1], paper[2], 0.0])
                 .with_color([ink[0], ink[1], ink[2], 0.0])
                 .with_layer(layer),
+            comp,
+        ),
+        PixelEffect::LensBlur {
+            strength,
+            radius,
+            center,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::LensBlur,
+            ColorParams::new([strength, radius, center[0], center[1]]).with_layer(layer),
+            comp,
+        ),
+        PixelEffect::DarkGlow {
+            radius,
+            alpha,
+            threshold,
+            tint,
+            pixels,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::DarkGlow,
+            ColorParams::new([radius, alpha, threshold, 0.0])
+                .with_b([pixels[0], pixels[1], 0.0, 0.0])
+                .with_color([tint[0], tint[1], tint[2], 0.0]),
+            comp,
+        ),
+        PixelEffect::InnerGlow {
+            radius,
+            alpha,
+            hardness,
+            tint,
+            pixels,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::InnerGlow,
+            ColorParams::new([radius, alpha, hardness, 0.0])
+                .with_b([pixels[0], pixels[1], 0.0, 0.0])
+                .with_color([tint[0], tint[1], tint[2], 0.0]),
             comp,
         ),
         PixelEffect::Flip { angle, axis } => apply_color(

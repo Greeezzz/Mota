@@ -162,6 +162,12 @@ pub enum ColorKind {
     Stretch,
     /// `a`: angle degrees, scale, repeat; `b.xy`: centre.
     Polar,
+    /// `a`: strength, radius, centre x, centre y.
+    LensBlur,
+    /// `a`: radius, alpha, threshold; `color.rgb`: tint; `b.xy`: canvas.
+    DarkGlow,
+    /// `a`: radius, alpha, hardness; `color.rgb`: tint; `b.xy`: canvas.
+    InnerGlow,
     /// `a.x`: fill 0..1. `lift`, which copies the backdrop into the layer —
     /// weighted by the layer's own coverage — so a full-canvas rect with
     /// `fill=0` is a pass-through of everything beneath it, and the effects
@@ -237,6 +243,9 @@ impl ColorKind {
             ColorKind::Squeeze => 62,
             ColorKind::Stretch => 63,
             ColorKind::Polar => 64,
+            ColorKind::LensBlur => 65,
+            ColorKind::DarkGlow => 66,
+            ColorKind::InnerGlow => 67,
         }
     }
 }
@@ -683,6 +692,65 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     let mid = textureSampleLevel(t_input, samp, v.uv, 0.0);
 
     switch u.kind {
+        case 65u: {                                                      // lensblur
+            // A disc kernel, not a gaussian: real lens bokeh has a hard edge, and
+            // the shape of that edge is the whole look of the effect. Three rings
+            // of ten taps fill the disc instead of outlining it.
+            let c = vec2<f32>(u.a.z, u.a.w);
+            let len = max(u.a.y, 0.0) * max(u.a.x, 0.0);
+            var sum = textureSampleLevel(t_input, samp, v.uv, 0.0) * 2.0;
+            var weight = 2.0;
+            for (var ring = 0; ring < 3; ring = ring + 1) {
+                let rr = len * (0.35 + 0.325 * f32(ring));
+                for (var i = 0; i < 10; i = i + 1) {
+                    let a = f32(i) * 0.6283185 + f32(ring) * 0.31;
+                    sum = sum + textureSampleLevel(
+                        t_input,
+                        samp,
+                        v.uv + vec2<f32>(cos(a), sin(a)) * rr,
+                        0.0,
+                    );
+                    weight = weight + 1.0;
+                }
+            }
+            return sum / weight;
+        }
+        case 66u: {                                                      // darkglow
+            let px = 1.0 / max(u.b.xy, vec2<f32>(1.0, 1.0));
+            let r = max(u.a.x, 0.0);
+            var cover = 0.0;
+            for (var i = 0; i < 12; i = i + 1) {
+                let a = f32(i) * 0.5235988;
+                let uv = v.uv + vec2<f32>(cos(a), sin(a)) * r * px;
+                cover = cover + textureSampleLevel(t_input, samp, uv, 0.0).a;
+            }
+            let halo = cover / 12.0;
+            // Only the neighbours are darkened, never the layer's own pixels: a
+            // glow that ate its subject would look like a stain.
+            let weight = clamp((halo - u.a.z) / max(1.0 - u.a.z, 1.0e-3), 0.0, 1.0)
+                * u.a.y
+                * (1.0 - clamp(mid.a, 0.0, 1.0));
+            let c = mid.rgb * (1.0 - u.color.rgb * weight);
+            return vec4<f32>(c, mid.a);
+        }
+        case 67u: {                                                      // innerglow
+            let px = 1.0 / max(u.b.xy, vec2<f32>(1.0, 1.0));
+            let r = max(u.a.x, 0.0);
+            var cover = 0.0;
+            for (var i = 0; i < 12; i = i + 1) {
+                let a = f32(i) * 0.5235988;
+                let uv = v.uv + vec2<f32>(cos(a), sin(a)) * r * px;
+                cover = cover + textureSampleLevel(t_input, samp, uv, 0.0).a;
+            }
+            let halo = cover / 12.0;
+            // The inverse of the outer glow: brightest where the neighbourhood is
+            // empty, which is the rim just inside the edge.
+            let shape = pow(clamp(1.0 - halo, 0.0, 1.0), 1.0 + max(u.a.z, 0.0) * 3.0);
+            let w = shape * u.a.y * clamp(mid.a, 0.0, 1.0);
+            let straight = mix(mid.rgb / max(mid.a, 1.0e-3), u.color.rgb, clamp(w, 0.0, 1.0));
+            return vec4<f32>(straight * mid.a, mid.a);
+        }
+
         case 61u: {                                                      // flip
             // An orthographic turn: dividing by the cosine compresses the axis
             // and, past ninety degrees, mirrors it. There is no depth to
@@ -2193,6 +2261,125 @@ mod tests {
             src.get(n - 3, 32),
             "a threshold above every edge turns the effect off"
         );
+    }
+
+    /// The lens blur is a disc: an isolated bright dot spreads into a disc of
+    /// light, not into a gaussian peak.
+    #[test]
+    fn lens_blur_spreads_a_dot_into_a_disc() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [0, 0, 0, 255]);
+            }
+        }
+        src.set(32, 32, [255, 255, 255, 255]);
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::LensBlur,
+            ColorParams::new([1.0, 0.2, 0.5, 0.5]).with_layer(LayerBox::default()),
+            None,
+        ));
+
+        // One dot in, a disc of light out: count how many pixels took any of it.
+        let lit = (0..n)
+            .flat_map(|y| (0..n).map(move |x| (x, y)))
+            .filter(|&(x, y)| out.get(x, y)[0] > 3)
+            .count();
+        assert!(lit > 20, "the disc covers many pixels, got {lit}");
+        assert!(
+            out.get(32, 32)[0] > out.get(32, 44)[0],
+            "the centre stays brightest, {} vs {}",
+            out.get(32, 32)[0],
+            out.get(32, 44)[0]
+        );
+    }
+
+    /// A dark glow darkens the neighbours and leaves the subject's own pixels
+    /// alone, which is the whole difference from an ordinary glow.
+    #[test]
+    fn dark_glow_darkens_only_the_neighbourhood() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [200, 200, 200, 0]);
+            }
+        }
+        for y in 28..36 {
+            for x in 28..36 {
+                src.set(x, y, [200, 200, 200, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::DarkGlow,
+            ColorParams::new([4.0, 1.0, 0.2, 0.0])
+                .with_b([n as f32, n as f32, 0.0, 0.0])
+                .with_color([1.0, 0.0, 0.0, 0.0]),
+            None,
+        ));
+
+        // The pixel just outside the box has a neighbour inside it, so it loses
+        // brightness; a far away pixel has nothing to lose.
+        let near = out.get(26, 32);
+        let far = out.get(2, 2);
+        let near_before = src.get(26, 32)[0] as i32;
+        assert!(
+            (near[0] as i32) < near_before,
+            "the rim is darkened: {} vs {}",
+            near[0],
+            near_before
+        );
+        assert_eq!(far[0], src.get(2, 2)[0], "far away is untouched");
+        assert_eq!(out.get(32, 32)[0], 200, "the subject keeps its pixels");
+    }
+
+    /// The inner glow lights the rim from inside; outside the coverage it must
+    /// not paint at all.
+    #[test]
+    fn inner_glow_lights_only_inside_the_coverage() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [80, 80, 80, 0]);
+            }
+        }
+        for y in 16..48 {
+            for x in 16..48 {
+                src.set(x, y, [80, 80, 80, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::InnerGlow,
+            ColorParams::new([5.0, 1.0, 0.0, 0.0])
+                .with_b([n as f32, n as f32, 0.0, 0.0])
+                .with_color([1.0, 1.0, 1.0, 0.0]),
+            None,
+        ));
+
+        let rim = out.get(17, 32);
+        let deep = out.get(32, 32);
+        assert!(rim[0] > 100, "the rim lights up, got {rim:?}");
+        assert!(
+            rim[0] > deep[0],
+            "and brighter than the middle, {} vs {}",
+            rim[0],
+            deep[0]
+        );
+        assert_eq!(out.get(2, 2)[3], 0, "outside stays empty");
     }
 
     /// A flip at zero degrees is the identity; at 180 it mirrors; at 90 it

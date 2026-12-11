@@ -1037,6 +1037,43 @@ fn pixel_effects(
                     mirror: float("mirror", 0.0) > 0.5,
                 },
                 EffectKind::TextSpacing | EffectKind::TextProgress => return None,
+                EffectKind::LensBlur => {
+                    let c = effect
+                        .prop("centerPoint")
+                        .map(|p| p.as_point_at(t))
+                        .unwrap_or([float("cx", 0.5), float("cy", 0.5)]);
+                    PixelEffect::LensBlur {
+                        strength: float("strength", 0.15),
+                        radius: float("radius", 0.15),
+                        center: c,
+                    }
+                }
+                EffectKind::DarkGlow => {
+                    let tint = effect
+                        .prop("color")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(1.0, 0.33, 0.4, 1.0));
+                    PixelEffect::DarkGlow {
+                        radius: float("strength", 0.25) * 200.0,
+                        alpha: float("alpha", 0.75),
+                        threshold: float("threshold", 0.3),
+                        tint: [tint.r, tint.g, tint.b],
+                        pixels,
+                    }
+                }
+                EffectKind::InnerGlow => {
+                    let tint = effect
+                        .prop("color")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(1.0, 1.0, 1.0, 1.0));
+                    PixelEffect::InnerGlow {
+                        radius: float("radius", 50.0),
+                        alpha: float("alpha", 0.75),
+                        hardness: float("hardness", 0.2),
+                        tint: [tint.r, tint.g, tint.b],
+                        pixels,
+                    }
+                }
                 EffectKind::Flip => PixelEffect::Flip {
                     angle: float("angle", 0.0),
                     axis: float("axis", 0.0),
