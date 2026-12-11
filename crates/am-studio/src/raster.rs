@@ -66,6 +66,12 @@ pub fn render_sized(
         scale,
         scene_center,
         fps: scene.fps as f64,
+        bg: [
+            scene.bg_color.r,
+            scene.bg_color.g,
+            scene.bg_color.b,
+            scene.bg_color.a,
+        ],
     };
 
     draw_layers(
@@ -88,6 +94,9 @@ struct Ctx {
     canvas_w: u32,
     canvas_h: u32,
     scale: f32,
+    /// The scene's background, which an erasing layer reveals. The canvas starts
+    /// out already painted with it, so this is what "below everything" means.
+    bg: [f32; 4],
     scene_center: [f32; 2],
     fps: f64,
 }
@@ -219,7 +228,7 @@ fn draw_layers(
                         media,
                     );
                     clip_by_alpha(&mut own, &mask);
-                    composite(canvas, &own, layer.blend);
+                    composite(canvas, &own, layer.blend, ctx.bg);
                 }
                 _ => draw_one(
                     canvas,
@@ -365,6 +374,14 @@ fn nested_picture(
         } else {
             ctx.fps
         },
+        // A precomposition has a background of its own; an erasing layer inside
+        // it reveals that one, not the document's.
+        bg: [
+            inner.bg_color.r,
+            inner.bg_color.g,
+            inner.bg_color.b,
+            inner.bg_color.a,
+        ],
     };
     let mut frame = Frame::filled(
         w,
@@ -451,7 +468,14 @@ fn draw_one(
             media,
             (playhead_ms - layer.start_time as f64).max(0.0),
         ) {
-            let half = [image.width as f32 * 0.5, image.height as f32 * 0.5];
+            // The picture is in preview pixels; the layer's own coordinates are
+            // scene units, and at any scale but 1:1 those differ. Dividing by
+            // the scale is what keeps a precomp covering its box in a 540-pixel
+            // export exactly as it does at full size.
+            let half = [
+                image.width as f32 * 0.5 / ctx.scale,
+                image.height as f32 * 0.5 / ctx.scale,
+            ];
             poly = Some(vec![
                 [-half[0], -half[1]],
                 [half[0], -half[1]],
@@ -555,7 +579,7 @@ fn draw_one(
                 bounds,
                 comp.as_ref(),
             );
-            composite(canvas, &gpu.read(&effected), layer.blend);
+            composite(canvas, &gpu.read(&effected), layer.blend, ctx.bg);
         }
         // A blended layer cannot be painted straight onto the canvas: it has to
         // meet the backdrop through its curve, so it is drawn aside first even
@@ -563,7 +587,7 @@ fn draw_one(
         _ if layer.blend != am_core::Blend::Normal => {
             let mut layer_frame = Frame::new(ctx.canvas_w, ctx.canvas_h);
             draw(&mut layer_frame);
-            composite(canvas, &layer_frame, layer.blend);
+            composite(canvas, &layer_frame, layer.blend, ctx.bg);
         }
         _ => draw(canvas),
     }
@@ -1213,9 +1237,9 @@ fn clip_by_alpha(dst: &mut Frame, mask: &Frame) {
     }
 }
 
-fn composite(dst: &mut Frame, src: &Frame, mode: am_core::Blend) {
+fn composite(dst: &mut Frame, src: &Frame, mode: am_core::Blend, bg: [f32; 4]) {
     if mode != am_core::Blend::Normal {
-        composite_blended(dst, src, mode);
+        composite_blended(dst, src, mode, bg);
         return;
     }
     let n = dst.data.len().min(src.data.len());
@@ -1238,8 +1262,29 @@ fn composite(dst: &mut Frame, src: &Frame, mode: am_core::Blend) {
 /// Blend modes need straight colour on both sides, so a blended layer takes the
 /// slow path: divide the source back to straight, mix it with the backdrop
 /// through the mode's curve, then lay it down with the usual alpha ramp.
-fn composite_blended(dst: &mut Frame, src: &Frame, mode: am_core::Blend) {
+fn composite_blended(dst: &mut Frame, src: &Frame, mode: am_core::Blend, bg: [f32; 4]) {
     let n = dst.data.len().min(src.data.len());
+    if mode == am_core::Blend::Erase {
+        // `exclude` is destination-out: the layer takes alpha away from the
+        // canvas instead of adding colour, which is how masks are drawn. Both
+        // sides are premultiplied, so colour and alpha scale by the same factor.
+        for i in (0..n).step_by(4) {
+            let a = src.data[i + 3] as f32 / 255.0;
+            if a <= 0.0 {
+                continue;
+            }
+            let keep = 1.0 - a;
+            for k in 0..3 {
+                let d = dst.data[i + k] as f32 / 255.0;
+                // Falling back to the background is what "a hole" looks like in
+                // a preview; falling back to transparent would show black.
+                dst.data[i + k] = to_u8(d * keep + bg[k] * a);
+            }
+            let d = dst.data[i + 3] as f32 / 255.0;
+            dst.data[i + 3] = to_u8(d * keep + bg[3] * a);
+        }
+        return;
+    }
     for i in (0..n).step_by(4) {
         let a = src.data[i + 3] as f32 / 255.0;
         if a <= 0.0 {
@@ -1301,10 +1346,24 @@ fn layer_polygon(layer: &Layer, ctx: &Ctx) -> Option<Vec<[f32; 2]>> {
     let half = match &layer.kind {
         LayerKind::Text(_) => [scene_w * 0.18, scene_h * 0.035],
         LayerKind::Shape | LayerKind::Solid => match (&layer.shape_ref, layer.shape_size) {
-            // Only `.rect` is transcribed so far; every other built-in shape
-            // has its own script (`star`, `poly`, `roundrect`, ...) and keeps
-            // the placeholder box until that script is written out as a path.
-            (Some(r), Some(size)) if r.trim_start_matches('.').eq_ignore_ascii_case("rect") => size,
+            (Some(r), Some(size)) => {
+                let kind = r.trim_start_matches('.');
+                if kind.eq_ignore_ascii_case("rect") {
+                    size
+                } else if kind.eq_ignore_ascii_case("roundrect") {
+                    // The shape's own script, transcribed: a rect with the
+                    // corners cut by `cornerRadius` (in the same units as the
+                    // half-extents). Without this the shape fell back to the
+                    // placeholder box, which is a quarter of its real size and
+                    // hides behind whatever is drawn on top.
+                    return Some(rounded_rect(size, layer.corner_radius.unwrap_or(0.0)));
+                } else {
+                    [scene_w * 0.09, scene_h * 0.09]
+                }
+            }
+            // Every other built-in shape has its own script (`star`, `poly`,
+            // ...) and keeps the placeholder box until that script is written
+            // out as a path.
             _ => [scene_w * 0.09, scene_h * 0.09],
         },
         LayerKind::Group | LayerKind::Brush | LayerKind::Nested(_) => return None,
@@ -1315,6 +1374,35 @@ fn layer_polygon(layer: &Layer, ctx: &Ctx) -> Option<Vec<[f32; 2]>> {
         [half[0], half[1]],
         [-half[0], half[1]],
     ])
+}
+
+/// A `.roundrect` as a polygon: four arcs, eight segments each, enough that a
+/// corner looks round at 1080p.
+fn rounded_rect(half: [f32; 2], radius: f32) -> Vec<[f32; 2]> {
+    let r = radius.max(0.0).min(half[0].min(half[1]));
+    if r <= 0.0 {
+        return vec![
+            [-half[0], -half[1]],
+            [half[0], -half[1]],
+            [half[0], half[1]],
+            [-half[0], half[1]],
+        ];
+    }
+    let (w, h) = (half[0], half[1]);
+    let corners = [
+        ([w - r, h - r], 0.0f32),
+        ([-w + r, h - r], std::f32::consts::FRAC_PI_2),
+        ([-w + r, -h + r], std::f32::consts::PI),
+        ([w - r, -h + r], std::f32::consts::PI * 1.5),
+    ];
+    let mut points = Vec::with_capacity(34);
+    for (centre, start) in corners {
+        for step in 0..=8 {
+            let angle = start + std::f32::consts::FRAC_PI_2 * step as f32 / 8.0;
+            points.push([centre[0] + r * angle.cos(), centre[1] + r * angle.sin()]);
+        }
+    }
+    points
 }
 
 fn fill_color(layer: &Layer, t: f32) -> Option<Color> {
@@ -2632,6 +2720,81 @@ mod tests {
         assert!(
             px[1] < 6 && px[2] < 6,
             "the other channels go to zero: {px:?}"
+        );
+    }
+
+    /// `blending="exclude"` punches a hole: the layer takes the canvas away
+    /// instead of painting on it, and what shows through is the background.
+    /// Confirmed against the app's own preview — this is how the editor's mask
+    /// is drawn, and it is not the Exclusion blend of the same name.
+    #[test]
+    fn an_exclude_layer_cuts_a_hole_through_the_backdrop() {
+        let scene = parse_scene(
+            r##"<scene title="mask" width="100" height="100" bgcolor="#ffd8d8d8" totalTime="1000" fps="30">
+  <shape id="1" label="plate" startTime="0" endTime="1000" fillType="color" s=".rect">
+    <transform><location value="50.0,50.0" /></transform>
+    <fillColor value="#ffbf6cd2" />
+    <property name="size" type="vec2" value="50.0,50.0" />
+  </shape>
+  <shape id="2" label="mask" startTime="0" endTime="1000" fillType="color" blending="exclude" s=".rect">
+    <transform><location value="50.0,50.0" /></transform>
+    <fillColor value="#ff91d45b" />
+    <property name="size" type="vec2" value="10.0,10.0" />
+  </shape>
+</scene>"##,
+        )
+        .expect("parses");
+
+        let frame = render_with(&scene, 100.0, None, None);
+        let hole = frame.get(50, 50);
+        assert_eq!(
+            &hole[0..3],
+            &[216, 216, 216],
+            "the hole shows the background"
+        );
+        let plate = frame.get(10, 10);
+        assert_eq!(
+            &plate[0..3],
+            &[191, 108, 210],
+            "the plate survives beside it"
+        );
+    }
+
+    /// A precomposition must draw its contents. The mask project is exactly
+    /// this shape: a plateau inside an `<embedScene>` with a hole cut in it.
+    #[test]
+    fn a_nested_scene_draws_what_is_inside_it() {
+        let scene = parse_scene(
+            r##"<scene title="nested" width="1080" height="1080" bgcolor="#ffd8d8d8" totalTime="2032" fps="30">
+  <embedScene id="9" label="kelompok" startTime="0" endTime="2032" fillType="intrinsic">
+    <transform><location value="540.0,540.0,0.0" /></transform>
+    <fillColor value="#ff000000" />
+    <scene title="" width="1080" height="1080" bgcolor="#00000000" totalTime="2032" fps="30">
+      <shape id="1" label="plate" startTime="0" endTime="2032" fillType="color" s=".rect">
+        <transform><location value="540.0,540.0,0.0" /><scale value="5.4,5.4" /></transform>
+        <fillColor value="#ffbf6cd2" />
+        <property name="size" type="vec2" value="100.0,100.0" />
+      </shape>
+    </scene>
+  </embedScene>
+</scene>"##,
+        )
+        .expect("parses");
+
+        let frame = render_with(&scene, 400.0, None, None);
+        let middle = frame.get(540, 540);
+        assert!(
+            middle[0] > 120 && middle[2] > 150 && middle[1] < 150,
+            "the plate should be purple here, got {middle:?}"
+        );
+
+        // And at a preview scale, where a picture measured in pixels and a layer
+        // measured in scene units stop being the same number.
+        let small = render_sized(&scene, 400.0, None, None, 540, 540);
+        let middle = small.get(270, 270);
+        assert!(
+            middle[0] > 120 && middle[2] > 150 && middle[1] < 150,
+            "the plate should still cover the frame at 540 px, got {middle:?}"
         );
     }
 

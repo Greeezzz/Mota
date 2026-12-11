@@ -280,6 +280,8 @@ pub struct Layer {
     /// Short shape reference such as `".star"`; also carries a blend-mode
     /// integer for non-shape layers, which is why it stays a string.
     pub shape_ref: Option<String>,
+    /// `cornerRadius` of a `.roundrect`, in the same units as `shape_size`.
+    pub corner_radius: Option<f32>,
     /// `size` param of an intrinsic shape (`s=".rect"`), in scene units.
     /// The path of every built-in shape is written in terms of half-extents —
     /// `.rect` is `[-w,-h] .. [w,h]` — so a 540x960 rect covers a 1080x1920
@@ -468,6 +470,7 @@ mod tests {
             kind: LayerKind::Shape,
             shape_ref: None,
             shape_size: None,
+            corner_radius: None,
             path: None,
             transform: Transform::default(),
             fill: Fill::None,

@@ -256,6 +256,8 @@ pub fn parse_scene(xml: &str) -> Result<Scene, ImportError> {
                                     eff.properties
                                         .push((pname.clone(), prop_from(ptype_of(&ptype), &raw)));
                                 }
+                            } else if pname == "cornerRadius" {
+                                l.corner_radius = split_nums(&raw).first().copied();
                             } else if pname == "size" {
                                 // An intrinsic shape's `size` is its half-extent
                                 // (`rect.xml`: the path is `[-w,-h]..[w,h]`). Only
@@ -473,6 +475,7 @@ fn layer_from_attrs(e: &BytesStart<'_>, tag: &str) -> Layer {
         kind,
         shape_ref: attr(e, "s"),
         shape_size: None,
+        corner_radius: None,
         path: None,
         transform: Transform::default(),
         fill,
@@ -829,6 +832,42 @@ mod tests {
         assert_eq!(scene.audio[0].src, "amproj:song.mp4");
         assert_eq!(scene.audio[0].end_time, 2899);
         assert_eq!(scene.bookmarks, vec![550.0, 1050.0]);
+    }
+
+    /// The mask project: an `<embedScene>` wrapping its own `<scene>`. The
+    /// inner layers belong to the precomposition, not to the document.
+    #[test]
+    fn an_embed_scene_keeps_its_own_layers() {
+        let scene = parse_scene(
+            r##"<scene title="mask" width="1080" height="1080" bgcolor="#ffd8d8d8" totalTime="2032" fps="30">
+  <embedScene id="1" label="kelompok" startTime="0" endTime="2032" fillType="intrinsic">
+    <transform><location value="540.0,540.0,0.0" /></transform>
+    <fillColor value="#ff000000" />
+    <scene title="" width="1080" height="1080" bgcolor="#00000000" totalTime="2032" fps="30">
+      <shape id="2" label="plate" startTime="0" endTime="2032" fillType="color" s=".roundrect">
+        <fillColor value="#ffbf6cd2" />
+        <property name="size" type="vec2" value="100.0,100.0" />
+        <property name="cornerRadius" type="float" value="25.0" />
+      </shape>
+      <shape id="3" label="mask" startTime="0" endTime="2032" fillType="color" blending="exclude" s=".rect">
+        <fillColor value="#ff91d45b" />
+        <property name="size" type="vec2" value="100.0,100.0" />
+      </shape>
+    </scene>
+  </embedScene>
+</scene>"##,
+        )
+        .expect("parses");
+
+        assert_eq!(scene.layers.len(), 1, "one top-level layer");
+        match &scene.layers[0].kind {
+            am_core::LayerKind::Nested(inner) => {
+                assert_eq!(inner.layers.len(), 2, "both shapes land in the precomp");
+                assert_eq!(inner.layers[0].corner_radius, Some(25.0));
+                assert_eq!(inner.layers[1].blend, am_core::Blend::Erase);
+            }
+            other => panic!("expected a nested scene, got {other:?}"),
+        }
     }
 
     #[test]

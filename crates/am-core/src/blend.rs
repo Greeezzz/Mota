@@ -34,6 +34,9 @@ pub enum Blend {
     Saturation,
     Color,
     Luminance,
+    /// `exclude`: the layer erases what is beneath it instead of painting over
+    /// it. This is the mask the editor's blend list offers.
+    Erase,
 }
 
 impl Blend {
@@ -56,8 +59,11 @@ impl Blend {
             "linearlight" | "linear_light" => Blend::Linearlight,
             "pinlight" | "pin_light" => Blend::Pinlight,
             "diff" | "difference" => Blend::Diff,
-            // `exclude` is what the app writes for Exclusion in the XML.
-            "exclusion" | "exclude" => Blend::Exclusion,
+            "exclusion" => Blend::Exclusion,
+            // `exclude` is not the Exclusion blend: the app uses it to punch the
+            // layer out of everything below, which is how a mask is drawn.
+            // Confirmed against the app's own preview of a two-shape project.
+            "exclude" | "erase" => Blend::Erase,
             "subtract" => Blend::Subtract,
             "divide" => Blend::Divide,
             "hue" => Blend::Hue,
@@ -246,8 +252,8 @@ mod tests {
 
     #[test]
     fn exclusion_is_not_a_punch_out() {
-        // Worth pinning: "exclude" in a preset is the Exclusion blend, whose
-        // result stays opaque, not a hole in the layer below.
+        // Worth pinning: Exclusion the blend stays opaque. The app's `exclude`
+        // attribute is a different thing — see `Blend::Erase`.
         let e = blend(Blend::Exclusion, [0.5; 3], [0.5; 3]);
         assert!((e[0] - 0.5).abs() < 1e-6, "{e:?}");
         let e = blend(Blend::Exclusion, [0.75, 0.56, 0.82], [0.57, 0.83, 0.36]);
@@ -274,7 +280,8 @@ mod tests {
     fn attribute_names_map_to_modes() {
         assert_eq!(Blend::from_attr("screen"), Blend::Screen);
         assert_eq!(Blend::from_attr("Hue"), Blend::Hue);
-        assert_eq!(Blend::from_attr("exclude"), Blend::Exclusion);
+        assert_eq!(Blend::from_attr("exclude"), Blend::Erase);
+        assert_eq!(Blend::from_attr("exclusion"), Blend::Exclusion);
         assert_eq!(Blend::from_attr("nonsense"), Blend::Normal);
     }
 }

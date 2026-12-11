@@ -121,7 +121,7 @@ extrapolates negative times with the initial slope.
 
 | Attribute | Meaning |
 | --- | --- |
-| `blending="screen"` | blend mode, 25 of them; `exclude` is Exclusion |
+| `blending="screen"` | blend mode, 25 of them; `exclusion` is the Exclusion blend |
 | `clippingMask="true"` | this layer shows only where the layer below shows |
 | `fillImage` | a still's media reference |
 | `fillVideo` | a movie's media reference |
@@ -130,6 +130,13 @@ extrapolates negative times with the initial slope.
 Scene-level, outside any layer: `<audio src="amproj:…" startTime endTime outTime>`
 for the soundtrack and `<bookmark t="550"/>` for the ruler's beat markers, which
 is what cut-to-the-beat presets are timed against. Both are parsed and kept.
+
+### `blending="exclude"` is a mask, not the Exclusion blend
+
+The app's own preview of a two-shape project settles it: the shape assigned
+`exclude` removes what is beneath it and shows the scene background through the
+hole. So `exclude` maps to destination-out, while the colour blend of almost the
+same name is spelled `exclusion`. Both exist and they do different things.
 
 ## Media
 
