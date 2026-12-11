@@ -51,6 +51,12 @@ impl Shaped {
 /// Returns `None` when the bytes are not a font this build can read, so a
 /// corrupt or unsupported face degrades to "no text" instead of a panic.
 pub fn shape(bytes: &[u8], text: &str, size_px: f32) -> Option<Shaped> {
+    shape_tracked(bytes, text, size_px, 0.0)
+}
+
+/// `shape` with tracking: extra pixels added to every glyph's advance, which is
+/// what the `textspacing` effect's `letterspacing` is.
+pub fn shape_tracked(bytes: &[u8], text: &str, size_px: f32, tracking: f32) -> Option<Shaped> {
     if text.is_empty() || !size_px.is_finite() || size_px <= 0.0 {
         return None;
     }
@@ -71,7 +77,8 @@ pub fn shape(bytes: &[u8], text: &str, size_px: f32) -> Option<Shaped> {
 
     let mut pen = 0.0f32;
     let mut glyphs = Vec::with_capacity(infos.len());
-    for (info, pos) in infos.iter().zip(positions) {
+    let count = infos.len();
+    for (index, (info, pos)) in infos.iter().zip(positions).enumerate() {
         let x = pen + pos.x_offset as f32 * scale;
         // Font units are y-up, screen space is y-down.
         let y = -(pos.y_offset as f32) * scale;
@@ -81,7 +88,9 @@ pub fn shape(bytes: &[u8], text: &str, size_px: f32) -> Option<Shaped> {
             y,
             cluster: info.cluster as usize,
         });
-        pen += pos.x_advance as f32 * scale;
+        // Tracking goes *between* glyphs: adding it after the last one widens
+        // the run by one gap and makes centred text look off by half of it.
+        pen += pos.x_advance as f32 * scale + if index + 1 < count { tracking } else { 0.0 };
     }
 
     // Vertical metrics come from the outline face, since rustybuzz's are about
@@ -185,6 +194,20 @@ pub fn layout(
     wrap: Option<f32>,
     align: am_core::scene::TextAlign,
 ) -> Option<LaidOut> {
+    layout_styled(bytes, text, size_px, wrap, align, 0.0, 1.0)
+}
+
+/// `layout` with the two knobs `textspacing` offers: `tracking` in pixels added
+/// to each advance, and `line_spacing` as a multiplier on the line height.
+pub fn layout_styled(
+    bytes: &[u8],
+    text: &str,
+    size_px: f32,
+    wrap: Option<f32>,
+    align: am_core::scene::TextAlign,
+    tracking: f32,
+    line_spacing: f32,
+) -> Option<LaidOut> {
     use am_core::scene::TextAlign;
 
     if text.is_empty() || !size_px.is_finite() || size_px <= 0.0 {
@@ -213,7 +236,8 @@ pub fn layout(
                 let mut hard: Option<usize> = None;
                 for cand in (start + 1)..=chars.len() {
                     let slice: String = chars[start..cand].iter().collect();
-                    let Some(measured) = shape(bytes, slice.trim_end(), size_px) else {
+                    let Some(measured) = shape_tracked(bytes, slice.trim_end(), size_px, tracking)
+                    else {
                         continue;
                     };
                     if measured.width <= limit {
@@ -250,13 +274,13 @@ pub fn layout(
 
     let mut lines: Vec<(String, Shaped)> = Vec::with_capacity(pieces.len());
     for piece in pieces {
-        let shaped = shape(bytes, &piece, size_px)?;
+        let shaped = shape_tracked(bytes, &piece, size_px, tracking)?;
         lines.push((piece, shaped));
     }
 
     let line_height = lines
         .first()
-        .map(|(_, l)| l.height())
+        .map(|(_, l)| l.height() * line_spacing.max(0.01))
         .filter(|h| *h > 0.0)
         .unwrap_or(size_px);
 
@@ -566,5 +590,56 @@ fn add_span(acc: &mut [f32], width: u32, row: u32, x0: f32, x1: f32, weight: f32
         if overlap > 0.0 {
             acc[base + x] += overlap * weight;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A system font, or nothing. The crate ships no font of its own, and
+    /// requiring one would make these tests fail on a machine that has none.
+    fn font() -> Option<Vec<u8>> {
+        ["C:/Windows/Fonts/arial.ttf", "C:/Windows/Fonts/segoeui.ttf"]
+            .iter()
+            .find_map(|path| std::fs::read(path).ok())
+    }
+
+    /// Tracking has to widen the run, and add exactly `tracking` per gap: a
+    /// positive control, because a spacing effect that does nothing looks fine
+    /// in a screenshot.
+    #[test]
+    fn tracking_widens_the_run() {
+        let Some(bytes) = font() else { return };
+        let plain = shape(&bytes, "AVAVA", 100.0).expect("shapes");
+        let spaced = shape_tracked(&bytes, "AVAVA", 100.0, 10.0).expect("shapes");
+        let gaps = 4.0; // five glyphs, four gaps
+        assert!(
+            (spaced.width - plain.width - gaps * 10.0).abs() < 1.0,
+            "expected {} got {}",
+            plain.width + gaps * 10.0,
+            spaced.width
+        );
+    }
+
+    /// Line spacing multiplies the block's height without touching the width.
+    #[test]
+    fn line_spacing_stretches_the_block() {
+        let Some(bytes) = font() else { return };
+        let align = am_core::scene::TextAlign::Left;
+        let plain =
+            layout_styled(&bytes, "one\ntwo", 40.0, None, align, 0.0, 1.0).expect("lays out");
+        let loose =
+            layout_styled(&bytes, "one\ntwo", 40.0, None, align, 0.0, 2.0).expect("lays out");
+        assert!(
+            (loose.height - plain.height * 2.0).abs() < 1.0,
+            "{} vs {}",
+            loose.height,
+            plain.height
+        );
+        assert!(
+            (loose.width - plain.width).abs() < 1.0,
+            "width is unchanged"
+        );
     }
 }

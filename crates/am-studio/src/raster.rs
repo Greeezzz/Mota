@@ -311,15 +311,27 @@ fn text_cache(
 ///
 /// Cached by everything that changes the result, since re-rasterising every
 /// frame would cost more than the compositing it feeds.
-fn text_picture(text: &TextContent, t: f32) -> Option<std::sync::Arc<Image>> {
+fn text_picture(text: &TextContent, t: f32, style: TextStyle) -> Option<std::sync::Arc<Image>> {
     let size = text.size.sample(t);
     if size.is_nan() || size <= 0.5 || text.content.trim().is_empty() {
         return None;
     }
 
+    // `textprogress` reveals the string from its start; the cursor styles are a
+    // separate drawn mark and are not modelled here.
+    let content = if style.visible < 0.999 {
+        let keep = (text.content.chars().count() as f32 * style.visible).round() as usize;
+        text.content.chars().take(keep).collect::<String>()
+    } else {
+        text.content.clone()
+    };
+    if content.trim().is_empty() {
+        return None;
+    }
+
     let key = format!(
-        "{:?}|{}|{:.2}|{:?}|{:?}",
-        text.font, text.content, size, text.wrap_width, text.align
+        "{:?}|{}|{:.2}|{:?}|{:?}|{:.3}|{:.3}",
+        text.font, content, size, text.wrap_width, text.align, style.tracking, style.line_spacing
     );
     if let Some(hit) = text_cache().lock().ok()?.get(&key) {
         return Some(hit.clone());
@@ -330,7 +342,15 @@ fn text_picture(text: &TextContent, t: f32) -> Option<std::sync::Arc<Image>> {
     let align = text.align;
     // The original leaves `wrapWidth` at 0 when the preset does not wrap.
     let wrap = text.wrap_width.filter(|w| *w > 0.5);
-    let block = am_text::layout(&bytes, &text.content, size, wrap, align)?;
+    let block = am_text::layout_styled(
+        &bytes,
+        &content,
+        size,
+        wrap,
+        align,
+        size * style.tracking,
+        style.line_spacing,
+    )?;
     let mask = am_text::rasterize_block(&bytes, &block, 2)?;
 
     // White premultiplied with the coverage: the layer's own fill colour is
@@ -352,6 +372,45 @@ fn text_picture(text: &TextContent, t: f32) -> Option<std::sync::Arc<Image>> {
         cache.insert(key, image.clone());
     }
     Some(image)
+}
+
+/// What the text-shaped effects on a layer ask of the layout.
+#[derive(Clone, Copy, Debug)]
+struct TextStyle {
+    /// Extra advance per glyph, as a fraction of the type size.
+    tracking: f32,
+    line_spacing: f32,
+    /// How much of the string is shown, 0..1.
+    visible: f32,
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            tracking: 0.0,
+            line_spacing: 1.0,
+            visible: 1.0,
+        }
+    }
+}
+
+fn text_style(layer: &Layer, t: f32) -> TextStyle {
+    let mut style = TextStyle::default();
+    for effect in &layer.effects {
+        match classify(&effect.id) {
+            EffectKind::TextSpacing => {
+                style.tracking = effect.float_at("letterspacing", t).unwrap_or(0.0);
+                style.line_spacing = effect.float_at("linespacing", t).unwrap_or(1.0);
+            }
+            EffectKind::TextProgress => {
+                let start = effect.float_at("start", t).unwrap_or(0.0);
+                let end = effect.float_at("end", t).unwrap_or(1.0);
+                style.visible = (end - start).clamp(0.0, 1.0);
+            }
+            _ => {}
+        }
+    }
+    style
 }
 
 /// Renders a precomposition into a picture.
@@ -492,7 +551,7 @@ fn draw_one(
         }
     }
     if let LayerKind::Text(text) = &layer.kind {
-        if let Some(image) = text_picture(text, t) {
+        if let Some(image) = text_picture(text, t, text_style(layer, t)) {
             if let Some(color) = fill_color(layer, t) {
                 // The mask is white; the preset's `fillColor` colours it.
                 tint = Some([color.r, color.g, color.b, color.a]);
@@ -977,6 +1036,7 @@ fn pixel_effects(
                     angle: float("angle", 0.0),
                     mirror: float("mirror", 0.0) > 0.5,
                 },
+                EffectKind::TextSpacing | EffectKind::TextProgress => return None,
                 EffectKind::Clouds => {
                     let color1 = effect
                         .prop("color1")
@@ -1870,6 +1930,62 @@ mod tests {
     fn gpu() -> &'static Gpu {
         static GPU: std::sync::OnceLock<Gpu> = std::sync::OnceLock::new();
         GPU.get_or_init(|| Gpu::new().expect("no GPU adapter available"))
+    }
+
+    /// The text-shaped effects are not shaders: they change the layout the
+    /// string is shaped from. This pins that they are read where the layout is
+    /// built, not dropped on the floor the way an unknown kind would be.
+    #[test]
+    fn text_effects_ask_the_layout_for_spacing_and_a_reveal() {
+        const XML: &str = r##"<scene width="100" height="100" totalTime="1000" fps="30">
+  <text id="1" label="title" startTime="0" endTime="1000" fillType="color"
+        size="40.0" font="googlefonts?name=Inter&amp;weight=400">
+    <transform><location value="50,50"/></transform>
+    <fillColor value="#FFFFFFFF"/>
+    <content>TITLE</content>
+    <effect id="com.alightcreative.effects.textspacing">
+      <property name="letterspacing" type="float" value="0.2"/>
+      <property name="linespacing" type="float" value="1.5"/>
+    </effect>
+    <effect id="com.alightcreative.effects.textprogress">
+      <property name="start" type="float" value="0.0"/>
+      <property name="end" type="float" value="0.4"/>
+    </effect>
+  </text>
+</scene>"##;
+        let scene = parse_scene(XML).expect("parses");
+        let style = text_style(&scene.layers[0], 0.0);
+        assert!(
+            (style.tracking - 0.2).abs() < 1.0e-4,
+            "tracking {}",
+            style.tracking
+        );
+        assert!(
+            (style.line_spacing - 1.5).abs() < 1.0e-4,
+            "line spacing {}",
+            style.line_spacing
+        );
+        assert!(
+            (style.visible - 0.4).abs() < 1.0e-4,
+            "visible {}",
+            style.visible
+        );
+    }
+
+    /// A text layer with neither effect has to lay out exactly as before: the
+    /// neutral style is what every other preset relies on.
+    #[test]
+    fn a_plain_text_layer_gets_the_neutral_style() {
+        let scene = scene();
+        let text = scene
+            .layers
+            .iter()
+            .find(|layer| matches!(layer.kind, LayerKind::Text(_)))
+            .expect("the synthetic preset has a text layer");
+        let style = text_style(text, 0.0);
+        assert_eq!(style.tracking, 0.0);
+        assert_eq!(style.line_spacing, 1.0);
+        assert_eq!(style.visible, 1.0);
     }
 
     /// `lift` copies the backdrop into the layer, so a full-canvas rect with

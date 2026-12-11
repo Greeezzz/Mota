@@ -211,6 +211,11 @@ pub enum EffectKind {
     Voronoi,
     /// `radialrays`: spokes from the centre.
     RadialRays,
+    /// `textspacing`: letter and line spacing. Not a shader: it changes the
+    /// layout the text is shaped from.
+    TextSpacing,
+    /// `textprogress`: reveals the string from its start.
+    TextProgress,
     /// Recognised id, but no renderer yet. The layer is drawn unaltered so the
     /// preview stays usable instead of showing nothing.
     Unsupported,
@@ -320,6 +325,8 @@ pub fn classify(effect_id: &str) -> EffectKind {
             EffectKind::Voronoi
         }
         "com.alightcreative.effects.radialrays" => EffectKind::RadialRays,
+        "com.alightcreative.effects.textspacing" => EffectKind::TextSpacing,
+        "com.alightcreative.effects.textprogress" => EffectKind::TextProgress,
         // The box-blur family ships three variants of the same box kernel. They
         // are mapped onto the gaussian already here: a box blur and a gaussian
         // of the same radius differ in the corners of the kernel, not in what
