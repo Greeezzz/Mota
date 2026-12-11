@@ -111,6 +111,8 @@ struct Player {
     url_focus: gpui::FocusHandle,
     /// The inspector's text field, for the content of a text layer.
     text_focus: gpui::FocusHandle,
+    size_focus: gpui::FocusHandle,
+    color_focus: gpui::FocusHandle,
     /// One line of feedback after an import or a relink.
     pub(crate) notice: Option<String>,
 }
@@ -219,6 +221,58 @@ pub(crate) fn fetch_project(url: &str) -> Result<PathBuf, String> {
     Ok(out)
 }
 
+/// A point size that cannot leave the range the renderer can rasterise.
+pub(crate) fn set_text_size(layers: &mut [am_core::scene::Layer], id: u32, size: f32) -> bool {
+    let Some(layer) = find_mut(layers, id) else {
+        return false;
+    };
+    let am_core::scene::LayerKind::Text(text) = &mut layer.kind else {
+        return false;
+    };
+    text.size = am_core::keyframe::Animated::Static(size.clamp(1.0, 4000.0));
+    true
+}
+
+pub(crate) fn set_fill_color(
+    layers: &mut [am_core::scene::Layer],
+    id: u32,
+    color: am_core::keyframe::Color,
+) -> bool {
+    let Some(layer) = find_mut(layers, id) else {
+        return false;
+    };
+    layer.fill = am_core::scene::Fill::Color(am_core::keyframe::Animated::Static(color));
+    true
+}
+
+/// Walks to a layer and hands its text to a closure.
+fn with_text(player: &mut Player, id: u32, f: impl FnOnce(&mut am_core::scene::TextContent)) {
+    let Some(loaded) = player.loaded.as_mut() else {
+        return;
+    };
+    let Some(layer) = find_mut(&mut loaded.scene.layers, id) else {
+        return;
+    };
+    if let am_core::scene::LayerKind::Text(text) = &mut layer.kind {
+        f(text);
+    }
+}
+
+fn find_mut<'a>(
+    layers: &'a mut [am_core::scene::Layer],
+    id: u32,
+) -> Option<&'a mut am_core::scene::Layer> {
+    for layer in layers.iter_mut() {
+        if layer.id == id {
+            return Some(layer);
+        }
+        if let Some(hit) = find_mut(&mut layer.children, id) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
 /// Rewrites the content of one text layer, wherever it sits in the tree.
 ///
 /// A preset's words are the thing people change; this is the only mutation the
@@ -298,6 +352,8 @@ impl Player {
             url_error: None,
             url_focus: cx.focus_handle(),
             text_focus: cx.focus_handle(),
+            size_focus: cx.focus_handle(),
+            color_focus: cx.focus_handle(),
             notice: None,
         };
         player.start_polling(cx);
@@ -456,6 +512,23 @@ impl Player {
     /// Editing the preset is the point of the editor: a template's words are
     /// what people change, and every keystroke has to land in the scene, not in
     /// a copy of it.
+    /// Sets the point size of a text layer. Keyframes on the size are replaced
+    /// by the number typed: an edit is a new intent, not a new keyframe.
+    pub(crate) fn set_text_size(&mut self, id: u32, size: f32) -> bool {
+        let Some(loaded) = self.loaded.as_mut() else {
+            return false;
+        };
+        set_text_size(&mut loaded.scene.layers, id, size)
+    }
+
+    /// Sets a layer's flat colour. Text draws its glyphs with it.
+    pub(crate) fn set_fill_color(&mut self, id: u32, color: am_core::keyframe::Color) -> bool {
+        let Some(loaded) = self.loaded.as_mut() else {
+            return false;
+        };
+        set_fill_color(&mut loaded.scene.layers, id, color)
+    }
+
     pub(crate) fn set_layer_text(&mut self, layer_id: u32, value: &str) -> bool {
         let Some(loaded) = self.loaded.as_mut() else {
             return false;
@@ -803,6 +876,56 @@ mod tests {
             let error = fetch_project(bad).expect_err("refused");
             assert!(error.contains("http"), "{bad}: {error}");
         }
+    }
+
+    /// Size and colour are the two things a typography preset gets re-skinned
+    /// with, and both have to land in the frame.
+    #[test]
+    fn a_text_layer_takes_a_size_and_a_colour() {
+        let xml = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../testdata/synthetic-preset.xml"
+        ))
+        .expect("fixture is in the repo");
+        let mut scene = parse_scene(&xml).expect("parses");
+        let ink = |frame: &am_render::Frame| {
+            frame
+                .data
+                .chunks_exact(4)
+                .map(|p| p[0] as u64 + p[1] as u64 + p[2] as u64)
+                .sum::<u64>()
+        };
+        let before = ink(&crate::raster::render_with(&scene, 2000.0, None, None));
+
+        assert!(set_text_size(&mut scene.layers, 4, 24.0), "size lands");
+        let smaller = ink(&crate::raster::render_with(&scene, 2000.0, None, None));
+        assert_ne!(before, smaller, "different words occupy a different box");
+
+        let red = am_core::keyframe::Color::from_hex("#FFFF0000").unwrap();
+        assert!(set_fill_color(&mut scene.layers, 4, red), "colour lands");
+        let tinted = crate::raster::render_with(&scene, 2000.0, None, None);
+        let channel = |frame: &am_render::Frame, i: usize| {
+            frame.data.chunks_exact(4).map(|p| p[i] as u64).sum::<u64>()
+        };
+        // The caption sits on a blue band, so the whole frame is never red;
+        // what proves the tint is a pixel that is red *and* nothing else.
+        let reddish = |frame: &am_render::Frame| {
+            frame
+                .data
+                .chunks_exact(4)
+                .filter(|p| p[0] > p[1] + 80 && p[0] > p[2] + 80)
+                .count()
+        };
+        assert!(reddish(&tinted) > 20, "the glyphs are red now");
+
+        assert!(
+            !set_text_size(&mut scene.layers, 999, 10.0),
+            "no layer, no edit"
+        );
+        assert!(
+            !set_text_size(&mut scene.layers, 1, 10.0),
+            "a shape is not a text layer"
+        );
     }
 
     /// A share link stands for a file in a public bucket, and the name is not

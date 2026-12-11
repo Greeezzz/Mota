@@ -856,95 +856,134 @@ fn text_section(
     let am_core::scene::LayerKind::Text(text) = &layer.kind else {
         return div().id("text-none");
     };
-    let content = text.content.clone();
     let id = layer.id;
     let size = text.size.sample(0.0);
+    let colour = match &layer.fill {
+        am_core::scene::Fill::Color(c) => c.sample(0.0).to_hex(),
+        _ => String::new(),
+    };
+    let font = text.font.clone().unwrap_or_else(|| "preset".into());
 
     div()
         .id("text-section")
         .flex()
         .flex_col()
         .child(section("TEXT"))
-        .child(
-            div()
-                .id("text-field")
-                .mx_3()
-                .my_2()
-                .min_h(px(30.0))
-                .px_2()
-                .py_1()
-                .flex()
-                .items_center()
-                .bg(t::bg())
-                .border_1()
-                .border_color(t::border())
-                .text_color(t::text())
-                .track_focus(&player.text_focus)
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        this.text_focus.focus(window);
-                        cx.notify();
-                    }),
-                )
-                .on_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, _, cx| {
-                    let mut value = current_text(this, id).unwrap_or_default();
-                    let ks = &ev.keystroke;
-                    match ks.key.as_str() {
-                        "backspace" => {
-                            value.pop();
-                        }
-                        "enter" => value.push('\n'),
-                        "escape" => {
-                            cx.notify();
-                            return;
-                        }
-                        _ => {
-                            if ks.modifiers.control || ks.modifiers.alt {
-                                return;
-                            }
-                            let typed = match ks.key_char.as_deref() {
-                                Some(c) if !c.is_empty() => Some(c.to_string()),
-                                _ if ks.key == "space" => Some(" ".to_string()),
-                                _ if ks.key.len() == 1 => Some(ks.key.clone()),
-                                _ => None,
-                            };
-                            if let Some(ch) = typed {
-                                if !ch.chars().any(char::is_control) {
-                                    value.push_str(&ch);
-                                } else {
-                                    return;
-                                }
-                            } else {
-                                return;
-                            }
-                        }
-                    }
-                    this.set_layer_text(id, &value);
-                    cx.notify();
-                }))
-                .child(if content.is_empty() {
-                    div()
-                        .text_xs()
-                        .text_color(t::faint())
-                        .child("empty - click and type")
-                } else {
-                    div().text_xs().child(content.replace('\n', " "))
-                }),
-        )
-        .child(prop_row("Font", text.font.as_deref().unwrap_or("preset")))
-        .child(prop_row("Size", &format!("{size:.1}")))
+        .child(edit_field(
+            "text-content",
+            player.text_focus.clone(),
+            text.content.clone(),
+            "empty - click and type",
+            true,
+            cx,
+            move |player, value| {
+                player.set_layer_text(id, value);
+            },
+        ))
+        .child(prop_row("Font", &font))
+        .child(edit_field(
+            "text-size",
+            player.size_focus.clone(),
+            format!("{size:.1}"),
+            "size",
+            false,
+            cx,
+            move |player, value| {
+                if let Ok(size) = value.trim().parse::<f32>() {
+                    player.set_text_size(id, size);
+                }
+            },
+        ))
+        .child(edit_field(
+            "text-colour",
+            player.color_focus.clone(),
+            colour,
+            "#AARRGGBB",
+            false,
+            cx,
+            move |player, value| {
+                if let Some(colour) = am_core::keyframe::Color::from_hex(value) {
+                    player.set_fill_color(id, colour);
+                }
+            },
+        ))
         .child(prop_row("Align", &format!("{:?}", text.align)))
 }
 
-fn current_text(player: &Player, id: u32) -> Option<String> {
-    let scene = &player.loaded.as_ref()?.scene;
-    scene
-        .all_layers()
-        .into_iter()
-        .find(|layer| layer.id == id)
-        .and_then(|layer| match &layer.kind {
-            am_core::scene::LayerKind::Text(text) => Some(text.content.clone()),
-            _ => None,
+/// One inspector row you can click into and type.
+///
+/// Every field behaves the same: a keystroke builds the next string and hands
+/// it to `apply`, which writes into the scene. Enter ends a single-line field
+/// rather than inserting a break, and a line break is only accepted where the
+/// value can hold one.
+fn edit_field(
+    id: &'static str,
+    focus: gpui::FocusHandle,
+    value: String,
+    hint: &'static str,
+    multiline: bool,
+    cx: &mut Context<Player>,
+    apply: impl Fn(&mut Player, &str) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let empty = value.trim().is_empty();
+    let typed_from = value.clone();
+    div()
+        .id(id)
+        .mx_3()
+        .my_1()
+        .min_h(px(28.0))
+        .px_2()
+        .py_1()
+        .flex()
+        .items_center()
+        .bg(t::bg())
+        .border_1()
+        .border_color(t::border())
+        .text_color(t::text())
+        .track_focus(&focus)
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(move |_this, _, window, cx| {
+                focus.focus(window);
+                cx.notify();
+            }),
+        )
+        .on_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, _, cx| {
+            let mut next = typed_from.clone();
+            let ks = &ev.keystroke;
+            match ks.key.as_str() {
+                "backspace" => {
+                    next.pop();
+                }
+                "escape" => {
+                    cx.notify();
+                    return;
+                }
+                "enter" if multiline => next.push('\n'),
+                "enter" => return,
+                _ => {
+                    if ks.modifiers.control || ks.modifiers.alt {
+                        return;
+                    }
+                    let typed = match ks.key_char.as_deref() {
+                        Some(c) if !c.is_empty() => Some(c.to_string()),
+                        _ if ks.key == "space" => Some(" ".to_string()),
+                        _ if ks.key.len() == 1 => Some(ks.key.clone()),
+                        _ => None,
+                    };
+                    let Some(ch) = typed else { return };
+                    if ch.chars().any(char::is_control) {
+                        return;
+                    }
+                    next.push_str(&ch);
+                }
+            }
+            apply(this, &next);
+            cx.notify();
+        }))
+        .child(if empty {
+            div().text_xs().text_color(t::faint()).child(hint)
+        } else {
+            div().text_xs().child(value.replace('\n', " "))
         })
 }
