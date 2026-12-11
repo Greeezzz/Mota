@@ -82,6 +82,16 @@ pub enum ColorKind {
     /// travel, which is why it needs the shader to read its input at
     /// neighbouring coordinates rather than a scalar of the pixel.
     MotionBlur,
+    /// `a`: amount, mono switch, extremes switch, seed; `b.xy`: canvas pixels.
+    Noise,
+    /// `a`: smoothing, threshold, invert switch; `b.xy`: canvas pixels.
+    FindEdges,
+    /// `a`: strength, angle degrees, offset; `b.xy`: fold centre in layer space.
+    Mirror,
+    /// `a`: repeats, phase, angle degrees, mirror switch.
+    Tile,
+    /// `a`: strength, radius fraction.
+    Swirl,
     /// `a.x`: fill 0..1. `lift`, which copies the backdrop into the layer —
     /// weighted by the layer's own coverage — so a full-canvas rect with
     /// `fill=0` is a pass-through of everything beneath it, and the effects
@@ -119,6 +129,11 @@ impl ColorKind {
             ColorKind::PaletteMap => 24,
             ColorKind::Lift => 25,
             ColorKind::MotionBlur => 26,
+            ColorKind::Noise => 27,
+            ColorKind::FindEdges => 28,
+            ColorKind::Mirror => 29,
+            ColorKind::Tile => 30,
+            ColorKind::Swirl => 31,
         }
     }
 }
@@ -318,6 +333,14 @@ fn fmod1(v: f32, y: f32) -> f32 {
     return v - y * floor(v / y);
 }
 
+/// Straight-colour luminance of the input at `uv`, for the edge pass. Dividing
+/// by alpha keeps a transparent pixel from reading as black and inventing an
+/// edge that is not there.
+fn edge_lum(uv: vec2<f32>) -> f32 {
+    let s = textureSampleLevel(t_input, samp, uv, 0.0);
+    return dot(LUMINANCE * s.rgb, vec3<f32>(1.0)) / max(s.a, 1.0e-3);
+}
+
 /// Screen UV to layer-normalised UV — the original's `acLayerNorm`.
 ///
 /// Solves `d = ex*s + ey*t` for the half-extents, so it is exact for a rotated
@@ -515,6 +538,91 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     let mid = textureSampleLevel(t_input, samp, v.uv, 0.0);
 
     switch u.kind {
+        case 27u: {                                                      // noise
+            let px = floor(v.uv * u.b.xy);
+            let seed = u.a.w;
+            var n = vec3<f32>(
+                rand2(px + vec2<f32>(seed, 0.0)),
+                rand2(px + vec2<f32>(seed + 37.0, 11.0)),
+                rand2(px + vec2<f32>(seed + 71.0, 23.0)),
+            ) * 2.0 - 1.0;
+            if (u.a.y > 0.5) {
+                n = vec3<f32>(n.x);
+            }
+            if (u.a.z > 0.5) {
+                n = sign(n);
+            }
+            let c = mid.rgb + n * (u.a.x * mid.a);
+            return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(mid.a)), mid.a);
+        }
+        case 28u: {                                                      // findedges
+            let step = (1.0 / u.b.xy) * max(u.a.x, 0.05) * 1.5;
+            let o = step;
+            let gx = -edge_lum(v.uv + vec2<f32>(-o.x, -o.y))
+                - 2.0 * edge_lum(v.uv + vec2<f32>(-o.x, 0.0))
+                - edge_lum(v.uv + vec2<f32>(-o.x, o.y))
+                + edge_lum(v.uv + vec2<f32>(o.x, -o.y))
+                + 2.0 * edge_lum(v.uv + vec2<f32>(o.x, 0.0))
+                + edge_lum(v.uv + vec2<f32>(o.x, o.y));
+            let gy = -edge_lum(v.uv + vec2<f32>(-o.x, -o.y))
+                - 2.0 * edge_lum(v.uv + vec2<f32>(0.0, -o.y))
+                - edge_lum(v.uv + vec2<f32>(o.x, -o.y))
+                + edge_lum(v.uv + vec2<f32>(-o.x, o.y))
+                + 2.0 * edge_lum(v.uv + vec2<f32>(0.0, o.y))
+                + edge_lum(v.uv + vec2<f32>(o.x, o.y));
+            var m = clamp(length(vec2<f32>(gx, gy)) * 1.5, 0.0, 1.0);
+            m = smoothstep(u.a.y, u.a.y + 0.08, m);
+            if (u.a.z > 0.5) {
+                m = 1.0 - m;
+            }
+            return vec4<f32>(vec3<f32>(m) * mid.a, mid.a);
+        }
+        case 29u: {                                                      // mirror
+            let p = layer_norm(v.uv);
+            let seam = u.b.x + u.a.z;
+            // The far side of the seam is mirrored back over it, so both halves
+            // end up agreeing. Reflecting everything instead would just swap
+            // them, which is a flip, not a mirror.
+            var src = p;
+            if (p.x < seam) {
+                src = vec2<f32>(2.0 * seam - p.x, p.y);
+            }
+            let m2 = textureSampleLevel(t_input, samp, layer_to_screen(src), 0.0);
+            return mix(mid, m2, clamp(u.a.x, 0.0, 1.0));
+        }
+        case 30u: {                                                      // tile
+            let n = max(u.a.x, 1.0e-3);
+            let ang = u.a.z * 0.0174533;
+            let c = vec2<f32>(0.5, 0.5);
+            let d = v.uv - c;
+            let cs = cos(ang);
+            let sn = sin(ang);
+            let r = vec2<f32>(d.x * cs - d.y * sn, d.x * sn + d.y * cs) + c;
+            var q = r * n + vec2<f32>(u.a.y, u.a.y);
+            let cell = floor(q);
+            q = fract(q);
+            if (u.a.w > 0.5) {
+                if (i32(cell.x) % 2 == 1) {
+                    q.x = 1.0 - q.x;
+                }
+                if (i32(cell.y) % 2 == 1) {
+                    q.y = 1.0 - q.y;
+                }
+            }
+            return textureSampleLevel(t_input, samp, q, 0.0);
+        }
+        case 31u: {                                                      // swirl
+            let c = u.layer_center;
+            let d = v.uv - c;
+            let half = max(length(u.layer_ex), 1.0e-4);
+            let r = length(d) / half;
+            let falloff = 1.0 - smoothstep(0.0, max(u.a.y, 1.0e-3), r);
+            let a = u.a.x * falloff;
+            let cs = cos(a);
+            let sn = sin(a);
+            let uv2 = c + vec2<f32>(d.x * cs - d.y * sn, d.x * sn + d.y * cs);
+            return textureSampleLevel(t_input, samp, uv2, 0.0);
+        }
         case 0u: {
             let brightness = u.a.x;
             let contrast = u.a.y;
@@ -1186,6 +1294,159 @@ mod tests {
     use crate::frame::Frame;
 
     use crate::gpu::test_gpu as gpu;
+
+    // ------------------------------------------------------------ procedural
+
+    /// Grain must land on the pixels, amount 0 must be a pass-through, and the
+    /// seed must change the pattern — otherwise "noise" would mean "offset".
+    #[test]
+    fn noise_adds_grain_and_the_seed_changes_it() {
+        let gpu = gpu();
+        let n = 32;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [128, 128, 128, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let run = |amount: f32, seed: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::Noise,
+                ColorParams::new([amount, 1.0, 0.0, seed]).with_b([n as f32, n as f32, 0.0, 0.0]),
+                None,
+            ))
+        };
+
+        let flat = run(0.0, 0.0);
+        assert_eq!(flat.get(3, 5), [128, 128, 128, 255], "amount 0 is a no-op");
+
+        let grainy = run(0.5, 0.0);
+        let spread = (0..n)
+            .map(|x| (grainy.get(x, 3)[0] as i32 - 128).abs())
+            .max()
+            .unwrap();
+        assert!(spread > 20, "grain should move pixels, widest was {spread}");
+
+        let reseeded = run(0.5, 11.0);
+        assert_ne!(
+            grainy.get(5, 5),
+            reseeded.get(5, 5),
+            "a new seed must bring a new pattern"
+        );
+    }
+
+    /// The edge pass has to be dark in flat areas and bright on a seam; a
+    /// constant image coming out grey would mean it is measuring nothing.
+    #[test]
+    fn find_edges_lights_the_seam_and_leaves_flat_areas_dark() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = if x < n / 2 { 0 } else { 255 };
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::FindEdges,
+            ColorParams::new([1.0, 0.0, 0.0, 0.0]).with_b([n as f32, n as f32, 0.0, 0.0]),
+            None,
+        ));
+
+        let seam = out.get(n / 2, 32)[0];
+        let flat = out.get(6, 32)[0];
+        assert!(seam > 120, "the seam should light up, got {seam}");
+        assert!(flat < 20, "a flat area should stay dark, got {flat}");
+    }
+
+    /// Mirror folds the layer onto itself, so the two halves agree afterwards.
+    #[test]
+    fn mirror_folds_the_halves_together() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = if x < n / 2 {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 0, 255, 255]
+                };
+                src.set(x, y, v);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::Mirror,
+            ColorParams::new([1.0, 0.0, 0.0, 0.0]).with_b([0.5, 0.5, 0.0, 0.0]),
+            None,
+        ));
+
+        assert_eq!(out.get(8, 32), out.get(n - 9, 32), "the halves now match");
+    }
+
+    /// Tiling repeats the picture: two points one period apart must agree.
+    #[test]
+    fn tile_repeats_the_picture() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                // A left-to-right ramp, so a repeat is distinguishable from a flip.
+                let v = (x * 255 / (n - 1)) as u8;
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::Tile,
+            ColorParams::new([4.0, 0.0, 0.0, 0.0]),
+            None,
+        ));
+
+        let a = out.get(8, 32)[0] as i32;
+        let b = out.get(8 + n / 4, 32)[0] as i32;
+        assert!(
+            (a - b).abs() <= 2,
+            "one period apart should match: {a} vs {b}"
+        );
+    }
+
+    /// A zero-strength swirl has to leave the picture alone; otherwise the
+    /// default parameter would quietly rotate every layer that carries it.
+    #[test]
+    fn swirl_at_zero_strength_leaves_the_picture_alone() {
+        let gpu = gpu();
+        let n = 48;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = ((x * 7 + y * 3) % 256) as u8;
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::Swirl,
+            ColorParams::new([0.0, 0.3, 0.0, 0.0]).with_layer(LayerBox::default()),
+            None,
+        ));
+        assert_eq!(out.get(20, 20), src.get(20, 20), "no strength, no change");
+    }
 
     // ------------------------------------------------------------- tier A #2
 

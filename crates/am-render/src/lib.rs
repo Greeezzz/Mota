@@ -142,6 +142,16 @@ pub enum EffectKind {
     Dissolve,
     DirectionalBlur,
     ZoomBlur,
+    /// `noise`, `noise2`, `noise3`: per-pixel grain.
+    Noise,
+    /// `findedges`: a Sobel pass turned into a mask.
+    FindEdges,
+    /// `mirror`: folds the layer onto itself across a line.
+    Mirror,
+    /// `tile`: repeats the layer.
+    Tile,
+    /// `swirl`: rotates the layer about its centre, fading with radius.
+    Swirl,
     /// Recognised id, but no renderer yet. The layer is drawn unaltered so the
     /// preview stays usable instead of showing nothing.
     Unsupported,
@@ -185,6 +195,15 @@ pub fn classify(effect_id: &str) -> EffectKind {
         "com.alightcreative.effects.zoomblur2" => EffectKind::ZoomBlur,
         "com.alightcreative.effects.pixelate2" => EffectKind::Pixelate2,
         "com.alightcreative.effects.palettemap" => EffectKind::PaletteMap,
+        "com.alightcreative.effects.noise"
+        | "com.alightcreative.effects.noise2"
+        | "com.alightcreative.effects.noise3" => EffectKind::Noise,
+        "com.alightcreative.effects.findedges" => EffectKind::FindEdges,
+        "com.alightcreative.effects.mirror" => EffectKind::Mirror,
+        "com.alightcreative.effects.tile" => EffectKind::Tile,
+        "com.alightcreative.effects.swirl" | "com.alightcreative.effects.swirl2" => {
+            EffectKind::Swirl
+        }
         _ => EffectKind::Unsupported,
     }
 }
@@ -275,6 +294,42 @@ pub enum PixelEffect {
         invert: bool,
     },
     Sharpen {
+        strength: f32,
+        radius: f32,
+    },
+    /// `a`: amount, mono switch, extremes switch, seed (already advanced by the
+    /// host when the effect is not frozen); `b.xy`: canvas size in pixels.
+    Noise {
+        amount: f32,
+        mono: bool,
+        extremes: bool,
+        seed: f32,
+        pixels: [f32; 2],
+    },
+    /// `a`: smoothing, threshold, invert switch.
+    FindEdges {
+        smoothing: f32,
+        threshold: f32,
+        invert: bool,
+        pixels: [f32; 2],
+    },
+    /// `a`: strength, angle degrees, offset; `b.xy`: the fold centre in layer
+    /// coordinates (0..1 across the layer).
+    Mirror {
+        strength: f32,
+        angle: f32,
+        offset: f32,
+        center: [f32; 2],
+    },
+    /// `a`: repeats, phase, angle degrees, mirror switch.
+    Tile {
+        scale: f32,
+        phase: f32,
+        angle: f32,
+        mirror: bool,
+    },
+    /// `a`: strength (radians at the centre), radius (fraction of the layer).
+    Swirl {
         strength: f32,
         radius: f32,
     },
@@ -538,6 +593,66 @@ pub fn apply_one(
             input,
             ColorKind::Sharpen,
             ColorParams::new([strength, radius, 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::Noise {
+            amount,
+            mono,
+            extremes,
+            seed,
+            pixels,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Noise,
+            ColorParams::new([amount, flag(mono), flag(extremes), seed])
+                .with_b([pixels[0], pixels[1], 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::FindEdges {
+            smoothing,
+            threshold,
+            invert,
+            pixels,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::FindEdges,
+            ColorParams::new([smoothing, threshold, flag(invert), 0.0])
+                .with_b([pixels[0], pixels[1], 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::Mirror {
+            strength,
+            angle,
+            offset,
+            center,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Mirror,
+            ColorParams::new([strength, angle, offset, 0.0])
+                .with_b([center[0], center[1], 0.0, 0.0])
+                .with_layer(layer),
+            comp,
+        ),
+        PixelEffect::Tile {
+            scale,
+            phase,
+            angle,
+            mirror,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Tile,
+            ColorParams::new([scale, phase, angle, flag(mirror)]),
+            comp,
+        ),
+        PixelEffect::Swirl { strength, radius } => apply_color(
+            gpu,
+            input,
+            ColorKind::Swirl,
+            ColorParams::new([strength, radius, 0.0, 0.0]).with_layer(layer),
             comp,
         ),
         PixelEffect::Kaleidoscope {

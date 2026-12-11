@@ -155,7 +155,13 @@ fn draw_layers(
         // whole frame went white.
         let on_screen = local.is_some() && !layer.hidden;
         let mut stack = if on_screen {
-            pixel_effects(layer, t, false)
+            pixel_effects(
+                layer,
+                t,
+                false,
+                playhead_ms / 1000.0,
+                [ctx.canvas_w as f32, ctx.canvas_h as f32],
+            )
         } else {
             Vec::new()
         };
@@ -540,7 +546,13 @@ fn draw_one(
     let to_canvas = |p: [f32; 2]| canvas_mat.apply(p);
     let points: Vec<[f32; 2]> = poly.iter().map(|p| to_canvas(*p)).collect();
 
-    let chain = pixel_effects(layer, t, true);
+    let chain = pixel_effects(
+        layer,
+        t,
+        true,
+        time_s,
+        [ctx.canvas_w as f32, ctx.canvas_h as f32],
+    );
     let bounds = bbox(&poly);
     let draw = |frame: &mut Frame| match (&picture, color) {
         (Some(image), _) => {
@@ -882,7 +894,13 @@ fn skipped_for_debug(id: &str) -> bool {
     !list.is_empty() && list.split(',').any(|name| id.contains(name.trim()))
 }
 
-fn pixel_effects(layer: &Layer, t: f32, local: bool) -> Vec<PixelEffect> {
+fn pixel_effects(
+    layer: &Layer,
+    t: f32,
+    local: bool,
+    seconds: f64,
+    pixels: [f32; 2],
+) -> Vec<PixelEffect> {
     layer
         .effects
         .iter()
@@ -923,6 +941,46 @@ fn pixel_effects(layer: &Layer, t: f32, local: bool) -> Vec<PixelEffect> {
                         samples: 1.0,
                     })?
                 }
+                EffectKind::Noise => {
+                    let amount = float("amount", 0.5);
+                    let frozen = float("freeze", 0.0) > 0.5;
+                    // Grain that never changes reads as a dirty lens; the app
+                    // reseeds it every frame unless asked to freeze.
+                    let seed =
+                        float("seed", 0.0) + if frozen { 0.0 } else { seconds as f32 * 24.0 };
+                    PixelEffect::Noise {
+                        amount,
+                        mono: float("mono", 1.0) > 0.5,
+                        extremes: float("extremes", 0.0) > 0.5,
+                        seed,
+                        pixels,
+                    }
+                }
+                EffectKind::FindEdges => PixelEffect::FindEdges {
+                    smoothing: float("smoothing", 1.0),
+                    threshold: float("threshold", 0.0),
+                    invert: float("invert", 0.0) > 0.5,
+                    pixels,
+                },
+                EffectKind::Mirror => PixelEffect::Mirror {
+                    strength: float("strength", 0.0),
+                    angle: float("angle", 0.0),
+                    offset: float("offset", 0.0),
+                    center: effect
+                        .prop("centerPoint")
+                        .map(|p| p.as_point_at(t))
+                        .unwrap_or([0.5, 0.5]),
+                },
+                EffectKind::Tile => PixelEffect::Tile {
+                    scale: float("scale", 1.0),
+                    phase: float("phase", 0.0),
+                    angle: float("angle", 0.0),
+                    mirror: float("mirror", 0.0) > 0.5,
+                },
+                EffectKind::Swirl => PixelEffect::Swirl {
+                    strength: float("strength", 0.1),
+                    radius: float("radius", 0.3),
+                },
                 EffectKind::Posterize => PixelEffect::Posterize {
                     steps: float("stepCount", 10.0),
                     offset: float("offset", 0.0),
@@ -2060,7 +2118,7 @@ mod tests {
 </scene>"##,
         )
         .expect("parses");
-        let effects = pixel_effects(&scene.layers[0], 500.0, true);
+        let effects = pixel_effects(&scene.layers[0], 500.0, true, 0.0, [1080.0, 1920.0]);
         assert_eq!(effects.len(), 4, "all four should resolve: {effects:?}");
         assert!(matches!(effects[0], PixelEffect::GradientMap { .. }));
         assert!(matches!(effects[1], PixelEffect::DirectionalBlur { .. }));
