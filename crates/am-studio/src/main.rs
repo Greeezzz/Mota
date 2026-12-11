@@ -130,21 +130,49 @@ fn missing_fonts_in(scene: &Scene, fonts: &am_text::FontStore) -> Vec<String> {
 ///
 /// `curl` rather than an HTTP client: it is present on Windows, follows the
 /// redirects file hosts hand out, and this runs once per import.
+/// Rewrites an Alight Motion share link into the package it stands for.
+///
+/// The page is only a landing card; the archive lives in the public bucket at
+/// `share/u/<user>/p/<project>/projectfiles.zip`, with no token, which is why
+/// the phone app can fetch it too.
+fn share_package_url(link: &str) -> Option<String> {
+    let path = link.split(['?', '#']).next()?;
+    let host = path.split('/').nth(2)?.to_ascii_lowercase();
+    if host != "alightcreative.com" && host != "www.alightcreative.com" {
+        return None;
+    }
+    let rest = path.split("/am/share/").nth(1)?;
+    let mut parts = rest.split('/').filter(|p| !p.is_empty());
+    let (kind, user) = (parts.next()?, parts.next()?);
+    let project = match (kind, parts.next(), parts.next()) {
+        ("u", Some("p"), Some(id)) => id,
+        _ => return None,
+    };
+    if !user
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        || !project
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    let object = format!("share%2Fu%2F{user}%2Fp%2F{project}%2Fprojectfiles.zip");
+    Some(format!(
+        "https://firebasestorage.googleapis.com/v0/b/alight-creative.appspot.com/o/{object}?alt=media"
+    ))
+}
+
 pub(crate) fn fetch_project(url: &str) -> Result<PathBuf, String> {
     let trimmed = url.trim();
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
         return Err("a link starts with http:// or https://".into());
     }
-    // A share page is a landing page for the phone app: the package sits in
-    // storage behind a token that only the app is given. Fetching it would just
-    // download the page, so say what to do instead of failing in the parser.
-    if trimmed.contains("alightcreative.com/am/share") {
-        return Err(concat!(
-            "a share page only hands the package to the app - open the link on the phone, ",
-            "use Import, then send the saved .alight here (or give a direct file link)"
-        )
-        .into());
-    }
+    // A share page is a landing page; the package itself sits in the same
+    // public bucket at a predictable name. `project` is not it - `projectfiles.zip`
+    // is - and that name needs no token.
+    let trimmed = share_package_url(trimmed).unwrap_or_else(|| trimmed.to_string());
+    let trimmed = trimmed.as_str();
     let ext = if trimmed.to_lowercase().contains(".xml") {
         "xml"
     } else {
@@ -775,6 +803,28 @@ mod tests {
             let error = fetch_project(bad).expect_err("refused");
             assert!(error.contains("http"), "{bad}: {error}");
         }
+    }
+
+    /// A share link stands for a file in a public bucket, and the name is not
+    /// `project`: probing that one returned 403 and made the importer give up.
+    #[test]
+    fn a_share_link_becomes_the_package_url() {
+        let link = "https://alightcreative.com/am/share/u/wXIAknBzFrgj4oeLcz4meMJ41Ly2/p/1hQS95KVD1-7f8c077d24e10bff";
+        assert_eq!(
+            share_package_url(link).unwrap(),
+            concat!(
+                "https://firebasestorage.googleapis.com/v0/b/alight-creative.appspot.com/o/",
+                "share%2Fu%2FwXIAknBzFrgj4oeLcz4meMJ41Ly2%2Fp%2F",
+                "1hQS95KVD1-7f8c077d24e10bff%2Fprojectfiles.zip?alt=media"
+            )
+        );
+        assert_eq!(
+            share_package_url(&format!("{link}?from=app")).unwrap(),
+            share_package_url(link).unwrap(),
+            "a query does not change the file"
+        );
+        assert!(share_package_url("https://alightcreative.com/am/share/u/../p/x").is_none());
+        assert!(share_package_url("https://example.com/am/share/u/a/p/b").is_none());
     }
 
     /// The words in a preset are what gets changed, and the change has to reach
