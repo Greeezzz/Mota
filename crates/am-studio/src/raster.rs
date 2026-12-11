@@ -977,6 +977,78 @@ fn pixel_effects(
                     angle: float("angle", 0.0),
                     mirror: float("mirror", 0.0) > 0.5,
                 },
+                EffectKind::Clouds => {
+                    let color1 = effect
+                        .prop("color1")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(0.0, 0.0, 0.0, 1.0));
+                    let color2 = effect
+                        .prop("color2")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(1.0, 1.0, 1.0, 1.0));
+                    let offset = effect
+                        .prop("offs")
+                        .map(|p| p.as_point_at(t))
+                        .unwrap_or([float("offsx", 0.0), float("offsy", 0.0)]);
+                    PixelEffect::Clouds {
+                        scale: float("scale", 1.0),
+                        intensity: float("intensity", 0.5),
+                        octaves: float("octaves", 6.0),
+                        offset,
+                        stretch: float("stretch", 0.0),
+                        color1: [color1.r, color1.g, color1.b],
+                        color2: [color2.r, color2.g, color2.b],
+                    }
+                }
+                EffectKind::Starfield => {
+                    let tint = effect
+                        .prop("userColor")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(1.0, 0.0, 0.0, 1.0));
+                    PixelEffect::Starfield {
+                        zoom: float("zoom", 0.3),
+                        speed: float("speed", 0.01),
+                        seconds: seconds as f32,
+                        dark_matter: float("darkmatter", 0.3),
+                        brightness: float("brightness", 0.0015),
+                        green: float("green", 1.0),
+                        blue: float("blue", 1.0),
+                        strength: float("strength", 1.0),
+                        tint: [tint.r, tint.g, tint.b],
+                    }
+                }
+                EffectKind::Voronoi => {
+                    let cells = effect
+                        .prop("color")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(1.0, 1.0, 1.0, 1.0));
+                    let lines = effect
+                        .prop("lineColor")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(0.0, 0.0, 1.0, 1.0));
+                    PixelEffect::Voronoi {
+                        scale: float("scale", 16.0),
+                        phase: float("phase", 0.0),
+                        line_width: float("lineWidth", 0.01),
+                        density: float("density", 1.0),
+                        seed: float("seed", 0.0),
+                        cells: [cells.r, cells.g, cells.b],
+                        lines: [lines.r, lines.g, lines.b],
+                    }
+                }
+                EffectKind::RadialRays => {
+                    let tint = effect
+                        .prop("color")
+                        .map(|p| p.as_color_at(t))
+                        .unwrap_or(Color::rgba(0.18, 0.12, 0.96, 1.0));
+                    PixelEffect::RadialRays {
+                        points: float("pointCount", 5.0),
+                        width: float("rayWidth", 0.5),
+                        angle: float("angle", 0.0),
+                        alpha: float("alpha", 1.0),
+                        tint: [tint.r, tint.g, tint.b],
+                    }
+                }
                 EffectKind::WaveWarp => PixelEffect::WaveWarp {
                     y_space: float("yspace", 20.0),
                     y_amp: float("yamp", 10.0),

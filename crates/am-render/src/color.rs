@@ -143,6 +143,17 @@ pub enum ColorKind {
     WaveWarp,
     /// `a`: intensity, scale, evolution, octaves; `b.x`: stretch.
     TurbulentDisplace,
+    /// `a`: scale, intensity, octaves, offset x; `b`: offset y, stretch.
+    /// `color.rgb` and `c.rgb` are the two ends of the gradient.
+    Clouds,
+    /// `a`: zoom, speed, seconds, darkMatter; `b`: brightness, green, blue,
+    /// strength; `color.rgb`: the star tint.
+    Starfield,
+    /// `a`: scale, phase, line width, density; `b.x`: seed; `color.rgb` cells,
+    /// `c.rgb` lines.
+    Voronoi,
+    /// `a`: point count, ray width, angle degrees, alpha; `color.rgb`: ray.
+    RadialRays,
     /// `a.x`: fill 0..1. `lift`, which copies the backdrop into the layer —
     /// weighted by the layer's own coverage — so a full-canvas rect with
     /// `fill=0` is a pass-through of everything beneath it, and the effects
@@ -210,6 +221,10 @@ impl ColorKind {
             ColorKind::Mosaic => 54,
             ColorKind::WaveWarp => 55,
             ColorKind::TurbulentDisplace => 56,
+            ColorKind::Clouds => 57,
+            ColorKind::Starfield => 58,
+            ColorKind::Voronoi => 59,
+            ColorKind::RadialRays => 60,
         }
     }
 }
@@ -258,6 +273,10 @@ pub struct ColorParams {
     /// rgb is a colour the effect blends in; `w` is a boolean switch, because
     /// no effect here needs more than one toggle and `a` and `b` are full.
     pub color: [f32; 4],
+    /// The second colour a procedural effect paints with. Two-colour patterns
+    /// (clouds, voronoi, dots) had been packing one of the pair into spare
+    /// numeric slots, which only worked while the numbers happened to be free.
+    pub c: [f32; 4],
     pub layer_center: [f32; 2],
     pub layer_ex: [f32; 2],
     pub layer_ey: [f32; 2],
@@ -272,6 +291,7 @@ impl Default for ColorParams {
             a: [0.0; 4],
             b: [0.0; 4],
             color: [0.0; 4],
+            c: [0.0; 4],
             layer_center: layer.center,
             layer_ex: layer.ex,
             layer_ey: layer.ey,
@@ -280,6 +300,12 @@ impl Default for ColorParams {
 }
 
 impl ColorParams {
+    /// The second colour slot, for effects that paint with two.
+    pub fn with_c(mut self, c: [f32; 4]) -> Self {
+        self.c = c;
+        self
+    }
+
     pub fn new(a: [f32; 4]) -> Self {
         Self {
             a,
@@ -322,6 +348,7 @@ struct Params {
     a: [f32; 4],
     b: [f32; 4],
     color: [f32; 4],
+    c: [f32; 4],
     layer_center: [f32; 2],
     layer_ex: [f32; 2],
     layer_ey: [f32; 2],
@@ -338,6 +365,7 @@ struct Params {
     a: vec4<f32>,
     b: vec4<f32>,
     color: vec4<f32>,
+    c: vec4<f32>,
     layer_center: vec2<f32>,
     layer_ex: vec2<f32>,
     layer_ey: vec2<f32>,
@@ -643,6 +671,91 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     let mid = textureSampleLevel(t_input, samp, v.uv, 0.0);
 
     switch u.kind {
+        case 57u: {                                                      // clouds
+            let oct = i32(clamp(u.a.z, 1.0, 8.0));
+            let p = v.uv * max(u.a.x, 1.0e-3) * 6.0
+                + vec2<f32>(u.a.w, u.b.x) * 6.0;
+            let squashed = vec2<f32>(p.x, p.y / max(1.0 + u.b.y, 0.05));
+            let n = fbm2(squashed, oct);
+            // fbm hovers around one half, so scaling it directly would paint a
+            // flat wash of the second colour. `intensity` is contrast about that
+            // midpoint, which is what the slider is for.
+            let f = clamp((n - 0.5) * max(u.a.y, 1.0e-3) * 4.0 + 0.5, 0.0, 1.0);
+            let out = mix(u.color.rgb, u.c.rgb, f);
+            return vec4<f32>(out * mid.a, mid.a);
+        }
+        case 58u: {                                                      // starfield
+            let zoom = max(u.a.x, 1.0e-3) * 24.0;
+            let drift = u.a.z * u.a.y * 12.0;
+            let p = v.uv * zoom + vec2<f32>(0.0, drift);
+            let cell = floor(p);
+            let local = p - cell;
+            // One candidate star per cell, placed by the cell's own hash, so the
+            // field is infinite and repeats nowhere.
+            let hx = rand2(cell + vec2<f32>(0.13, 0.71));
+            let hy = rand2(cell + vec2<f32>(0.37, 0.29));
+            let hb = rand2(cell + vec2<f32>(0.91, 0.53));
+            let centre = vec2<f32>(0.25 + hx * 0.5, 0.25 + hy * 0.5);
+            let d = length(local - centre);
+            // `brightness` is tiny in the catalogue (0.0015), so it is the
+            // falloff width rather than a value: widen it to get a glow.
+            let width = clamp(u.b.x * 260.0, 0.02, 0.6);
+            var star = (1.0 - smoothstep(0.0, width, d)) * (1.0 - u.a.w);
+            star = star * step(0.35, hb) * clamp(u.b.w, 0.0, 4.0);
+            let tint = u.color.rgb * vec3<f32>(1.0, u.b.y, u.b.z);
+            let out = mix(mid.rgb / max(mid.a, 1.0e-3), tint, clamp(star, 0.0, 1.0));
+            return vec4<f32>(clamp(out, vec3<f32>(0.0), vec3<f32>(1.0)) * mid.a, mid.a);
+        }
+        case 59u: {                                                      // voronoi
+            // One candidate point per cell, then the nearest one wins: this is
+            // the standard way to get cells without a distance field texture.
+            // `scale` reads as cells across the frame and `density` stretches
+            // them; `phase` slides the whole field so it can be animated.
+            let cells_across = max(u.a.x, 1.0e-3) * max(u.a.w, 0.05);
+            let p = v.uv * cells_across + vec2<f32>(u.a.y, u.a.y);
+            let base = floor(p);
+            var best = 1.0e9;
+            var second = 1.0e9;
+            for (var y = -1; y <= 1; y = y + 1) {
+                for (var x = -1; x <= 1; x = x + 1) {
+                    let at = base + vec2<f32>(f32(x), f32(y));
+                    let jitter = vec2<f32>(
+                        rand2(at + vec2<f32>(u.b.x, 0.0)),
+                        rand2(at + vec2<f32>(0.0, u.b.x + 17.0)),
+                    );
+                    let d = length(p - (at + jitter));
+                    if (d < best) {
+                        second = best;
+                        best = d;
+                    } else if (d < second) {
+                        second = d;
+                    }
+                }
+            }
+            // The gap between the nearest two distances is the cell border.
+            let gap = second - best;
+            let line = 1.0 - smoothstep(
+                u.a.z * max(u.a.w, 0.05) * 0.5,
+                u.a.z * max(u.a.w, 0.05) * 0.5 + 0.02,
+                gap,
+            );
+            let out = mix(u.color.rgb, u.c.rgb, line);
+            return vec4<f32>(out * mid.a, mid.a);
+        }
+        case 60u: {                                                      // radialrays
+            let c = v.uv - vec2<f32>(0.5, 0.5);
+            let ang = atan2(c.y, c.x) + u.a.z * 0.0174533;
+            let spokes = max(u.a.x, 1.0);
+            let f = fract(ang / 6.2831853 * spokes);
+            let w = clamp(u.a.y, 0.0, 1.0) * 0.5;
+            let edge = 0.02;
+            let m = smoothstep(0.5 - w - edge, 0.5 - w + edge, f)
+                * (1.0 - smoothstep(0.5 + w - edge, 0.5 + w + edge, f));
+            let ray = m * clamp(u.a.w, 0.0, 1.0);
+            let out = mix(mid.rgb / max(mid.a, 1.0e-3), u.color.rgb, ray);
+            return vec4<f32>(clamp(out, vec3<f32>(0.0), vec3<f32>(1.0)) * mid.a, mid.a);
+        }
+
         case 55u: {                                                      // wavewarp
             let px = 1.0 / max(u.b.yz, vec2<f32>(1.0, 1.0));
             let yoff = sin(v.uv.y * u.a.x + u.b.x) * u.a.y;
@@ -1710,6 +1823,7 @@ pub fn apply_color(
         a: params.a,
         b: params.b,
         color: params.color,
+        c: params.c,
         layer_center: params.layer_center,
         layer_ex: params.layer_ex,
         layer_ey: params.layer_ey,
@@ -2008,6 +2122,146 @@ mod tests {
             src.get(n - 3, 32),
             "a threshold above every edge turns the effect off"
         );
+    }
+
+    /// Clouds have to vary across the frame and use both ends of the gradient;
+    /// a flat fill would pass a "not black" check and be completely wrong.
+    #[test]
+    fn clouds_vary_between_their_two_colours() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [0, 0, 0, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::Clouds,
+            ColorParams::new([1.0, 1.0, 6.0, 0.0])
+                .with_b([0.0, 0.0, 0.0, 0.0])
+                .with_color([0.0, 0.0, 0.0, 0.0])
+                .with_c([1.0, 1.0, 1.0, 0.0]),
+            None,
+        ));
+
+        let mut low = 0;
+        let mut high = 0;
+        for y in 0..n {
+            for x in 0..n {
+                let v = out.get(x, y)[0];
+                if v < 40 {
+                    low += 1;
+                } else if v > 200 {
+                    high += 1;
+                }
+            }
+        }
+        assert!(low > 20, "some pixels stay dark, got {low}");
+        assert!(high > 20, "some light up, got {high}");
+    }
+
+    /// The star field is a field: some pixels burn bright, most stay dark, and
+    /// the pattern moves with time.
+    #[test]
+    fn starfield_has_stars_and_they_move() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [0, 0, 0, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |seconds: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::Starfield,
+                ColorParams::new([0.3, 0.01, seconds, 0.3])
+                    .with_b([0.02, 1.0, 1.0, 1.0])
+                    .with_color([1.0, 1.0, 1.0, 0.0]),
+                None,
+            ))
+        };
+        let frame = at(0.0);
+        let bright = (0..n)
+            .flat_map(|y| (0..n).map(move |x| (x, y)))
+            .filter(|&(x, y)| frame.get(x, y)[0] > 60)
+            .count();
+        assert!(bright > 3, "there have to be stars, got {bright}");
+
+        let later = at(2.0);
+        let moved = (0..n)
+            .flat_map(|y| (0..n).map(move |x| (x, y)))
+            .any(|(x, y)| later.get(x, y) != frame.get(x, y));
+        assert!(moved, "the field has to drift with time");
+    }
+
+    /// Voronoi cells need their borders: a cell fill with no lines is just a
+    /// plain colour, and the effect exists for those lines.
+    #[test]
+    fn voronoi_draws_borders_between_cells() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [0, 0, 0, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::Voronoi,
+            ColorParams::new([4.0, 0.0, 0.02, 1.0])
+                .with_b([0.0, 0.0, 0.0, 0.0])
+                .with_color([1.0, 1.0, 1.0, 0.0])
+                .with_c([0.0, 0.0, 1.0, 0.0]),
+            None,
+        ));
+
+        let lines = (0..n)
+            .flat_map(|y| (0..n).map(move |x| (x, y)))
+            .filter(|&(x, y)| out.get(x, y)[2] > 200)
+            .count();
+        assert!(lines > 50, "there have to be borders, got {lines}");
+    }
+
+    /// Rays come from the centre; with no alpha they must not paint at all.
+    #[test]
+    fn radial_rays_paint_spokes_only_when_asked() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                src.set(x, y, [128, 128, 128, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |alpha: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::RadialRays,
+                ColorParams::new([6.0, 0.5, 0.0, alpha])
+                    .with_color([1.0, 0.0, 0.0, 0.0])
+                    .with_layer(LayerBox::default()),
+                None,
+            ))
+        };
+        assert_eq!(at(0.0).get(40, 32), src.get(40, 32), "no alpha, no rays");
+        let lit = (0..n)
+            .flat_map(|y| (0..n).map(move |x| (x, y)))
+            .filter(|&(x, y)| at(1.0).get(x, y)[0] > 200)
+            .count();
+        assert!(lit > 50, "some spokes are inked, got {lit}");
     }
 
     /// A wave warp has to displace the picture; a zero amplitude must not.

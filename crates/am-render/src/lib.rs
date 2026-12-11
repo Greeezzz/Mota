@@ -203,6 +203,14 @@ pub enum EffectKind {
     WaveWarp,
     /// `turbulentdisplace`: noise pushes each pixel about.
     TurbulentDisplace,
+    /// `clouds`: fbm between two colours.
+    Clouds,
+    /// `starfield`: a procedural field of stars.
+    Starfield,
+    /// `voronoi`: a cell field with drawn borders.
+    Voronoi,
+    /// `radialrays`: spokes from the centre.
+    RadialRays,
     /// Recognised id, but no renderer yet. The layer is drawn unaltered so the
     /// preview stays usable instead of showing nothing.
     Unsupported,
@@ -302,6 +310,16 @@ pub fn classify(effect_id: &str) -> EffectKind {
         "com.alightcreative.effects.turbulentdisplace"
         | "com.alightcreative.effects.turbulentdisplace2"
         | "com.alightcreative.effects.turbulentdisplace3" => EffectKind::TurbulentDisplace,
+        "com.alightcreative.effects.clouds"
+        | "com.alightcreative.effects.clouds2"
+        | "com.alightcreative.effects.clouds3" => EffectKind::Clouds,
+        "com.alightcreative.effects.starfield"
+        | "com.alightcreative.effects.starfield2"
+        | "com.alightcreative.effects.starfield3" => EffectKind::Starfield,
+        "com.alightcreative.effects.voronoi" | "com.alightcreative.effects.voronoi2" => {
+            EffectKind::Voronoi
+        }
+        "com.alightcreative.effects.radialrays" => EffectKind::RadialRays,
         // The box-blur family ships three variants of the same box kernel. They
         // are mapped onto the gaussian already here: a box blur and a gaussian
         // of the same radius differ in the corners of the kernel, not in what
@@ -600,6 +618,48 @@ pub enum PixelEffect {
         x_amp: f32,
         phase: f32,
         pixels: [f32; 2],
+    },
+    /// `a`: scale, intensity, octaves, offset x; `b`: offset y, stretch;
+    /// `color.rgb` and `c.rgb` are the gradient's two ends.
+    Clouds {
+        scale: f32,
+        intensity: f32,
+        octaves: f32,
+        offset: [f32; 2],
+        stretch: f32,
+        color1: [f32; 3],
+        color2: [f32; 3],
+    },
+    /// `a`: zoom, speed, seconds, darkMatter; `b`: brightness, green, blue,
+    /// strength; `tint`: the star colour.
+    Starfield {
+        zoom: f32,
+        speed: f32,
+        seconds: f32,
+        dark_matter: f32,
+        brightness: f32,
+        green: f32,
+        blue: f32,
+        strength: f32,
+        tint: [f32; 3],
+    },
+    /// `a`: scale, phase, line width, density; `seed`; `cells`, `lines`.
+    Voronoi {
+        scale: f32,
+        phase: f32,
+        line_width: f32,
+        density: f32,
+        seed: f32,
+        cells: [f32; 3],
+        lines: [f32; 3],
+    },
+    /// `a`: point count, ray width, angle degrees, alpha.
+    RadialRays {
+        points: f32,
+        width: f32,
+        angle: f32,
+        alpha: f32,
+        tint: [f32; 3],
     },
     /// `a`: intensity, scale, evolution (seconds), octaves; `b.x`: stretch.
     TurbulentDisplace {
@@ -1009,6 +1069,76 @@ pub fn apply_one(
             ColorParams::new([cell, strength, angle, phase])
                 .with_b([paper[0], paper[1], paper[2], 0.0])
                 .with_color([ink[0], ink[1], ink[2], 0.0])
+                .with_layer(layer),
+            comp,
+        ),
+        PixelEffect::Clouds {
+            scale,
+            intensity,
+            octaves,
+            offset,
+            stretch,
+            color1,
+            color2,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Clouds,
+            ColorParams::new([scale, intensity, octaves, offset[0]])
+                .with_b([offset[1], stretch, 0.0, 0.0])
+                .with_color([color1[0], color1[1], color1[2], 0.0])
+                .with_c([color2[0], color2[1], color2[2], 0.0]),
+            comp,
+        ),
+        PixelEffect::Starfield {
+            zoom,
+            speed,
+            seconds,
+            dark_matter,
+            brightness,
+            green,
+            blue,
+            strength,
+            tint,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Starfield,
+            ColorParams::new([zoom, speed, seconds, dark_matter])
+                .with_b([brightness, green, blue, strength])
+                .with_color([tint[0], tint[1], tint[2], 0.0]),
+            comp,
+        ),
+        PixelEffect::Voronoi {
+            scale,
+            phase,
+            line_width,
+            density,
+            seed,
+            cells,
+            lines,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Voronoi,
+            ColorParams::new([scale, phase, line_width, density])
+                .with_b([seed, 0.0, 0.0, 0.0])
+                .with_color([cells[0], cells[1], cells[2], 0.0])
+                .with_c([lines[0], lines[1], lines[2], 0.0]),
+            comp,
+        ),
+        PixelEffect::RadialRays {
+            points,
+            width,
+            angle,
+            alpha,
+            tint,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::RadialRays,
+            ColorParams::new([points, width, angle, alpha])
+                .with_color([tint[0], tint[1], tint[2], 0.0])
                 .with_layer(layer),
             comp,
         ),
