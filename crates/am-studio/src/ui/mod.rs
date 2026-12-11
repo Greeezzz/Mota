@@ -532,6 +532,7 @@ fn inspector(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
             &format!("{:.1} / {:.1}", xf.anchor[0], xf.anchor[1]),
         ))
         .child(prop_row("Opacity", &format!("{:.0}%", xf.opacity * 100.0)))
+        .child(text_section(player, layer, cx))
         .child(
             if matches!(layer.fill, am_core::scene::Fill::Media { .. }) {
                 let id = layer.id;
@@ -840,4 +841,110 @@ fn import_sheet(
                     div()
                 }),
         )
+}
+
+/// The content of a text layer, editable in place.
+///
+/// Every keystroke is written straight into the scene, so the canvas changes
+/// while typing rather than after a commit — that is the difference between
+/// editing a preset and looking at one.
+fn text_section(
+    player: &Player,
+    layer: &Layer,
+    cx: &mut Context<Player>,
+) -> gpui::Stateful<gpui::Div> {
+    let am_core::scene::LayerKind::Text(text) = &layer.kind else {
+        return div().id("text-none");
+    };
+    let content = text.content.clone();
+    let id = layer.id;
+    let size = text.size.sample(0.0);
+
+    div()
+        .id("text-section")
+        .flex()
+        .flex_col()
+        .child(section("TEXT"))
+        .child(
+            div()
+                .id("text-field")
+                .mx_3()
+                .my_2()
+                .min_h(px(30.0))
+                .px_2()
+                .py_1()
+                .flex()
+                .items_center()
+                .bg(t::bg())
+                .border_1()
+                .border_color(t::border())
+                .text_color(t::text())
+                .track_focus(&player.text_focus)
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.text_focus.focus(window);
+                        cx.notify();
+                    }),
+                )
+                .on_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, _, cx| {
+                    let mut value = current_text(this, id).unwrap_or_default();
+                    let ks = &ev.keystroke;
+                    match ks.key.as_str() {
+                        "backspace" => {
+                            value.pop();
+                        }
+                        "enter" => value.push('\n'),
+                        "escape" => {
+                            cx.notify();
+                            return;
+                        }
+                        _ => {
+                            if ks.modifiers.control || ks.modifiers.alt {
+                                return;
+                            }
+                            let typed = match ks.key_char.as_deref() {
+                                Some(c) if !c.is_empty() => Some(c.to_string()),
+                                _ if ks.key == "space" => Some(" ".to_string()),
+                                _ if ks.key.len() == 1 => Some(ks.key.clone()),
+                                _ => None,
+                            };
+                            if let Some(ch) = typed {
+                                if !ch.chars().any(char::is_control) {
+                                    value.push_str(&ch);
+                                } else {
+                                    return;
+                                }
+                            } else {
+                                return;
+                            }
+                        }
+                    }
+                    this.set_layer_text(id, &value);
+                    cx.notify();
+                }))
+                .child(if content.is_empty() {
+                    div()
+                        .text_xs()
+                        .text_color(t::faint())
+                        .child("empty - click and type")
+                } else {
+                    div().text_xs().child(content.replace('\n', " "))
+                }),
+        )
+        .child(prop_row("Font", text.font.as_deref().unwrap_or("preset")))
+        .child(prop_row("Size", &format!("{size:.1}")))
+        .child(prop_row("Align", &format!("{:?}", text.align)))
+}
+
+fn current_text(player: &Player, id: u32) -> Option<String> {
+    let scene = &player.loaded.as_ref()?.scene;
+    scene
+        .all_layers()
+        .into_iter()
+        .find(|layer| layer.id == id)
+        .and_then(|layer| match &layer.kind {
+            am_core::scene::LayerKind::Text(text) => Some(text.content.clone()),
+            _ => None,
+        })
 }

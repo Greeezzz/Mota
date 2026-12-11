@@ -109,6 +109,8 @@ struct Player {
     pub(crate) url_text: String,
     pub(crate) url_error: Option<String>,
     url_focus: gpui::FocusHandle,
+    /// The inspector's text field, for the content of a text layer.
+    text_focus: gpui::FocusHandle,
     /// One line of feedback after an import or a relink.
     pub(crate) notice: Option<String>,
 }
@@ -155,7 +157,49 @@ pub(crate) fn fetch_project(url: &str) -> Result<PathBuf, String> {
     if size == 0 {
         return Err("the link returned an empty file".into());
     }
+    // A share page answers 200 with HTML. Handing that to the package reader
+    // produces "invalid zip" and tells the user nothing, so look at the bytes:
+    // a package is a zip (PK), a preset is XML.
+    let head = std::fs::read(&out).unwrap_or_default();
+    let head = &head[..head.len().min(512)];
+    let looks_xml = head.starts_with(b"<?xml") || head.starts_with(b"<scene") || {
+        let text = String::from_utf8_lossy(head).to_lowercase();
+        text.contains("<scene")
+    };
+    let looks_zip = head.starts_with(b"PK");
+    if !looks_xml && !looks_zip {
+        let text = String::from_utf8_lossy(head).to_lowercase();
+        if text.contains("<!doctype html") || text.contains("<html") {
+            return Err(
+                "that is a share page, not a project file - press Import in the Alight Motion app \
+                 on the phone to save the .alight, or share a direct file link"
+                    .into(),
+            );
+        }
+        return Err("the link did not return a project or a preset".into());
+    }
     Ok(out)
+}
+
+/// Rewrites the content of one text layer, wherever it sits in the tree.
+///
+/// A preset's words are the thing people change; this is the only mutation the
+/// editor performs on a scene, and it is kept separate from the window so it can
+/// be tested without one.
+pub(crate) fn set_text(layers: &mut [am_core::scene::Layer], id: u32, value: &str) -> bool {
+    for layer in layers.iter_mut() {
+        if layer.id == id {
+            if let am_core::scene::LayerKind::Text(text) = &mut layer.kind {
+                text.content = value.to_string();
+                return true;
+            }
+            return false;
+        }
+        if set_text(&mut layer.children, id, value) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The media URI a layer draws with, if it draws a picture at all.
@@ -215,6 +259,7 @@ impl Player {
             url_text: String::new(),
             url_error: None,
             url_focus: cx.focus_handle(),
+            text_focus: cx.focus_handle(),
             notice: None,
         };
         player.start_polling(cx);
@@ -304,22 +349,34 @@ impl Player {
             return;
         };
         let source = loaded.source.clone();
-        let out = source.with_extension("mp4");
-        let options = export::Options {
-            out: out.to_string_lossy().to_string(),
-            fps: None,
-            long_side: None,
-            from_ms: None,
-            to_ms: None,
-        };
+        let suggested = source
+            .file_stem()
+            .map(|stem| format!("{}.mp4", stem.to_string_lossy()))
+            .unwrap_or_else(|| "export.mp4".to_string());
         let job = self.job.clone();
-        self.notice = Some(format!(
-            "exporting to {}...",
-            out.file_name().unwrap_or_default().to_string_lossy()
-        ));
+        self.notice = Some("choosing where to save...".into());
         std::thread::spawn(move || {
+            // A save dialog on the UI thread freezes the window while Explorer
+            // is open, so it runs here with the rest of the work.
+            let Some(out) = rfd::FileDialog::new()
+                .set_file_name(&suggested)
+                .add_filter("video", &["mp4"])
+                .save_file()
+            else {
+                if let Ok(mut slot) = job.lock() {
+                    *slot = Some(Err("export cancelled".into()));
+                }
+                return;
+            };
+            let options = export::Options {
+                out: out.to_string_lossy().to_string(),
+                fps: None,
+                long_side: None,
+                from_ms: None,
+                to_ms: None,
+            };
             let outcome = export_to(&source, &options)
-                .map(|frames| Work::Exported(frames, out))
+                .map(|frames| Work::Exported(frames, out.clone()))
                 .map_err(|error| format!("export failed: {error}"));
             if let Ok(mut slot) = job.lock() {
                 *slot = Some(outcome);
@@ -354,6 +411,18 @@ impl Player {
                 *slot = Some(Ok(Work::Relink(layer_id, path)));
             }
         });
+    }
+
+    /// Rewrites a text layer's content and redraws on the next frame.
+    ///
+    /// Editing the preset is the point of the editor: a template's words are
+    /// what people change, and every keystroke has to land in the scene, not in
+    /// a copy of it.
+    pub(crate) fn set_layer_text(&mut self, layer_id: u32, value: &str) -> bool {
+        let Some(loaded) = self.loaded.as_mut() else {
+            return false;
+        };
+        set_text(&mut loaded.scene.layers, layer_id, value)
     }
 
     fn relink(&mut self, layer_id: u32, path: &std::path::Path) {
@@ -696,6 +765,33 @@ mod tests {
             let error = fetch_project(bad).expect_err("refused");
             assert!(error.contains("http"), "{bad}: {error}");
         }
+    }
+
+    /// The words in a preset are what gets changed, and the change has to reach
+    /// the renderer, not a copy of the scene.
+    #[test]
+    fn a_text_layer_takes_new_words() {
+        let xml = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../testdata/synthetic-preset.xml"
+        ))
+        .expect("fixture is in the repo");
+        let mut scene = parse_scene(&xml).expect("parses");
+        let ink =
+            |frame: &am_render::Frame| frame.data.chunks_exact(4).map(|p| p[0] as u64).sum::<u64>();
+        let before = ink(&crate::raster::render_with(&scene, 2000.0, None, None));
+
+        assert!(
+            set_text(&mut scene.layers, 4, "EDIT CHECK"),
+            "the layer is there"
+        );
+        let after = ink(&crate::raster::render_with(&scene, 2000.0, None, None));
+        assert_ne!(before, after, "the frame changed with the words");
+
+        assert!(
+            !set_text(&mut scene.layers, 999, "nope"),
+            "a missing layer is not silently created"
+        );
     }
 
     const HASH: &str = "AAAABBBBCCCCDDDDEEEEFFFF00001111";
