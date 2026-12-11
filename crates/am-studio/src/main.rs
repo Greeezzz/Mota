@@ -135,6 +135,16 @@ pub(crate) fn fetch_project(url: &str) -> Result<PathBuf, String> {
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
         return Err("a link starts with http:// or https://".into());
     }
+    // A share page is a landing page for the phone app: the package sits in
+    // storage behind a token that only the app is given. Fetching it would just
+    // download the page, so say what to do instead of failing in the parser.
+    if trimmed.contains("alightcreative.com/am/share") {
+        return Err(concat!(
+            "a share page only hands the package to the app - open the link on the phone, ",
+            "use Import, then send the saved .alight here (or give a direct file link)"
+        )
+        .into());
+    }
     let ext = if trimmed.to_lowercase().contains(".xml") {
         "xml"
     } else {
