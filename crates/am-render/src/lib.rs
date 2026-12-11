@@ -216,6 +216,14 @@ pub enum EffectKind {
     TextSpacing,
     /// `textprogress`: reveals the string from its start.
     TextProgress,
+    /// `flip`: turns the picture about an axis.
+    Flip,
+    /// `squeeze`: pulls the picture about a point, harder than a pinch.
+    Squeeze,
+    /// `stretch`: scales the picture along one direction.
+    Stretch,
+    /// `polar`: wraps the picture into a disc.
+    Polar,
     /// Recognised id, but no renderer yet. The layer is drawn unaltered so the
     /// preview stays usable instead of showing nothing.
     Unsupported,
@@ -327,6 +335,14 @@ pub fn classify(effect_id: &str) -> EffectKind {
         "com.alightcreative.effects.radialrays" => EffectKind::RadialRays,
         "com.alightcreative.effects.textspacing" => EffectKind::TextSpacing,
         "com.alightcreative.effects.textprogress" => EffectKind::TextProgress,
+        "com.alightcreative.effects.flip"
+        | "com.alightcreative.effects.flip2"
+        | "com.alightcreative.effects.flip3" => EffectKind::Flip,
+        "com.alightcreative.effects.squeeze" => EffectKind::Squeeze,
+        "com.alightcreative.effects.stretch"
+        | "com.alightcreative.effects.stretch2"
+        | "com.alightcreative.effects.stretchsegment" => EffectKind::Stretch,
+        "com.alightcreative.effects.polar" => EffectKind::Polar,
         // The box-blur family ships three variants of the same box kernel. They
         // are mapped onto the gaussian already here: a box blur and a gaussian
         // of the same radius differ in the corners of the kernel, not in what
@@ -667,6 +683,29 @@ pub enum PixelEffect {
         angle: f32,
         alpha: f32,
         tint: [f32; 3],
+    },
+    /// `a`: angle degrees, axis (0 vertical, 1 horizontal), crop, 0.
+    Flip {
+        angle: f32,
+        axis: f32,
+    },
+    /// `a`: strength, radius, centre x, centre y.
+    Squeeze {
+        strength: f32,
+        radius: f32,
+        center: [f32; 2],
+    },
+    /// `a`: scale, angle degrees, 0, 0.
+    Stretch {
+        scale: f32,
+        angle: f32,
+    },
+    /// `a`: angle degrees, scale, repeat, 0; `b`: centre x, centre y.
+    Polar {
+        angle: f32,
+        scale: f32,
+        repeat: f32,
+        center: [f32; 2],
     },
     /// `a`: intensity, scale, evolution (seconds), octaves; `b.x`: stretch.
     TurbulentDisplace {
@@ -1076,6 +1115,45 @@ pub fn apply_one(
             ColorParams::new([cell, strength, angle, phase])
                 .with_b([paper[0], paper[1], paper[2], 0.0])
                 .with_color([ink[0], ink[1], ink[2], 0.0])
+                .with_layer(layer),
+            comp,
+        ),
+        PixelEffect::Flip { angle, axis } => apply_color(
+            gpu,
+            input,
+            ColorKind::Flip,
+            ColorParams::new([angle, axis, 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::Squeeze {
+            strength,
+            radius,
+            center,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Squeeze,
+            ColorParams::new([strength, radius, center[0], center[1]]).with_layer(layer),
+            comp,
+        ),
+        PixelEffect::Stretch { scale, angle } => apply_color(
+            gpu,
+            input,
+            ColorKind::Stretch,
+            ColorParams::new([scale, angle, 0.0, 0.0]).with_layer(layer),
+            comp,
+        ),
+        PixelEffect::Polar {
+            angle,
+            scale,
+            repeat,
+            center,
+        } => apply_color(
+            gpu,
+            input,
+            ColorKind::Polar,
+            ColorParams::new([angle, scale, repeat, 0.0])
+                .with_b([center[0], center[1], 0.0, 0.0])
                 .with_layer(layer),
             comp,
         ),

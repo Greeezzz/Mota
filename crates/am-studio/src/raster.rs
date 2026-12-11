@@ -1037,6 +1037,34 @@ fn pixel_effects(
                     mirror: float("mirror", 0.0) > 0.5,
                 },
                 EffectKind::TextSpacing | EffectKind::TextProgress => return None,
+                EffectKind::Flip => PixelEffect::Flip {
+                    angle: float("angle", 0.0),
+                    axis: float("axis", 0.0),
+                },
+                EffectKind::Squeeze => {
+                    let c = effect
+                        .prop("centerPoint")
+                        .map(|p| p.as_point_at(t))
+                        .unwrap_or([0.5, 0.5]);
+                    PixelEffect::Squeeze {
+                        strength: float("strength", 0.0),
+                        radius: float("radius", 0.3),
+                        center: c,
+                    }
+                }
+                EffectKind::Stretch => PixelEffect::Stretch {
+                    scale: float("scale", 1.0),
+                    angle: float("angle", 0.0),
+                },
+                EffectKind::Polar => PixelEffect::Polar {
+                    angle: float("angle", 0.0),
+                    scale: float("scale", 1.0),
+                    repeat: float("repeat", 1.0),
+                    center: effect
+                        .prop("position")
+                        .map(|p| p.as_point_at(t))
+                        .unwrap_or([0.5, 0.5]),
+                },
                 EffectKind::Clouds => {
                     let color1 = effect
                         .prop("color1")

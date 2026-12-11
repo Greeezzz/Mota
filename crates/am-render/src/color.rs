@@ -154,6 +154,14 @@ pub enum ColorKind {
     Voronoi,
     /// `a`: point count, ray width, angle degrees, alpha; `color.rgb`: ray.
     RadialRays,
+    /// `a`: angle degrees, axis (0 vertical, 1 horizontal).
+    Flip,
+    /// `a`: strength, radius, centre x, centre y.
+    Squeeze,
+    /// `a`: scale, angle degrees.
+    Stretch,
+    /// `a`: angle degrees, scale, repeat; `b.xy`: centre.
+    Polar,
     /// `a.x`: fill 0..1. `lift`, which copies the backdrop into the layer —
     /// weighted by the layer's own coverage — so a full-canvas rect with
     /// `fill=0` is a pass-through of everything beneath it, and the effects
@@ -225,6 +233,10 @@ impl ColorKind {
             ColorKind::Starfield => 58,
             ColorKind::Voronoi => 59,
             ColorKind::RadialRays => 60,
+            ColorKind::Flip => 61,
+            ColorKind::Squeeze => 62,
+            ColorKind::Stretch => 63,
+            ColorKind::Polar => 64,
         }
     }
 }
@@ -671,6 +683,65 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     let mid = textureSampleLevel(t_input, samp, v.uv, 0.0);
 
     switch u.kind {
+        case 61u: {                                                      // flip
+            // An orthographic turn: dividing by the cosine compresses the axis
+            // and, past ninety degrees, mirrors it. There is no depth to
+            // project, which is exactly what `zdist = 0` looks like.
+            let ang = u.a.x * 0.0174533;
+            let c = cos(ang);
+            let safe = select(c, select(0.02, -0.02, c < 0.0), abs(c) < 0.02);
+            let d = v.uv - vec2<f32>(0.5, 0.5);
+            var q = d;
+            if (u.a.y < 0.5) {
+                q.x = d.x / safe;
+            } else {
+                q.y = d.y / safe;
+            }
+            let uv = clamp(vec2<f32>(0.5, 0.5) + q, vec2<f32>(0.0), vec2<f32>(1.0));
+            return textureSampleLevel(t_input, samp, uv, 0.0);
+        }
+        case 62u: {                                                      // squeeze
+            let c = vec2<f32>(u.a.z, u.a.w);
+            let d = v.uv - c;
+            let len = length(d);
+            let r = max(u.a.y, 1.0e-3);
+            let t = clamp(len / r, 0.0, 1.0);
+            // Positive strength pulls the picture in, negative pushes it out:
+            // the same curve as the pinch, applied to a circle of its own.
+            // `t^strength` is one at the rim and one everywhere at strength 0,
+            // so zero is exactly the identity — the same trap the pinch had.
+            let f = pow(max(t, 1.0e-4), u.a.x);
+            let uv = select(c + d * f, v.uv, len > r);
+            return textureSampleLevel(t_input, samp, uv, 0.0);
+        }
+        case 63u: {                                                      // stretch
+            let ang = u.a.y * 0.0174533;
+            let cs = cos(ang);
+            let sn = sin(ang);
+            let d = v.uv - vec2<f32>(0.5, 0.5);
+            let along = d.x * cs + d.y * sn;
+            let across = -d.x * sn + d.y * cs;
+            let k = max(abs(u.a.x), 1.0e-3);
+            let q = vec2<f32>(along / k, across);
+            let uv = vec2<f32>(0.5, 0.5)
+                + vec2<f32>(q.x * cs - q.y * sn, q.x * sn + q.y * cs);
+            return textureSampleLevel(t_input, samp, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+        }
+        case 64u: {                                                      // polar
+            let c = vec2<f32>(u.b.x, u.b.y);
+            let d = v.uv - c;
+            let r = max(length(d), 1.0e-4);
+            let a = atan2(d.y, d.x) / 6.2831853 + 0.5 + u.a.x * 0.0174533;
+            // The classic polar map: angle becomes u, radius becomes v. `scale`
+            // is how many radii fit across the layer, `repeat` how many copies
+            // of the disc wrap around it.
+            let uv = vec2<f32>(
+                fract(a * max(u.a.z, 1.0)),
+                clamp(r * max(u.a.y, 1.0e-3) * 2.0, 0.0, 1.0),
+            );
+            return textureSampleLevel(t_input, samp, uv, 0.0);
+        }
+
         case 57u: {                                                      // clouds
             let oct = i32(clamp(u.a.z, 1.0, 8.0));
             let p = v.uv * max(u.a.x, 1.0e-3) * 6.0
@@ -2122,6 +2193,140 @@ mod tests {
             src.get(n - 3, 32),
             "a threshold above every edge turns the effect off"
         );
+    }
+
+    /// A flip at zero degrees is the identity; at 180 it mirrors; at 90 it
+    /// collapses to the centre line rather than dividing by zero.
+    #[test]
+    fn flip_turns_about_its_axis() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = if x < n / 2 { 20 } else { 230 };
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |angle: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::Flip,
+                ColorParams::new([angle, 0.0, 0.0, 0.0]),
+                None,
+            ))
+        };
+        assert_eq!(at(0.0).get(20, 32), src.get(20, 32), "zero is the identity");
+        let mirrored = at(180.0);
+        assert!(
+            mirrored.get(20, 32)[0] > 200,
+            "a half turn swaps the halves, got {:?}",
+            mirrored.get(20, 32)
+        );
+        // Nothing should be NaN at the fold: a divide by a cosine that reaches
+        // zero is the obvious way to break this.
+        let folded = at(90.0);
+        assert!(folded.get(32, 32)[3] > 0, "the fold still paints something");
+    }
+
+    /// Squeeze pulls towards its centre with a positive strength and pushes out
+    /// with a negative one; zero is the identity.
+    #[test]
+    fn squeeze_moves_the_picture_both_ways() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = (x * 4) as u8;
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |strength: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::Squeeze,
+                ColorParams::new([strength, 0.3, 0.5, 0.5]).with_layer(LayerBox::default()),
+                None,
+            ))
+            .get(24, 32)[0]
+        };
+        assert_eq!(at(0.0), src.get(24, 32)[0], "zero is the identity");
+        assert!(
+            at(1.0) > src.get(24, 32)[0],
+            "a pull brings the far side in"
+        );
+        assert!(at(-1.0) < src.get(24, 32)[0], "a push brings it out");
+    }
+
+    /// Stretching by two along the horizontal has to sample half as wide.
+    #[test]
+    fn stretch_scales_along_its_angle() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = (x * 4) as u8;
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |scale: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::Stretch,
+                ColorParams::new([scale, 0.0, 0.0, 0.0]).with_layer(LayerBox::default()),
+                None,
+            ))
+            .get(40, 32)[0]
+        };
+        assert_eq!(
+            at(1.0),
+            src.get(40, 32)[0],
+            "a scale of one is the identity"
+        );
+        assert!(
+            at(2.0) < src.get(40, 32)[0],
+            "stretching by two halves the sample"
+        );
+    }
+
+    /// Polar sends radius to v: the middle of the layer has to take the top of
+    /// the source and the rim the bottom of it.
+    #[test]
+    fn polar_maps_radius_to_its_vertical_axis() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                // The top eighth is bright, the rest is dark, and nothing else
+                // varies: only a radial mapping can produce both at once.
+                let v = if y < n / 8 { 240 } else { 20 };
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let out = gpu.read(&apply_color(
+            gpu,
+            &input,
+            ColorKind::Polar,
+            ColorParams::new([0.0, 1.0, 1.0, 0.0])
+                .with_b([0.5, 0.5, 0.0, 0.0])
+                .with_layer(LayerBox::default()),
+            None,
+        ));
+
+        let middle = out.get(32, 32)[0];
+        let rim = out.get(60, 32)[0];
+        assert!(middle > 180, "the centre takes the top row, got {middle}");
+        assert!(rim < 80, "the rim takes the far rows, got {rim}");
     }
 
     /// Clouds have to vary across the frame and use both ends of the gradient;
