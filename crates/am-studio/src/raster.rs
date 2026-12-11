@@ -84,6 +84,7 @@ pub fn render_sized(
         media,
         Mat::IDENTITY,
         1.0,
+        None,
     );
 
     unpremultiply(&mut canvas);
@@ -118,6 +119,7 @@ fn draw_layers(
     media: Option<&MediaStore>,
     parent: Mat,
     parent_opacity: f32,
+    parts: Option<Parts>,
 ) {
     for (index, layer) in layers.iter().enumerate() {
         // `t` is a fraction of the layer's window, which is what keyframes are
@@ -141,6 +143,10 @@ fn draw_layers(
             .cloned()
             .collect();
         am_core::apply_transform_effects(&transform_effects, &mut xf, &env, t);
+        // A group's parts effects reach its children, not the group.
+        if let Some(parts) = &parts {
+            apply_parts(parts, index, layers.len(), &mut xf);
+        }
         // The path effects are the same kind of thing, but they need the
         // layer's own geometry, which the scripts do not get handed.
         move_along_path(layer, &mut xf, t);
@@ -244,6 +250,7 @@ fn draw_layers(
                             media,
                             parent,
                             parent_opacity,
+                            parts,
                         );
                         let mut own = Frame::new(ctx.canvas_w, ctx.canvas_h);
                         draw_one(
@@ -282,6 +289,12 @@ fn draw_layers(
         // Children are drawn even when the group has no shape of its own.
         if !layer.children.is_empty() {
             let opacity = parent_opacity * xf.opacity;
+            // The children inherit this layer's parts effects, computed on the
+            // parent's clock: the stagger is a property of the group, not of
+            // each child's own window.
+            let child_parts = Parts::of(layer, t, seconds as f32);
+            let child_parts =
+                (child_parts.shake.is_some() || child_parts.grow.is_some()).then_some(child_parts);
             draw_layers(
                 canvas,
                 &layer.children,
@@ -292,6 +305,7 @@ fn draw_layers(
                 media,
                 matrix,
                 opacity,
+                child_parts,
             );
         }
 
@@ -434,6 +448,84 @@ impl Default for TextStyle {
             chars: None,
         }
     }
+}
+
+/// What a group's own effects ask of the children it draws.
+///
+/// These are not pixel effects and they are not the layer's own transform
+/// either: they act once per child, which is what makes a stack of shapes
+/// scatter or grow one after another rather than all together.
+#[derive(Clone, Copy, Debug, Default)]
+struct Parts {
+    /// `shakeparts`: how far a child is thrown, and how fast the pattern moves.
+    shake: Option<(f32, f32)>,
+    /// `growparts`: how far along the growth is, and how much the children are
+    /// staggered by their depth.
+    grow: Option<(f32, f32)>,
+    /// The group's own clock, so the shake moves with the parent rather than
+    /// with each child's own window.
+    seconds: f32,
+}
+
+impl Parts {
+    fn of(layer: &Layer, t: f32, seconds: f32) -> Self {
+        let mut parts = Self {
+            seconds,
+            ..Default::default()
+        };
+        for effect in &layer.effects {
+            match effect.id.as_str() {
+                "com.alightcreative.effect.shakeparts" => {
+                    parts.shake = Some((
+                        effect.float_at("magnitude", t).unwrap_or(10.0),
+                        effect.float_at("evolution", t).unwrap_or(0.0),
+                    ));
+                }
+                "com.alightcreative.effect.growparts" => {
+                    parts.grow = Some((
+                        effect.float_at("progress", t).unwrap_or(0.0),
+                        effect.float_at("depth", t).unwrap_or(1.0),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        parts
+    }
+}
+
+/// Applies the parts effects to one child, by its index among its siblings.
+///
+/// The index is the seed: two children of the same group must not shake
+/// together, and a child must shake the same way on every frame it is at the
+/// same place in the stack.
+fn apply_parts(parts: &Parts, index: usize, count: usize, xf: &mut am_core::TransformSample) {
+    if let Some((magnitude, evolution)) = parts.shake {
+        let seed = index as f32 * 37.0 + evolution;
+        let when = parts.seconds as f64;
+        let nx = am_core::easing::simplex_noise(seed, when) as f32;
+        let ny = am_core::easing::simplex_noise(seed + 100.0, when) as f32;
+        xf.location[0] += nx * magnitude;
+        xf.location[1] += ny * magnitude;
+    }
+    if let Some((progress, depth)) = parts.grow {
+        // Each child arrives a little after the one before it: without the
+        // stagger a group grows as one lump rather than as parts.
+        let stagger = if count > 1 {
+            index as f32 / (count - 1) as f32
+        } else {
+            0.0
+        };
+        let start = stagger * clamp01(depth);
+        let local = ((progress - start) / (1.0 - start).max(0.001)).clamp(0.0, 1.0);
+        let scale = local.max(0.0);
+        xf.scale[0] *= scale;
+        xf.scale[1] *= scale;
+    }
+}
+
+fn clamp01(v: f32) -> f32 {
+    v.clamp(0.0, 0.9)
 }
 
 /// What the drawing effects ask of a brush layer.
@@ -816,6 +908,7 @@ fn nested_picture(
         media,
         Mat::IDENTITY,
         1.0,
+        None,
     );
     unpremultiply(&mut frame);
     Some(std::sync::Arc::new(Image {
@@ -1506,6 +1599,10 @@ fn pixel_effects(
                 // Text effects are not pixels: they change the string or the
                 // layout before anything is rasterised.
                 EffectKind::MoveAlongPath
+                | EffectKind::Shakeparts
+                | EffectKind::Growparts
+                | EffectKind::Morphpath
+                | EffectKind::Facemotion
                 | EffectKind::TextSpacing
                 | EffectKind::TextProgress
                 | EffectKind::TextTransform
@@ -1609,6 +1706,14 @@ fn pixel_effects(
                         tint_color: [tint.r, tint.g, tint.b],
                     }
                 }
+                EffectKind::VrPlayer => PixelEffect::VrPlayer {
+                    dist: float("dist", 1.0),
+                    scale: float("scale", 1.0).max(0.05),
+                },
+                EffectKind::VrCombined => PixelEffect::VrCombined {
+                    dist: float("dist", 1.0),
+                    flatten: float("flatten", 0.0) > 0.5,
+                },
                 EffectKind::Transform => {
                     let offset = effect
                         .point_at("offset", t)
@@ -3677,6 +3782,101 @@ mod tests {
             [0, 0, 0, 255],
             "the second half is trimmed"
         );
+    }
+
+    /// A group's `growparts` grows its children one after another, so a
+    /// half-done frame is neither the start nor the end.
+    #[test]
+    fn growparts_grows_the_children_staggered() {
+        const XML: &str = r##"<scene width="100" height="100" totalTime="1000" fps="30">
+  <group id="1" label="parts" startTime="0" endTime="1000">
+    <transform><location value="50,50"/></transform>
+    <effect id="com.alightcreative.effect.growparts">
+      <property name="progress" type="float" value="0.5"/>
+      <property name="depth" type="float" value="1.0"/>
+    </effect>
+    <shape id="2" label="a" startTime="0" endTime="1000" fillType="color" s=".rect">
+      <transform><location value="-20,0"/></transform>
+      <fillColor value="#FFFF0000"/>
+      <property name="size" type="vec2" value="10,10"/>
+    </shape>
+    <shape id="3" label="b" startTime="0" endTime="1000" fillType="color" s=".rect">
+      <transform><location value="20,0"/></transform>
+      <fillColor value="#FF00FF00"/>
+      <property name="size" type="vec2" value="10,10"/>
+    </shape>
+  </group>
+</scene>"##;
+        let scene = parse_scene(XML).expect("parses");
+        let frame = render_with(&scene, 500.0, Some(gpu()), None);
+        // The first part has come most of the way, the second has barely
+        // started: its centre is covered but its corner is not.
+        assert_eq!(frame.get(30, 50), [255, 0, 0, 255], "the first part grew");
+        assert_eq!(
+            frame.get(70, 50),
+            [0, 0, 0, 255],
+            "the second has not finished"
+        );
+        assert_eq!(
+            frame.get(30, 54),
+            [255, 0, 0, 255],
+            "halfway is half the size"
+        );
+    }
+
+    /// `shakeparts` moves each child differently, so the frame changes from one
+    /// moment to the next while the group itself does not move.
+    #[test]
+    fn shakeparts_moves_the_children_apart() {
+        const XML: &str = r##"<scene width="100" height="100" totalTime="2000" fps="30">
+  <group id="1" label="parts" startTime="0" endTime="2000">
+    <transform><location value="50,50"/></transform>
+    <effect id="com.alightcreative.effect.shakeparts">
+      <property name="magnitude" type="float" value="30.0"/>
+      <property name="evolution" type="float" value="2.0"/>
+    </effect>
+    <shape id="2" label="a" startTime="0" endTime="2000" fillType="color" s=".rect">
+      <transform><location value="-15,0"/></transform>
+      <fillColor value="#FFFF0000"/>
+      <property name="size" type="vec2" value="6,6"/>
+    </shape>
+  </group>
+</scene>"##;
+        let scene = parse_scene(XML).expect("parses");
+        let a = render_with(&scene, 100.0, Some(gpu()), None);
+        let b = render_with(&scene, 900.0, Some(gpu()), None);
+        assert_ne!(a.data, b.data, "the part moved between the two moments");
+    }
+
+    /// `morphpath` and `facemotion` have nothing in the file to drive them: a
+    /// preset without a tracked face or a second path renders exactly as it
+    /// would with the effect removed.
+    #[test]
+    fn the_data_less_effects_pass_the_layer_through() {
+        const BASE: &str = r##"<scene width="100" height="100" totalTime="1000" fps="30">
+  <shape id="1" label="a" startTime="0" endTime="1000" fillType="color" s=".rect">
+    <transform><location value="50,50"/></transform>
+    <fillColor value="#FFFF0000"/>
+    <property name="size" type="vec2" value="20,20"/>
+    {effects}
+  </shape>
+</scene>"##;
+        let plain = parse_scene(&BASE.replace("{effects}", "")).expect("parses");
+        let expected = render_with(&plain, 500.0, Some(gpu()), None);
+        for id in [
+            "com.alightcreative.effect.morphpath",
+            "com.alightcreative.effects.facemotion",
+        ] {
+            let xml = BASE.replace(
+                "{effects}",
+                &format!(
+                    r#"<effect id="{id}"><property name="progress" type="float" value="0.5"/></effect>"#
+                ),
+            );
+            let scene = parse_scene(&xml).expect("parses");
+            let frame = render_with(&scene, 500.0, Some(gpu()), None);
+            assert_eq!(frame.data, expected.data, "{id} should change nothing here");
+        }
     }
 
     /// A text layer with neither effect has to lay out exactly as before: the

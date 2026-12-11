@@ -350,6 +350,11 @@ pub enum ColorKind {
     /// `ominodiff`: layered noise mapped onto a palette. `a`: amount, steps,
     /// 0, angle; `b`: seed, evolution, falloff; four colours.
     Ominodiff,
+    /// `vrplayer`: a lens bend towards a sphere. `a`: dist, scale.
+    VrPlayer,
+    /// `vrcombined`: two eyes, each bent, with parallax unless `flatten`.
+    /// `a.x`: dist; `b.x`: flatten.
+    VrCombined,
     /// `transform`: the picture sampled through a turned, scaled box.
     /// `a`: scale, angle degrees, offset x, offset y; `b`: alpha; `color`.
     Transform,
@@ -446,6 +451,8 @@ impl ColorKind {
             ColorKind::VolumetricClouds => 133,
             ColorKind::Ominodiff => 134,
             ColorKind::Transform => 135,
+            ColorKind::VrPlayer => 136,
+            ColorKind::VrCombined => 137,
             ColorKind::Threshold => 15,
             ColorKind::Sharpen => 16,
             ColorKind::Kaleidoscope => 17,
@@ -1258,6 +1265,47 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     let mid = textureSampleLevel(t_input, samp, v.uv, 0.0);
 
     switch u.kind {
+        case 136u: {                                                     // vrplayer
+            // A lens that bends the frame towards a sphere: the further from
+            // the middle a pixel is, the more of the source it pulls in from
+            // the edge. `dist` is the strength, `scale` zooms the result.
+            let centre = vec2<f32>(0.5);
+            let rel = v.uv - centre;
+            let r = length(rel);
+            let bend = max(u.a.x, 0.0) * 0.5;
+            // The inverse of the bend, which is what sampling needs: for each
+            // screen pixel, where in the source it came from.
+            let pulled = r / max(1.0 + bend * r * r, 1.0e-3);
+            let dir = select(vec2<f32>(0.0), rel / max(r, 1.0e-6), r > 1.0e-5);
+            let uv = centre + dir * pulled / max(u.a.y, 0.05);
+            let src = textureSampleLevel(t_input, samp, uv, 0.0);
+            return src;
+        }
+        case 137u: {                                                     // vrcombined
+            // Two eyes side by side. Each half is bent the way `vrplayer`
+            // bends, and with `flatten` off the halves are also turned apart,
+            // which is what makes it read as stereo rather than as a split.
+            let eye = select(0.0, 1.0, v.uv.x > 0.5);
+            let local = vec2<f32>(fract(v.uv.x * 2.0), v.uv.y);
+            let centre = vec2<f32>(0.5);
+            let rel = local - centre;
+            let r = length(rel);
+            let flat = u.b.x;
+            let bend = max(u.a.x, 0.0) * 0.5;
+            let pulled = r / max(1.0 + bend * r * r, 1.0e-3);
+            let dir = select(vec2<f32>(0.0), rel / max(r, 1.0e-6), r > 1.0e-5);
+            // The yaw is added to the sample point, not to the direction: at
+            // the very middle the direction is zero, and a turned eye still
+            // looks somewhere else.
+            var yaw = 0.0;
+            if (flat < 0.5) {
+                yaw = (eye * 2.0 - 1.0) * 0.05;
+            }
+            let uv = centre + dir * pulled + vec2<f32>(yaw, 0.0);
+            let src = textureSampleLevel(t_input, samp, uv, 0.0);
+            return src;
+        }
+
         case 135u: {                                                     // transform
             // The whole picture, sampled through a turned and scaled box: a
             // transform applied to the pixels rather than to the layer.
@@ -4902,6 +4950,70 @@ mod tests {
 
         let gone = at(1.0, 0.0);
         assert_eq!(gone.get(32, 32)[3], 0, "zero alpha removes it");
+    }
+
+    /// The VR lens pulls the edges in and leaves the middle alone.
+    #[test]
+    fn a_vr_lens_bends_towards_the_edges() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                // A grid, so any displacement shows as a colour change.
+                let on = (x / 8 + y / 8) % 2 == 0;
+                let v = if on { 230 } else { 40 };
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |dist: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::VrPlayer,
+                ColorParams::new([dist, 1.0, 0.0, 0.0]),
+                None,
+            ))
+        };
+        assert_eq!(at(0.0).get(32, 32), src.get(32, 32), "no bend, no change");
+        let bent = at(1.0);
+        assert_eq!(bent.get(32, 32), src.get(32, 32), "the middle stays put");
+        assert_ne!(bent.get(2, 2), src.get(2, 2), "the corner is pulled in");
+    }
+
+    /// Two eyes with parallax: the halves are not the same picture.
+    #[test]
+    fn the_vr_pair_turns_its_eyes_apart() {
+        let gpu = gpu();
+        let n = 64;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = (x as f32 / n as f32 * 255.0) as u8;
+                src.set(x, y, [v, v / 2, 255 - v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |flatten: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::VrCombined,
+                ColorParams::new([0.4, 0.0, 0.0, 0.0]).with_b([flatten, 0.0, 0.0, 0.0]),
+                None,
+            ))
+        };
+        // Same point within each eye, mirrored: with parallax they differ.
+        let left = at(0.0).get(16, 32);
+        let right = at(0.0).get(48, 32);
+        assert_ne!(left, right, "the eyes have parallax");
+        let flat_left = at(1.0).get(16, 32);
+        let flat_right = at(1.0).get(48, 32);
+        assert_eq!(
+            flat_left, flat_right,
+            "flattened, the two eyes are the same picture"
+        );
     }
 
     /// A channel map is a wiring job: what goes in on one channel comes out on

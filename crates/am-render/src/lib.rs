@@ -347,6 +347,20 @@ pub enum EffectKind {
     ContourGrad,
     /// `transform`: the picture through a turned, scaled box.
     Transform,
+    /// `vrplayer`: a lens bend towards a sphere.
+    VrPlayer,
+    /// `vrcombined`: two eyes side by side.
+    VrCombined,
+    /// `shakeparts`: each child of the group shakes on its own.
+    Shakeparts,
+    /// `growparts`: each child grows, staggered by depth.
+    Growparts,
+    /// `morphpath`: needs a second path to morph towards, which a preset does
+    /// not carry — it animates the path the app already holds.
+    Morphpath,
+    /// `facemotion`: driven by a tracked face; there is nothing in the file to
+    /// play back.
+    Facemotion,
     /// `movealongpath` (+2, +3): the layer rides its own path. Not a pixel
     /// effect either — the layer's matrix is what moves.
     MoveAlongPath,
@@ -628,6 +642,12 @@ pub fn classify(effect_id: &str) -> EffectKind {
             EffectKind::Bumpmap
         }
         "com.alightcreative.effects.transform" => EffectKind::Transform,
+        "com.alightcreative.effects.vrplayer" => EffectKind::VrPlayer,
+        "com.alightcreative.effects.vrcombined" => EffectKind::VrCombined,
+        "com.alightcreative.effect.shakeparts" => EffectKind::Shakeparts,
+        "com.alightcreative.effect.growparts" => EffectKind::Growparts,
+        "com.alightcreative.effect.morphpath" => EffectKind::Morphpath,
+        "com.alightcreative.effects.facemotion" => EffectKind::Facemotion,
         "com.alightcreative.effect.movealongpath"
         | "com.alightcreative.effect.movealongpath2"
         | "com.alightcreative.effect.movealongpath3" => EffectKind::MoveAlongPath,
@@ -1374,6 +1394,16 @@ pub enum PixelEffect {
     },
     /// `diff`: the difference blend, as a colour effect.
     Diff,
+    /// `dist`, `scale`.
+    VrPlayer {
+        dist: f32,
+        scale: f32,
+    },
+    /// `dist`, `flatten`.
+    VrCombined {
+        dist: f32,
+        flatten: bool,
+    },
     /// `scale`, `angle`, `offset`, `alpha`, `tint`.
     Transform {
         scale: f32,
@@ -2035,6 +2065,25 @@ pub fn apply_one(
                 .with_b([paper[0], paper[1], paper[2], 0.0])
                 .with_color([ink[0], ink[1], ink[2], 0.0])
                 .with_layer(layer),
+            comp,
+        ),
+        PixelEffect::VrPlayer { dist, scale } => apply_color(
+            gpu,
+            input,
+            ColorKind::VrPlayer,
+            ColorParams::new([dist, scale, 0.0, 0.0]),
+            comp,
+        ),
+        PixelEffect::VrCombined { dist, flatten } => apply_color(
+            gpu,
+            input,
+            ColorKind::VrCombined,
+            ColorParams::new([dist, 0.0, 0.0, 0.0]).with_b([
+                if flatten { 1.0 } else { 0.0 },
+                0.0,
+                0.0,
+                0.0,
+            ]),
             comp,
         ),
         PixelEffect::Transform {
