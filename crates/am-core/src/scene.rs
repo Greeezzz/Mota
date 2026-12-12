@@ -372,6 +372,29 @@ impl Layer {
         ((scene_ms - self.start_time as f64) / 1000.0).max(0.0)
     }
 
+    /// Where a keyframe's `t` sits on the scene clock.
+    ///
+    /// `t` is a fraction of this layer's own window (see `local_time`), and a
+    /// trimmed layer keeps keyframes outside 0..1, so the result can fall
+    /// before the start or past the end - which is exactly where the marker
+    /// belongs on the timeline.
+    pub fn keyframe_ms(&self, t: f32) -> f64 {
+        self.start_time as f64 + t as f64 * self.duration_ms() as f64
+    }
+
+    /// The inverse: a scene time as a keyframe `t`.
+    ///
+    /// Deliberately not clamped to 0..1: a preset may carry keyframes outside
+    /// the layer window (a trimmed layer keeps what it was authored with), and
+    /// nudging the last keyframe later would otherwise be a silent no-op.
+    pub fn keyframe_t(&self, scene_ms: f64) -> f32 {
+        let window = self.duration_ms() as f64;
+        if window <= 0.0 {
+            return 0.0;
+        }
+        ((scene_ms - self.start_time as f64) / window) as f32
+    }
+
     /// Walks this layer and all descendants.
     pub fn walk<'a>(&'a self, f: &mut impl FnMut(&'a Layer)) {
         f(self);

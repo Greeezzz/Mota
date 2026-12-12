@@ -33,7 +33,14 @@ pub fn render(player: &mut Player, cx: &mut Context<Player>) -> gpui::Div {
         .border_color(t::border())
         .bg(t::panel())
         .child(div().h(px(34.0)).border_b_1().border_color(t::border()));
-    let mut lanes = div().flex_1().min_w_0().flex().flex_col();
+    let mut lanes = div().w_full().flex_1().min_w_0().flex().flex_col();
+    // Every keyframe in the scene, once, then filtered per lane below: walking
+    // the tree per row would be quadratic on a preset with fifty layers.
+    let marks = player
+        .loaded
+        .as_ref()
+        .map(|l| crate::marks_in(&l.scene.layers))
+        .unwrap_or_default();
 
     for (depth, layer) in &rows {
         let selected = player.selected == Some(layer.id);
@@ -77,35 +84,64 @@ pub fn render(player: &mut Player, cx: &mut Context<Player>) -> gpui::Div {
         } else {
             t::c(0x334155)
         };
-        lanes = lanes.child(
-            div()
-                .id(gpui::SharedString::from(format!("tl-lane-{id}")))
-                .h(px(ROW))
-                .relative()
-                .border_b_1()
-                .border_color(t::hairline())
-                .bg(t::bg())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.selected = Some(id);
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(7.0))
-                        .left(relative(start))
-                        .w(relative(width))
-                        .h(px(12.0))
-                        .rounded_sm()
-                        .bg(bar)
-                        .border_l_2()
-                        .border_color(if selected {
-                            t::on_accent()
-                        } else {
-                            t::c(0x4A5A70)
-                        }),
-                ),
-        );
+        let mut lane = div()
+            .id(gpui::SharedString::from(format!("tl-lane-{id}")))
+            .w_full()
+            .h(px(ROW))
+            .relative()
+            .border_b_1()
+            .border_color(t::hairline())
+            .bg(t::bg())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.selected = Some(id);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(7.0))
+                    .left(relative(start))
+                    .w(relative(width))
+                    .h(px(12.0))
+                    .rounded_sm()
+                    .bg(bar)
+                    .border_l_2()
+                    .border_color(if selected {
+                        t::on_accent()
+                    } else {
+                        t::c(0x4A5A70)
+                    }),
+            );
+        // One square per keyframe. Small on purpose: a preset can carry dozens
+        // per lane and they have to read as a rhythm, not as a wall.
+        for mark in marks.iter().filter(|m| m.layer == id) {
+            let frac = (mark.ms / total).clamp(0.0, 1.0) as f32;
+            let picked = player.mark.is_some_and(|(l, p, time)| {
+                l == mark.layer && p == mark.prop && (time - mark.time).abs() < 1e-4
+            });
+            let hit = *mark;
+            lane = lane.child(
+                div()
+                    .id(gpui::SharedString::from(format!(
+                        "kf-{}-{:?}-{:.3}",
+                        mark.layer, mark.prop, mark.time
+                    )))
+                    .absolute()
+                    .top(px(9.0))
+                    .left(relative(frac))
+                    .ml(px(-3.0))
+                    .w(px(7.0))
+                    .h(px(7.0))
+                    .rounded_sm()
+                    .bg(if picked { t::accent() } else { t::muted() })
+                    .occlude()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.pick_mark(hit);
+                        cx.notify();
+                    })),
+            );
+        }
+        lanes = lanes.child(lane);
     }
 
     // Scrub: the lane area records its own bounds, because a click's position is

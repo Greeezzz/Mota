@@ -45,6 +45,55 @@ impl<T: Copy + Default> Default for Animated<T> {
     }
 }
 
+impl<T> Animated<T> {
+    /// The keyframes, or an empty slice when the property is a plain value.
+    pub fn keyframes(&self) -> &[Keyframe<T>] {
+        match self {
+            Animated::Static(_) => &[],
+            Animated::Keyframed(k) => k,
+        }
+    }
+
+    pub fn keyframes_mut(&mut self) -> Option<&mut Vec<Keyframe<T>>> {
+        match self {
+            Animated::Static(_) => None,
+            Animated::Keyframed(k) => Some(k),
+        }
+    }
+}
+
+/// Moves the keyframe sitting at `time` to `to_time`.
+///
+/// The list stays sorted, because `sample_with` walks it with a partition
+/// point and would aim at the wrong segment otherwise. Returns whether a
+/// keyframe was found: clicking a marker that has since moved must not silently
+/// do nothing forever.
+pub fn retime<T>(kfs: &mut [Keyframe<T>], time: f32, to_time: f32) -> bool {
+    let Some(idx) = nearest(kfs, time) else {
+        return false;
+    };
+    kfs[idx].time = to_time;
+    kfs.sort_by(|a, b| {
+        a.time
+            .partial_cmp(&b.time)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    true
+}
+
+/// Drops the keyframe at `time`, within `tolerance`. Returns whether one went.
+pub fn remove<T>(kfs: &mut Vec<Keyframe<T>>, time: f32, tolerance: f32) -> bool {
+    let Some(idx) = kfs.iter().position(|k| (k.time - time).abs() <= tolerance) else {
+        return false;
+    };
+    kfs.remove(idx);
+    true
+}
+
+fn nearest<T>(kfs: &[Keyframe<T>], time: f32) -> Option<usize> {
+    kfs.iter().position(|k| (k.time - time).abs() < 1e-4)
+}
+
 impl<T: Copy + Default> Animated<T> {
     pub fn is_animated(&self) -> bool {
         matches!(self, Animated::Keyframed(k) if !k.is_empty())

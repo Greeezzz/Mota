@@ -165,6 +165,9 @@ struct Player {
     color_focus: gpui::FocusHandle,
     /// One line of feedback after an import or a relink.
     pub(crate) notice: Option<String>,
+    /// The keyframe picked on the timeline: its layer, property, and the
+    /// normalised time the scene stores it at.
+    pub(crate) mark: Option<(u32, Prop, f32)>,
 }
 
 /// Hands the package's media bytes to a store, keyed by content hash, so the
@@ -344,6 +347,178 @@ pub(crate) fn set_text(layers: &mut [am_core::scene::Layer], id: u32, value: &st
     false
 }
 
+/// A property the timeline can show markers for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Prop {
+    Location,
+    Scale,
+    Rotation,
+    Anchor,
+    Opacity,
+    Skew,
+    Z,
+}
+
+/// One keyframe where the timeline needs it: which layer, which property, the
+/// normalised `t` the scene stores, and where that lands on the scene clock.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Mark {
+    pub layer: u32,
+    pub prop: Prop,
+    pub time: f32,
+    pub ms: f64,
+}
+
+/// Every keyframe on one layer, in the order the properties are declared.
+fn marks_on(layer: &am_core::scene::Layer) -> Vec<Mark> {
+    let props: [(Prop, &am_core::keyframe::Animated<[f32; 2]>); 3] = [
+        (Prop::Location, &layer.transform.location),
+        (Prop::Scale, &layer.transform.scale),
+        (Prop::Anchor, &layer.transform.anchor),
+    ];
+    let scalars: [(Prop, &am_core::keyframe::Animated<f32>); 4] = [
+        (Prop::Rotation, &layer.transform.rotation),
+        (Prop::Opacity, &layer.transform.opacity),
+        (Prop::Skew, &layer.transform.skew),
+        (Prop::Z, &layer.transform.z),
+    ];
+    let mut out = Vec::new();
+    for (prop, animated) in props {
+        for kf in animated.keyframes() {
+            out.push(Mark {
+                layer: layer.id,
+                prop,
+                time: kf.time,
+                ms: layer.keyframe_ms(kf.time),
+            });
+        }
+    }
+    for (prop, animated) in scalars {
+        for kf in animated.keyframes() {
+            out.push(Mark {
+                layer: layer.id,
+                prop,
+                time: kf.time,
+                ms: layer.keyframe_ms(kf.time),
+            });
+        }
+    }
+    out
+}
+
+/// Every keyframe in the scene, including nested groups.
+pub(crate) fn marks_in(layers: &[am_core::scene::Layer]) -> Vec<Mark> {
+    let mut out = Vec::new();
+    for layer in layers {
+        out.extend(marks_on(layer));
+        out.extend(marks_in(&layer.children));
+    }
+    out
+}
+
+/// A layer anywhere in the tree, mutably.
+fn layer_mut<'a>(
+    layers: &'a mut [am_core::scene::Layer],
+    id: u32,
+) -> Option<&'a mut am_core::scene::Layer> {
+    for layer in layers.iter_mut() {
+        if layer.id == id {
+            return Some(layer);
+        }
+        if let Some(found) = layer_mut(&mut layer.children, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Moves one keyframe of `prop` from `from` to `to`. False when there is no
+/// keyframe at `from` any more.
+fn retime_prop(layer: &mut am_core::scene::Layer, prop: Prop, from: f32, to: f32) -> bool {
+    use am_core::keyframe::retime;
+    let moved = match prop {
+        Prop::Location => layer
+            .transform
+            .location
+            .keyframes_mut()
+            .map(|k| retime(k, from, to)),
+        Prop::Scale => layer
+            .transform
+            .scale
+            .keyframes_mut()
+            .map(|k| retime(k, from, to)),
+        Prop::Rotation => layer
+            .transform
+            .rotation
+            .keyframes_mut()
+            .map(|k| retime(k, from, to)),
+        Prop::Anchor => layer
+            .transform
+            .anchor
+            .keyframes_mut()
+            .map(|k| retime(k, from, to)),
+        Prop::Opacity => layer
+            .transform
+            .opacity
+            .keyframes_mut()
+            .map(|k| retime(k, from, to)),
+        Prop::Skew => layer
+            .transform
+            .skew
+            .keyframes_mut()
+            .map(|k| retime(k, from, to)),
+        Prop::Z => layer
+            .transform
+            .z
+            .keyframes_mut()
+            .map(|k| retime(k, from, to)),
+    };
+    moved.unwrap_or(false)
+}
+
+/// Drops one keyframe of `prop`, within `tolerance` in normalised time.
+fn drop_prop(layer: &mut am_core::scene::Layer, prop: Prop, at: f32, tolerance: f32) -> bool {
+    use am_core::keyframe::remove;
+    let gone = match prop {
+        Prop::Location => layer
+            .transform
+            .location
+            .keyframes_mut()
+            .map(|k| remove(k, at, tolerance)),
+        Prop::Scale => layer
+            .transform
+            .scale
+            .keyframes_mut()
+            .map(|k| remove(k, at, tolerance)),
+        Prop::Rotation => layer
+            .transform
+            .rotation
+            .keyframes_mut()
+            .map(|k| remove(k, at, tolerance)),
+        Prop::Anchor => layer
+            .transform
+            .anchor
+            .keyframes_mut()
+            .map(|k| remove(k, at, tolerance)),
+        Prop::Opacity => layer
+            .transform
+            .opacity
+            .keyframes_mut()
+            .map(|k| remove(k, at, tolerance)),
+        Prop::Skew => layer
+            .transform
+            .skew
+            .keyframes_mut()
+            .map(|k| remove(k, at, tolerance)),
+        Prop::Z => layer
+            .transform
+            .z
+            .keyframes_mut()
+            .map(|k| remove(k, at, tolerance)),
+    };
+    gone.unwrap_or(false)
+}
+
 /// The media URI a layer draws with, if it draws a picture at all.
 fn media_uri_of(layer: &am_core::scene::Layer) -> Option<String> {
     match &layer.fill {
@@ -429,6 +604,7 @@ impl Player {
             size_focus: cx.focus_handle(),
             color_focus: cx.focus_handle(),
             notice: None,
+            mark: None,
         };
         player.start_polling(cx);
         if let Some(p) = source {
@@ -666,6 +842,57 @@ impl Player {
         set_text(&mut loaded.scene.layers, layer_id, value)
     }
 
+    /// Picks a keyframe marker: parks the playhead on it and remembers it, so
+    /// `[`, `]` and Delete know what they are acting on.
+    pub(crate) fn pick_mark(&mut self, mark: Mark) {
+        self.selected = Some(mark.layer);
+        self.mark = Some((mark.layer, mark.prop, mark.time));
+        self.playing = false;
+        self.last_tick = None;
+        self.playhead_ms = mark.ms.max(0.0);
+    }
+
+    /// Slides the picked keyframe by whole frames. The playhead follows, so the
+    /// canvas shows what just moved.
+    pub(crate) fn nudge_mark(&mut self, frames: f64) -> bool {
+        let Some((layer_id, prop, time)) = self.mark else {
+            return false;
+        };
+        let Some(loaded) = self.loaded.as_mut() else {
+            return false;
+        };
+        let frame = 1000.0 / loaded.scene.fps.max(1.0) as f64;
+        let Some(layer) = layer_mut(&mut loaded.scene.layers, layer_id) else {
+            return false;
+        };
+        let to_ms = layer.keyframe_ms(time) + frames * frame;
+        let to = layer.keyframe_t(to_ms);
+        if !retime_prop(layer, prop, time, to) {
+            return false;
+        }
+        self.mark = Some((layer_id, prop, to));
+        self.playhead_ms = to_ms.max(0.0);
+        true
+    }
+
+    /// Removes the picked keyframe.
+    pub(crate) fn drop_mark(&mut self) -> bool {
+        let Some((layer_id, prop, time)) = self.mark else {
+            return false;
+        };
+        let Some(loaded) = self.loaded.as_mut() else {
+            return false;
+        };
+        let Some(layer) = layer_mut(&mut loaded.scene.layers, layer_id) else {
+            return false;
+        };
+        let gone = drop_prop(layer, prop, time, 1e-4);
+        if gone {
+            self.mark = None;
+        }
+        gone
+    }
+
     fn relink(&mut self, layer_id: u32, path: &std::path::Path) {
         let Some(loaded) = self.loaded.as_mut() else {
             return;
@@ -753,12 +980,13 @@ impl Player {
                     println!("missing font: {font}  (am-cli fonts get \"{font}\")");
                 }
                 println!(
-                    "loaded {}: {} layers, {:.2}s, {} fps, {} effect kinds",
+                    "loaded {}: {} layers, {:.2}s, {} fps, {} effect kinds, {} keyframes",
                     path.display(),
                     loaded.scene.all_layers().len(),
                     loaded.scene.duration_secs(),
                     loaded.scene.fps,
-                    loaded.scene.effect_usage().len()
+                    loaded.scene.effect_usage().len(),
+                    marks_in(&loaded.scene.layers).len()
                 );
                 self.audio = None;
                 if let Some(old) = self.loaded.take() {
@@ -767,16 +995,24 @@ impl Player {
                     }
                 }
                 self.audio = match &loaded.soundtrack {
-                    Some(path) => match audio::Preview::open(path.clone()) {
-                        Ok(preview) => {
-                            println!("soundtrack: {}", path.display());
-                            Some(preview)
+                    // `MOTA_NO_AUDIO=1` keeps a machine with a broken audio
+                    // device usable: the picture is the work, the sound is not.
+                    Some(path) if std::env::var_os("MOTA_NO_AUDIO").is_none() => {
+                        match audio::Preview::open(path.clone()) {
+                            Ok(preview) => {
+                                println!("soundtrack: {}", path.display());
+                                Some(preview)
+                            }
+                            Err(reason) => {
+                                eprintln!("soundtrack not played: {reason}");
+                                None
+                            }
                         }
-                        Err(reason) => {
-                            eprintln!("soundtrack not played: {reason}");
-                            None
-                        }
-                    },
+                    }
+                    Some(_) => {
+                        eprintln!("soundtrack not played: MOTA_NO_AUDIO is set");
+                        None
+                    }
                     None => None,
                 };
                 // Something has to be selected on open, or the inspector greets
@@ -784,6 +1020,7 @@ impl Player {
                 self.selected = loaded.scene.all_layers().first().map(|layer| layer.id);
                 self.loaded = Some(loaded);
                 self.playhead_ms = 0.0;
+                self.mark = None;
                 self.error = None;
             }
             Err(e) => {
@@ -1039,6 +1276,62 @@ mod tests {
             let error = fetch_project(bad).expect_err("refused");
             assert!(error.contains("http"), "{bad}: {error}");
         }
+    }
+
+    /// A keyframe `t` is a fraction of its layer's window, not a scene time, so
+    /// `t=0.5` on a 3 s layer is 1.5 s. Reading it as seconds puts every marker
+    /// of a long preset inside the first second.
+    #[test]
+    fn markers_land_where_the_layer_clock_puts_them() {
+        let xml = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../testdata/synthetic-preset.xml"
+        ))
+        .expect("fixture is in the repo");
+        let scene = parse_scene(&xml).expect("parses");
+        let marks = marks_in(&scene.layers);
+        let slider: Vec<f64> = marks
+            .iter()
+            .filter(|m| m.layer == 1)
+            .map(|m| m.ms)
+            .collect();
+        // location at t=0 and t=1, opacity at t=0, 0.5, 1
+        assert_eq!(slider, vec![0.0, 3000.0, 0.0, 1500.0, 3000.0]);
+    }
+
+    #[test]
+    fn a_keyframe_can_be_nudged_and_dropped() {
+        let xml = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../testdata/synthetic-preset.xml"
+        ))
+        .expect("fixture is in the repo");
+        let mut scene = parse_scene(&xml).expect("parses");
+        let fps = scene.fps.max(1.0) as f32;
+        let layer = &mut scene.layers[0];
+        assert_eq!(layer.transform.location.keyframes().len(), 2);
+
+        let to = 1.0 + 1.0 / fps;
+        assert!(
+            retime_prop(layer, Prop::Location, 1.0, to),
+            "the last keyframe moves, even past the window"
+        );
+        let times: Vec<f32> = layer
+            .transform
+            .location
+            .keyframes()
+            .iter()
+            .map(|k| k.time)
+            .collect();
+        assert_eq!(times.len(), 2, "moving is not duplicating");
+        assert!((times[1] - to).abs() < 1e-5, "moved to {to}, got {times:?}");
+
+        assert!(drop_prop(layer, Prop::Location, to, 1e-4));
+        assert_eq!(layer.transform.location.keyframes().len(), 1);
+        assert!(
+            !drop_prop(layer, Prop::Location, to, 1e-4),
+            "nothing is there to drop twice"
+        );
     }
 
     /// Size and colour are the two things a typography preset gets re-skinned

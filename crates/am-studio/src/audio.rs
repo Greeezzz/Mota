@@ -6,7 +6,7 @@
 
 use std::fs::File;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rodio::{Decoder, OutputStream, Sink};
 
@@ -15,11 +15,22 @@ use rodio::{Decoder, OutputStream, Sink};
 /// hard cut, invisible while scrubbing.
 const TOLERANCE_MS: f64 = 80.0;
 
+/// Never seek more often than this. `try_seek` walks the container back to the
+/// nearest packet, and doing that on every frame of a 60 fps preview is what
+/// made the window stop answering.
+const SEEK_INTERVAL: Duration = Duration::from_millis(250);
+
 pub struct Preview {
     /// Dropping the stream closes the output device, so it is held here.
     _stream: OutputStream,
     sink: Sink,
     path: PathBuf,
+    /// Seeking rewinds the whole container, which on a 15 s MP4 costs real
+    /// time; do it at most a few times a second or the UI thread hangs.
+    last_seek: Option<Instant>,
+    /// Seeks that failed in a row. A decoder that cannot seek must not be asked
+    /// every frame forever.
+    bad_seeks: u8,
 }
 
 #[cfg(test)]
@@ -68,6 +79,8 @@ impl Preview {
             _stream: stream,
             sink,
             path,
+            last_seek: None,
+            bad_seeks: 0,
         };
         // Decode once up front: a codec this build cannot read should say so on
         // load, not silently when the user presses play.
@@ -94,10 +107,23 @@ impl Preview {
                 return;
             }
         }
-        if needs_seek(played_ms, playhead_ms) {
-            let _ = self
+        if needs_seek(played_ms, playhead_ms)
+            && self.bad_seeks < 3
+            && self
+                .last_seek
+                .is_none_or(|at| at.elapsed() >= SEEK_INTERVAL)
+        {
+            self.last_seek = Some(Instant::now());
+            match self
                 .sink
-                .try_seek(Duration::from_secs_f64(playhead_ms.max(0.0) / 1000.0));
+                .try_seek(Duration::from_secs_f64(playhead_ms.max(0.0) / 1000.0))
+            {
+                Ok(()) => self.bad_seeks = 0,
+                // Three failures in a row means this decoder cannot seek; the
+                // soundtrack keeps playing from wherever it is rather than
+                // freezing the frame loop.
+                Err(_) => self.bad_seeks = self.bad_seeks.saturating_add(1),
+            }
         }
         self.sink.play();
     }

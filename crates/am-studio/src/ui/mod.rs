@@ -75,6 +75,17 @@ pub fn render(player: &mut Player, window: &mut Window, cx: &mut Context<Player>
                 }
                 "down" => this.select_relative(1),
                 "up" => this.select_relative(-1),
+                // Timeline: slide or drop the keyframe picked on a lane. The
+                // playhead moves with it, so the canvas answers immediately.
+                "[" => {
+                    this.nudge_mark(-1.0);
+                }
+                "]" => {
+                    this.nudge_mark(1.0);
+                }
+                "delete" | "backspace" => {
+                    this.drop_mark();
+                }
                 "o" if ev.keystroke.modifiers.control => {
                     this.url_open = true;
                     this.url_error = None;
@@ -1034,6 +1045,10 @@ fn edit_field(
                 }
             }
             apply(this, &next);
+            // The field owns the keyboard while it has focus: without this a
+            // space typed into a text layer would also toggle playback, and a
+            // backspace would delete a keyframe behind the field.
+            cx.stop_propagation();
             cx.notify();
         }))
         .child(if empty {
