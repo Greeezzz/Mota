@@ -113,6 +113,7 @@ impl Preview {
 }
 
 fn run_audio(path: PathBuf, rx: Receiver<Cmd>, ready: Sender<Result<(), String>>) {
+    let debug = std::env::var("MOTA_AUDIO_DEBUG").is_ok();
     let stream = match rodio::OutputStreamBuilder::open_default_stream() {
         Ok(stream) => stream,
         Err(e) => {
@@ -128,8 +129,24 @@ fn run_audio(path: PathBuf, rx: Receiver<Cmd>, ready: Sender<Result<(), String>>
     sink.pause();
     let _ = ready.send(Ok(()));
 
+    // The sink cannot be trusted as a clock: `clear()` leaves its reported
+    // position where it was, and `try_seek` on an empty sink returns Ok
+    // *without* moving the position. Tracking the clock here is what stops the
+    // worker from deciding it is always out of sync and rebuilding every frame
+    // (which is heard as the soundtrack vanishing after a replay).
+    let mut base_ms = 0.0f64;
+    let mut since = std::time::Instant::now();
     let mut playing = false;
-    let mut bad_seeks: u8 = 0;
+    let mut last_rebuild = std::time::Instant::now() - Duration::from_secs(1);
+
+    let mut position_ms = |playing: bool, base_ms: f64, since: std::time::Instant| {
+        if playing {
+            base_ms + since.elapsed().as_secs_f64() * 1000.0
+        } else {
+            base_ms
+        }
+    };
+
     while let Ok(first) = rx.recv() {
         // Drain whatever else arrived while the last command ran and act on the
         // newest: a backlog of stale playheads is worse than none.
@@ -139,30 +156,41 @@ fn run_audio(path: PathBuf, rx: Receiver<Cmd>, ready: Sender<Result<(), String>>
         }
         match cmd {
             Cmd::Play(playhead_ms) => {
-                if sink.empty() {
-                    // Wrapped around, or the clip is shorter than the scene.
+                let heard_ms = position_ms(playing, base_ms, since);
+                let stale = !playing || needs_seek(heard_ms, playhead_ms);
+                if stale && last_rebuild.elapsed() >= Duration::from_millis(250) {
+                    // Rebuild rather than seek in place: seeking inside
+                    // AAC-in-MP4 leaves rodio's decoder reading silence, and a
+                    // rebuild is one file open on a thread nobody waits on.
+                    sink.clear();
                     if append(&path, &sink).is_err() {
                         continue;
                     }
-                }
-                let played_ms = sink.get_pos().as_secs_f64() * 1000.0;
-                if needs_seek(played_ms, playhead_ms) && bad_seeks < 3 {
-                    match sink.try_seek(Duration::from_secs_f64(playhead_ms.max(0.0) / 1000.0)) {
-                        Ok(()) => bad_seeks = 0,
-                        // A decoder that cannot seek keeps playing from where it
-                        // is; better a lagging soundtrack than a dead one.
-                        Err(_) => bad_seeks = bad_seeks.saturating_add(1),
+                    if playhead_ms >= TOLERANCE_MS / 2.0 {
+                        let _ = sink.try_seek(Duration::from_secs_f64(playhead_ms / 1000.0));
                     }
+                    base_ms = playhead_ms;
+                    since = std::time::Instant::now();
+                    last_rebuild = since;
+                    if debug {
+                        eprintln!("audio: rebuild at {playhead_ms:.0} ms");
+                    }
+                    sink.play();
+                    playing = true;
+                    continue;
                 }
                 if !playing {
+                    base_ms = playhead_ms;
+                    since = std::time::Instant::now();
                     sink.play();
                     playing = true;
                 }
             }
             Cmd::Pause => {
                 if playing {
-                    sink.pause();
+                    base_ms = position_ms(playing, base_ms, since);
                     playing = false;
+                    sink.pause();
                 }
             }
         }
