@@ -1,7 +1,8 @@
 //! The palette, in one place.
 //!
-//! Every colour here was checked against the surface it sits on: text at 10-11
-//! px needs 4.5:1, hairlines need to survive a laptop panel at half brightness.
+//! Names follow the mockup's tokens so a change there maps to a change here.
+//! Text at 10-11 px needs 4.5:1, which is why `faint` is lighter than it looks
+//! on a bright panel.
 
 use gpui::Hsla;
 
@@ -13,62 +14,94 @@ pub fn c(hex: u32) -> Hsla {
     gpui::rgb(hex).into()
 }
 
-/// Behind the window's own surfaces.
+/// The window's own backdrop, behind every panel.
 pub fn backdrop() -> Hsla {
     c(0x0C0D10)
 }
-/// The app shell.
+/// Behind the artboard, darker than every panel.
+pub fn stage() -> Hsla {
+    c(0x0D0F12)
+}
+/// The app shell, between panels.
 pub fn bg() -> Hsla {
     c(0x14161A)
 }
-/// Panels and bars.
+/// Panels.
 pub fn panel() -> Hsla {
-    c(0x1B1E24)
+    c(0x191C22)
 }
-/// Inputs and raised rows.
-pub fn surface() -> Hsla {
-    c(0x22262E)
+/// Bars that sit above panels: the top bar and the transport.
+pub fn bar() -> Hsla {
+    c(0x1D2128)
+}
+/// Raised things inside a panel: badges, cards.
+pub fn elevated() -> Hsla {
+    c(0x222730)
+}
+/// Fields you can type in.
+pub fn field_colour() -> Hsla {
+    c(0x111318)
 }
 /// A selected row's wash.
 pub fn row_selected() -> Hsla {
-    c(0x232730)
+    let mut wash = c(0x5B8DEF);
+    wash.a = 0.16;
+    wash
 }
-/// Panel edges and the hairline rules.
+/// Divider between a panel and its header.
 pub fn border() -> Hsla {
-    c(0x343942)
+    c(0x2E3440)
 }
 /// The quieter rules inside a panel.
 pub fn hairline() -> Hsla {
-    c(0x272C34)
+    c(0x252A33)
 }
 pub fn text() -> Hsla {
-    c(0xE8E9EC)
+    c(0xE6E9EF)
 }
+/// Body text on a panel.
 pub fn muted() -> Hsla {
-    c(0x848D9E)
+    c(0xA6AFBE)
 }
+/// Labels that are not the point, at 10-11 px.
 pub fn faint() -> Hsla {
-    c(0x5F6775)
+    c(0x8A93A1)
 }
 /// Marks, text and lines.
 pub fn accent() -> Hsla {
-    c(0x2F8CFF)
+    c(0x5B8DEF)
 }
-/// A solid accent fill, dark enough for a white label (4.8:1).
+/// A solid accent fill, dark enough for a white label.
 pub fn accent_fill() -> Hsla {
-    c(0x1E6FE0)
-}
-pub fn accent_wash() -> Hsla {
-    c(0x1A2431)
+    c(0x3F6FD8)
 }
 pub fn on_accent() -> Hsla {
     c(0xFFFFFF)
+}
+/// The wash behind a selected row, and behind a badge of the same family.
+pub fn accent_wash() -> Hsla {
+    let mut wash = c(0x5B8DEF);
+    wash.a = 0.22;
+    wash
 }
 pub fn danger() -> Hsla {
     c(0xE5484D)
 }
 pub fn ok() -> Hsla {
-    c(0x2ECC71)
+    c(0x4CC38A)
+}
+/// Type badges, one colour per kind so a list scans by shape.
+pub fn badge_text() -> Hsla {
+    c(0x5B8DEF)
+}
+pub fn badge_group() -> Hsla {
+    c(0x7C9CE0)
+}
+pub fn badge_shape() -> Hsla {
+    c(0x8A93A1)
+}
+pub fn badge_image() -> Hsla {
+    c(0x5FB3A1)
 }
 
 /// Numerical columns: tabular figures never shift a glyph when the value moves.
