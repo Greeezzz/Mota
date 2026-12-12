@@ -329,9 +329,43 @@ fn draw_layers(
 /// One instance for the process: loading the system font index takes a couple
 /// of hundred milliseconds, and doing it per layer per frame would dominate the
 /// whole frame.
-pub fn font_store() -> &'static am_text::FontStore {
-    static STORE: std::sync::OnceLock<am_text::FontStore> = std::sync::OnceLock::new();
-    STORE.get_or_init(|| am_text::FontStore::with_cache(am_text::default_font_dir()))
+pub fn font_store() -> &'static std::sync::Mutex<am_text::FontStore> {
+    static STORE: std::sync::OnceLock<std::sync::Mutex<am_text::FontStore>> =
+        std::sync::OnceLock::new();
+    STORE.get_or_init(|| {
+        std::sync::Mutex::new(am_text::FontStore::with_cache(am_text::default_font_dir()))
+    })
+}
+
+/// Borrows the font store, ignoring a poisoned lock: a panic elsewhere must not
+/// take text rendering down with it.
+pub fn fonts() -> std::sync::MutexGuard<'static, am_text::FontStore> {
+    font_store().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Adds a font file so the next frame can use it. Returns whether it parses:
+/// a picked .ttf that is not a font should say so, not change nothing.
+pub fn add_font(bytes: Vec<u8>) -> bool {
+    let before = fonts().face_count();
+    fonts().load_font_bytes(bytes);
+    let added = fonts().face_count() > before;
+    if added {
+        // Every cached picture was drawn with the fallback; the key does not
+        // change when a font appears, so the cache has to go.
+        clear_text_cache();
+    }
+    added
+}
+
+fn clear_text_cache() {
+    if let Ok(mut cache) = text_cache().lock() {
+        cache.clear();
+    }
+}
+
+/// Font bytes a package carries, keyed by the hash its URI names.
+pub fn add_font_asset(hash: &str, bytes: Vec<u8>) {
+    fonts().insert_asset(hash, bytes);
 }
 
 fn text_cache(
@@ -387,7 +421,7 @@ fn text_picture(text: &TextContent, t: f32, style: TextStyle) -> Option<std::syn
     }
 
     let spec = text.font.as_deref().map(am_text::FontSpec::parse)?;
-    let bytes = font_store().resolve(&spec)?;
+    let bytes = fonts().resolve(&spec)?;
     let align = text.align;
     // The original leaves `wrapWidth` at 0 when the preset does not wrap.
     let wrap = text.wrap_width.filter(|w| *w > 0.5);

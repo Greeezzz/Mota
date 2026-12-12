@@ -35,6 +35,8 @@ pub(crate) enum Work {
     Relink(u32, PathBuf),
     /// Frames written, and where.
     Exported(u32, PathBuf),
+    /// A font file the user picked, and its bytes.
+    Font(PathBuf, Vec<u8>),
 }
 
 struct Loaded {
@@ -171,9 +173,9 @@ struct Player {
 /// The fonts this scene needs and this machine cannot supply. Kept next to the
 /// media check because the two fail the same way: the scene still renders, but
 /// with a stand-in, so the only honest move is to say so.
-fn missing_fonts_in(scene: &Scene, fonts: &am_text::FontStore) -> Vec<String> {
+fn missing_fonts_in(scene: &Scene) -> Vec<String> {
     let specs = am_text::specs_in_scene(scene);
-    fonts.missing(specs.iter())
+    crate::raster::fonts().missing(specs.iter())
 }
 
 /// Downloads a project link to a temporary file and returns where it landed.
@@ -350,6 +352,29 @@ fn media_uri_of(layer: &am_core::scene::Layer) -> Option<String> {
     }
 }
 
+/// Hands the package's own font files to the font store.
+fn install_package_fonts(pkg: &am_import::Package) {
+    for reference in &pkg.scene.media {
+        let by_mime = reference
+            .mime
+            .as_deref()
+            .is_some_and(|m| m.starts_with("font"));
+        let by_name = reference.filename.as_deref().is_some_and(|n| {
+            let n = n.to_lowercase();
+            n.ends_with(".ttf") || n.ends_with(".otf") || n.ends_with(".ttc")
+        });
+        if !(by_mime || by_name) {
+            continue;
+        }
+        let Some(hash) = reference.content_hash() else {
+            continue;
+        };
+        if let Some(bytes) = pkg.media.get(&hash.to_uppercase()) {
+            crate::raster::add_font_asset(hash, bytes.clone());
+        }
+    }
+}
+
 fn media_store_for(pkg: &am_import::Package) -> MediaStore {
     let mut media = MediaStore::new();
     for reference in &pkg.scene.media {
@@ -447,6 +472,7 @@ impl Player {
                 ));
             }
             Ok(Work::Relink(layer_id, path)) => self.relink(layer_id, &path),
+            Ok(Work::Font(path, bytes)) => self.take_font(&path, bytes),
             Ok(Work::Exported(frames, path)) => {
                 self.notice = Some(format!(
                     "wrote {frames} frames to {}",
@@ -524,6 +550,61 @@ impl Player {
             if let Ok(mut slot) = job.lock() {
                 *slot = Some(outcome);
             }
+        });
+    }
+
+    /// A font file from this machine, for a preset whose text is falling back.
+    pub(crate) fn begin_add_font(&mut self) {
+        let job = self.job.clone();
+        self.notice = Some("choosing a font...".into());
+        std::thread::spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .add_filter("font", &["ttf", "otf", "ttc"])
+                .add_filter("all files", &["*"])
+                .pick_file();
+            let outcome = match picked {
+                Some(path) => std::fs::read(&path)
+                    .map(|bytes| Work::Font(path, bytes))
+                    .map_err(|e| format!("could not read the font: {e}")),
+                None => Err("font cancelled".into()),
+            };
+            if let Ok(mut slot) = job.lock() {
+                *slot = Some(outcome);
+            }
+        });
+    }
+
+    /// Keeps a picked font in the cache folder so it survives a restart, loads
+    /// it now, then re-checks what the open project still misses.
+    fn take_font(&mut self, path: &std::path::Path, bytes: Vec<u8>) {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let dir = am_text::default_font_dir();
+        if let Err(e) =
+            std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join(&name), &bytes))
+        {
+            self.notice = Some(format!("could not copy the font: {e}"));
+            return;
+        }
+        if !crate::raster::add_font(bytes) {
+            self.notice = Some(format!("{name} is not a font this build can read"));
+            return;
+        }
+        let Some(loaded) = self.loaded.as_mut() else {
+            self.notice = Some(format!("added {name} to {}", dir.display()));
+            return;
+        };
+        loaded.missing_fonts = missing_fonts_in(&loaded.scene);
+        self.notice = Some(if loaded.missing_fonts.is_empty() {
+            format!("added {name}: every font now resolves")
+        } else {
+            format!(
+                "added {name}, still missing: {}",
+                loaded.missing_fonts.join(", ")
+            )
         });
     }
 
@@ -631,7 +712,7 @@ impl Player {
                 .map_err(|e| e.to_string())
                 .and_then(|xml| parse_scene(&xml).map_err(|e| e.to_string()))
                 .map(|scene| {
-                    let missing_fonts = missing_fonts_in(&scene, crate::raster::font_store());
+                    let missing_fonts = missing_fonts_in(&scene);
                     Loaded {
                         scene,
                         source: path.to_path_buf(),
@@ -647,7 +728,12 @@ impl Player {
             open_package(&path.to_string_lossy())
                 .map(|pkg| {
                     let media = media_store_for(&pkg);
-                    let missing_fonts = missing_fonts_in(&pkg.scene, crate::raster::font_store());
+                    // A preset may point at font bytes it carries
+                    // (`am-internal:///<sha1>`) instead of a Google family;
+                    // those have to be in the store before the missing list is
+                    // worked out, or a font that is right there reads as absent.
+                    install_package_fonts(&pkg);
+                    let missing_fonts = missing_fonts_in(&pkg.scene);
                     let soundtrack = audio_temp_for(&pkg.scene, &pkg).map(|a| a.path);
                     Loaded {
                         scene: pkg.scene,
@@ -1003,6 +1089,13 @@ mod tests {
             !set_text_size(&mut scene.layers, 1, 10.0),
             "a shape is not a text layer"
         );
+    }
+
+    /// `add_font` is what the picker relies on to tell a font from a renamed
+    /// zip; a file that is not a font must not be reported as added.
+    #[test]
+    fn a_file_that_is_not_a_font_is_refused() {
+        assert!(!crate::raster::add_font(vec![0u8; 128]));
     }
 
     /// A share link stands for a file in a public bucket, and the name is not

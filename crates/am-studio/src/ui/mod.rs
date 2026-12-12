@@ -557,6 +557,7 @@ fn inspector(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
                 div().id("relink-none")
             },
         )
+        .child(fonts_block(player, cx))
         .child(section("BLEND & TRIM"))
         .child(prop_row("Blend", &format!("{:?}", layer.blend)))
         .child(prop_row(
@@ -908,6 +909,60 @@ fn text_section(
             },
         ))
         .child(prop_row("Align", &format!("{:?}", text.align)))
+}
+
+/// The fonts this preset asks for that nobody can supply, and the one button
+/// that fixes it.
+///
+/// Worth taking inspector space: a missing font does not fail, it quietly draws
+/// the wrong letterforms, which is worse than an error for typography work.
+fn fonts_block(player: &Player, cx: &mut Context<Player>) -> gpui::Stateful<gpui::Div> {
+    let missing = player
+        .loaded
+        .as_ref()
+        .map(|l| l.missing_fonts.clone())
+        .unwrap_or_default();
+    let mut block = div().id("fonts").flex().flex_col();
+    if missing.is_empty() {
+        return block;
+    }
+    block = block.child(section("FONT NOT INSTALLED")).child(
+        div()
+            .px_3()
+            .pb_1()
+            .text_xs()
+            .text_color(t::faint())
+            .child("Text draws in a fallback face. Pick the file once and it stays."),
+    );
+    for font in missing {
+        block = block.child(
+            div()
+                .mx_3()
+                .py_1()
+                .text_xs()
+                .text_color(t::muted())
+                .child(font),
+        );
+    }
+    block.child(
+        div()
+            .id("add-font")
+            .mx_3()
+            .mt_2()
+            .h(px(26.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .border_1()
+            .border_color(t::accent())
+            .text_xs()
+            .text_color(t::accent())
+            .child("ADD FONT FILE")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.begin_add_font();
+                cx.notify();
+            })),
+    )
 }
 
 /// One inspector row you can click into and type.

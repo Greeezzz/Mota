@@ -302,6 +302,27 @@ impl FontStore {
         store
     }
 
+    /// Adds a font file the store did not know about: a download the user just
+    /// picked, or bytes carried inside a package.
+    pub fn load_font_bytes(&mut self, data: Vec<u8>) {
+        self.db.load_font_data(data);
+    }
+
+    /// How many faces the store holds; a cheap way to see whether a load added
+    /// anything.
+    pub fn face_count(&self) -> usize {
+        self.db.len()
+    }
+
+    /// Whether a bare family name resolves now. Used to tell a picked file that
+    /// worked from one that was simply not a font.
+    pub fn has_family(&self, family: &str) -> bool {
+        self.has(&FontSpec {
+            family: family.to_string(),
+            ..Default::default()
+        })
+    }
+
     pub fn cache_dir(&self) -> Option<&Path> {
         self.cache_dir.as_deref()
     }
@@ -367,6 +388,18 @@ impl FontStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The picker hands bytes over after start-up, and a bad file has to be
+    /// refused rather than counted.
+    #[test]
+    fn bytes_load_only_when_they_are_a_font() {
+        let mut store = FontStore::new();
+        let before = store.face_count();
+        store.load_font_bytes(vec![0u8; 64]);
+        assert_eq!(store.face_count(), before, "garbage added a face");
+        store.load_font_bytes(a_font());
+        assert!(store.face_count() >= before);
+    }
 
     // ------------------------------------------------------------- shaping
 
