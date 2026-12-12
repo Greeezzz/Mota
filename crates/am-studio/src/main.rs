@@ -59,12 +59,13 @@ fn export_to(source: &std::path::Path, options: &export::Options) -> Result<u32,
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("xml"));
-    let (scene, media) = if is_xml {
+    let (scene, media, audio) = if is_xml {
         let text =
             std::fs::read_to_string(source).map_err(|e| format!("{}: {e}", source.display()))?;
         (
             parse_scene(&text).map_err(|e| format!("{e:?}"))?,
             MediaStore::new(),
+            None,
         )
     } else {
         let pkg = open_package(&source.to_string_lossy()).map_err(|e| format!("{e:?}"))?;
@@ -76,12 +77,52 @@ fn export_to(source: &std::path::Path, options: &export::Options) -> Result<u32,
             );
         }
         let store = media_store_for(&pkg);
-        (pkg.scene, store)
+        // ffmpeg needs a path, so the soundtrack is unpacked first and removed
+        // again once the mux is done.
+        let audio = audio_temp_for(&pkg.scene, &pkg);
+        (pkg.scene, store, audio)
     };
     if is_xml {
         eprintln!("note: an XML alone carries no media; layers will show placeholder tints");
     }
-    export::run(&scene, &media, gpu.as_ref(), options)
+    let result = export::run(&scene, &media, gpu.as_ref(), options, audio.as_ref());
+    if let Some(audio) = &audio {
+        let _ = std::fs::remove_file(&audio.path);
+    }
+    result
+}
+
+/// Unpacks the scene's first audio clip to a temp file, so ffmpeg can mux it.
+///
+/// Only the first clip is used: one track, no layering, no fade. Enough for a
+/// preset whose whole soundtrack is one song.
+fn audio_temp_for(
+    scene: &am_core::scene::Scene,
+    pkg: &am_import::Package,
+) -> Option<export::Audio> {
+    // ponytail: first clip only, no `in_time` trim. Add when a preset arrives
+    // that starts its song mid-file.
+    let clip = scene.audio.first()?;
+    let name = clip
+        .src
+        .rsplit_once(':')
+        .map_or(clip.src.as_str(), |(_, n)| n);
+    let reference = scene
+        .media
+        .iter()
+        .find(|m| m.filename.as_deref() == Some(name) || m.uri.ends_with(&format!(":{name}")))?;
+    let hash = reference.content_hash()?;
+    let bytes = pkg.media.get(&hash.to_uppercase())?;
+    let ext = std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("m4a");
+    let path = std::env::temp_dir().join(format!("mota-audio-{}.{ext}", std::process::id()));
+    std::fs::write(&path, bytes).ok()?;
+    Some(export::Audio {
+        path,
+        delay_ms: clip.start_time,
+    })
 }
 
 struct Player {

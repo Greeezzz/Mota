@@ -6,7 +6,7 @@
 //! way out.
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
@@ -27,12 +27,21 @@ pub struct Options {
     pub to_ms: Option<f64>,
 }
 
+/// The preset's own soundtrack, unpacked to a file because ffmpeg wants a path.
+pub struct Audio {
+    pub path: PathBuf,
+    /// Where the clip starts on the timeline. A clip that begins at 500 ms is
+    /// silent for the first half second of the video.
+    pub delay_ms: i64,
+}
+
 /// Renders `scene` into `opts.out`, returning how many frames were written.
 pub fn run(
     scene: &Scene,
     media: &MediaStore,
     gpu: Option<&Gpu>,
     opts: &Options,
+    audio: Option<&Audio>,
 ) -> Result<u32, String> {
     let fps = opts.fps.unwrap_or(scene.fps as f64).max(1.0);
     let (w, h) = export_size(scene, opts.long_side);
@@ -52,16 +61,33 @@ pub fn run(
         }
     }
 
-    let mut child = Command::new("ffmpeg")
-        .args(["-y", "-loglevel", "error", "-f", "rawvideo"])
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-y", "-loglevel", "error"]);
+    cmd.args(["-f", "rawvideo"])
         .args(["-pixel_format", "rgba"])
         .args(["-video_size", &format!("{w}x{h}")])
         .args(["-framerate", &format!("{fps}")])
-        .args(["-i", "pipe:0"])
+        .args(["-i", "pipe:0"]);
+    if let Some(audio) = audio {
+        // The frames must stay input 0: `-map 0:v:0` below is what keeps the
+        // soundtrack from being dropped when two files are muxed.
+        cmd.args(audio_input(audio));
+    }
+    cmd
         // `yuv420p` is the one colour space every player accepts; `crf 18` is
         // visually lossless for this kind of flat colour work.
         .args(["-c:v", "libx264", "-preset", "medium", "-crf", "18"])
-        .args(["-pix_fmt", "yuv420p"])
+        .args(["-pix_fmt", "yuv420p"]);
+    if audio.is_some() {
+        // Input 0 is the raw frames, input 1 the soundtrack; without the maps
+        // ffmpeg picks one stream per file and drops the audio.
+        cmd.args(["-map", "0:v:0", "-map", "1:a:0"]);
+        cmd.args(["-c:a", "aac", "-b:a", "160k"]);
+        // A fifteen-second song must not stretch a two-second graphic into a
+        // fifteen-second file: the picture decides where the export ends.
+        cmd.arg("-shortest");
+    }
+    let mut child = cmd
         .arg(&opts.out)
         .stdin(Stdio::piped())
         .spawn()
@@ -90,6 +116,20 @@ pub fn run(
         return Err(format!("ffmpeg exited with {status}"));
     }
     Ok(written)
+}
+
+/// The arguments that put a soundtrack in front of the video input.
+fn audio_input(audio: &Audio) -> Vec<String> {
+    let mut args = Vec::new();
+    if audio.delay_ms > 0 {
+        // `-itsoffset` pushes the stream later, so a clip that starts at 500 ms
+        // is not heard over the first half second of picture.
+        args.push("-itsoffset".into());
+        args.push(format!("{:.3}", audio.delay_ms as f64 / 1000.0));
+    }
+    args.push("-i".into());
+    args.push(audio.path.to_string_lossy().to_string());
+    args
 }
 
 /// The output size: the scene's own pixels unless a long side was asked for.
@@ -137,6 +177,23 @@ mod tests {
 </scene>"##;
 
     #[test]
+    fn a_clip_that_starts_late_is_offset_not_trimmed() {
+        let audio = Audio {
+            path: PathBuf::from("song.mp4"),
+            delay_ms: 500,
+        };
+        assert_eq!(
+            audio_input(&audio),
+            vec!["-itsoffset", "0.500", "-i", "song.mp4"]
+        );
+        let at_zero = Audio {
+            path: PathBuf::from("song.mp4"),
+            delay_ms: 0,
+        };
+        assert_eq!(audio_input(&at_zero), vec!["-i", "song.mp4"]);
+    }
+
+    #[test]
     fn size_defaults_to_the_scene_and_honours_a_long_side() {
         let scene = parse_scene(XML).expect("parses");
         assert_eq!(export_size(&scene, None), (180, 320));
@@ -159,10 +216,58 @@ mod tests {
             from_ms: None,
             to_ms: None,
         };
-        let frames = run(&scene, &store, gpu.as_ref(), &opts).expect("exports");
+        let frames = run(&scene, &store, gpu.as_ref(), &opts, None).expect("exports");
         assert_eq!(frames, 25, "500 ms at 50 fps is 25 frames");
         let size = std::fs::metadata(&out).expect("file exists").len();
         assert!(size > 1000, "a real mp4, got {size} bytes");
         let _ = std::fs::remove_file(&out);
+    }
+
+    /// A tone in, an audio stream out: the mux path is one ffmpeg invocation and
+    /// only a file probe can say whether the maps really kept the second input.
+    #[test]
+    #[ignore = "needs ffmpeg on PATH"]
+    fn the_soundtrack_reaches_the_file() {
+        let tone = std::env::temp_dir().join("am-export-tone.m4a");
+        let made = Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-f", "lavfi"])
+            .args(["-i", "sine=frequency=440:duration=2"])
+            .args(["-c:a", "aac"])
+            .arg(&tone)
+            .status()
+            .expect("ffmpeg makes the tone");
+        assert!(made.success(), "tone was not written");
+
+        let scene = parse_scene(XML).expect("parses");
+        let store = MediaStore::new();
+        let gpu = Gpu::new();
+        let out = std::env::temp_dir().join("am-export-audio.mp4");
+        let opts = Options {
+            out: out.to_string_lossy().to_string(),
+            fps: None,
+            long_side: Some(160),
+            from_ms: None,
+            to_ms: None,
+        };
+        let audio = Audio {
+            path: tone.clone(),
+            delay_ms: 0,
+        };
+        run(&scene, &store, gpu.as_ref(), &opts, Some(&audio)).expect("exports");
+
+        let probe = Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "a"])
+            .args(["-show_entries", "stream=codec_name"])
+            .args(["-of", "csv=p=0"])
+            .arg(&out)
+            .output()
+            .expect("ffprobe runs");
+        let codecs = String::from_utf8_lossy(&probe.stdout);
+        assert!(
+            codecs.contains("aac"),
+            "no audio stream in the export, got {codecs:?}"
+        );
+        let _ = std::fs::remove_file(&out);
+        let _ = std::fs::remove_file(&tone);
     }
 }
