@@ -7,6 +7,7 @@
 //!
 //! Keys: Space play/pause · ←/→ one frame · Home/End · R restart.
 
+mod audio;
 mod export;
 mod path;
 mod raster;
@@ -47,6 +48,9 @@ struct Loaded {
     /// text renders in whatever the system falls back to, which is a silent
     /// wrong answer rather than a visible failure.
     missing_fonts: Vec<String>,
+    /// The soundtrack unpacked to a temp file, kept for `audio::Preview` and
+    /// removed when the next project replaces it.
+    soundtrack: Option<PathBuf>,
 }
 
 /// Opens a package or a bare XML and renders it to video.
@@ -135,6 +139,9 @@ struct Player {
     gpu: Option<Gpu>,
     /// Adapter name, or why effects are off, for the status line.
     gpu_note: String,
+    /// The soundtrack under the preview, if the project has one and the machine
+    /// has an audio device.
+    audio: Option<audio::Preview>,
     /// The image painted last frame. GPUI keys its sprite atlas by image id and
     /// assigns a fresh id to every `RenderImage`, so without dropping the old
     /// one the atlas keeps one full-size texture per frame ever drawn.
@@ -382,6 +389,7 @@ impl Player {
             error: None,
             gpu,
             gpu_note,
+            audio: None,
             last_image: None,
             selected: None,
             root_focus: cx.focus_handle(),
@@ -632,6 +640,7 @@ impl Player {
                         missing_media: 0,
                         media: MediaStore::new(),
                         missing_fonts,
+                        soundtrack: None,
                     }
                 })
         } else {
@@ -639,12 +648,14 @@ impl Player {
                 .map(|pkg| {
                     let media = media_store_for(&pkg);
                     let missing_fonts = missing_fonts_in(&pkg.scene, crate::raster::font_store());
+                    let soundtrack = audio_temp_for(&pkg.scene, &pkg).map(|a| a.path);
                     Loaded {
                         scene: pkg.scene,
                         source: path.to_path_buf(),
                         missing_media: pkg.missing.len(),
                         media,
                         missing_fonts,
+                        soundtrack,
                     }
                 })
                 .map_err(|e| e.to_string())
@@ -663,6 +674,25 @@ impl Player {
                     loaded.scene.fps,
                     loaded.scene.effect_usage().len()
                 );
+                self.audio = None;
+                if let Some(old) = self.loaded.take() {
+                    if let Some(path) = old.soundtrack {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+                self.audio = match &loaded.soundtrack {
+                    Some(path) => match audio::Preview::open(path.clone()) {
+                        Ok(preview) => {
+                            println!("soundtrack: {}", path.display());
+                            Some(preview)
+                        }
+                        Err(reason) => {
+                            eprintln!("soundtrack not played: {reason}");
+                            None
+                        }
+                    },
+                    None => None,
+                };
                 // Something has to be selected on open, or the inspector greets
                 // the user with an empty column.
                 self.selected = loaded.scene.all_layers().first().map(|layer| layer.id);
@@ -696,6 +726,9 @@ impl Player {
         let now = Instant::now();
         let prev = self.last_tick.replace(now);
         if !self.playing {
+            if let Some(audio) = &self.audio {
+                audio.pause();
+            }
             return;
         }
         let Some(prev) = prev else { return };
@@ -706,6 +739,9 @@ impl Player {
         self.playhead_ms += now.duration_since(prev).as_secs_f64() * 1000.0;
         while self.playhead_ms > total {
             self.playhead_ms -= total;
+        }
+        if let Some(audio) = &mut self.audio {
+            audio.follow(self.playhead_ms);
         }
     }
 

@@ -22,6 +22,7 @@ image = "0.25"
 rayon = "1.10"
 # A file picker cannot live on the UI thread, and GPUI 0.2 ships none.
 rfd = "0.15"
+rodio = { version = "0.21", features = ["symphonia-aac", "symphonia-isomp4"] }
 
 [dev-dependencies]
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
