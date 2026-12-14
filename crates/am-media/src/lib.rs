@@ -2,17 +2,15 @@
 //!
 //! A layer's `<media>` reference is an `am-internal:///<sha1>` URI; the bytes
 //! live in the project package under that hash. Images are decoded in-process
-//! with the `image` crate. Video is handed to `ffmpeg` one frame at a time,
-//! which is the one place this crate shells out.
-//!
-//! Video is the weak half and it is worth being plain about it: seeking to an
-//! arbitrary time costs an ffmpeg start-up, so playback of a video layer is
-//! frame-accurate but not real-time. Stepping the timeline and scrubbing work
-//! correctly. Swapping in a streaming decoder later does not change this
-//! module's API — `video_frame` takes a time and returns a picture either way.
+//! with the `image` crate. Video is handed to `ffmpeg`, which this crate keeps
+//! running and reads frame after frame, so playing forward costs a decode per
+//! frame and only a jump costs a new process. This is the one place this crate
+//! shells out.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use image::imageops::FilterType;
@@ -104,6 +102,13 @@ enum Kind {
     Unknown,
 }
 
+/// Decoded video frames kept, in bytes.
+const FRAME_BUDGET: usize = 192 << 20;
+
+/// Decoders left running between requests. One clip used by two layers at
+/// different times needs two, or each would restart the other's.
+const DECODERS: usize = 4;
+
 #[derive(Clone)]
 struct VideoInfo {
     width: u32,
@@ -117,6 +122,10 @@ struct Cache {
     images: HashMap<String, Option<Arc<Image>>>,
     videos: HashMap<String, Option<VideoInfo>>,
     frames: HashMap<(String, i64), Option<Arc<Image>>>,
+    /// Frame keys oldest first, for staying inside [`FRAME_BUDGET`].
+    order: VecDeque<(String, i64)>,
+    frame_bytes: usize,
+    decoders: Vec<Decoder>,
 }
 
 /// Resolves the media a scene references, by content hash.
@@ -126,7 +135,7 @@ struct Cache {
 #[derive(Default)]
 pub struct MediaStore {
     /// Uppercase content hash to the raw bytes from the package.
-    bytes: HashMap<String, Vec<u8>>,
+    bytes: HashMap<String, Arc<Vec<u8>>>,
     kinds: HashMap<String, Kind>,
     /// A layer can name media by the file's own name instead of its hash
     /// (`amproj:27fd0cf2...jpg`), while the package filed the bytes under the
@@ -135,6 +144,8 @@ pub struct MediaStore {
     /// (`ssstik.io_1794731001301.mp4`), so they cannot be split like a stem.
     names: HashMap<String, String>,
     cache: Mutex<Cache>,
+    /// Long side video is decoded down to; `None` keeps its own size.
+    video_side: Option<u32>,
 }
 
 /// Pictures are downscaled to this on the long side. The preview is capped at
@@ -155,13 +166,13 @@ impl MediaStore {
         // `image` call decode the new bytes.
         if let Ok(mut cache) = self.cache.lock() {
             cache.images.remove(&key);
-            cache
-                .frames
-                .retain(|(hash, _), _| !hash.eq_ignore_ascii_case(&key));
+            cache.videos.remove(&key);
+            cache.decoders.retain(|d| d.key != key);
+            cache.drop_frames(|hash| hash == key);
         }
         let kind = classify(mime, bytes.get(..16).unwrap_or(&[]));
         self.kinds.insert(key.clone(), kind);
-        self.bytes.insert(key, bytes);
+        self.bytes.insert(key, Arc::new(bytes));
     }
 
     /// Number of media files held.
@@ -179,30 +190,59 @@ impl MediaStore {
         self.names.insert(name.to_lowercase(), key.to_uppercase());
     }
 
-    /// Swaps the bytes behind a URI, for when someone puts their own picture
-    /// where the preset had one. The key is kept — a layer names the media it
-    /// was authored against, and that name does not change because the file did.
+    /// Puts your own file where the preset had one. The key is kept — a layer
+    /// names the media it was authored against, and that name does not change
+    /// because the file did. A slot that never had bytes (a bare XML) is filled
+    /// the same way.
     ///
-    /// Returns false when the URI names nothing this store ever held; there is
-    /// no key to overwrite in that case, and inventing one would leave the layer
-    /// pointing at a hash nobody asks for.
+    /// Returns false when the URI names nothing at all.
     pub fn replace(&mut self, uri: &str, mime: Option<&str>, bytes: Vec<u8>) -> bool {
-        // `key_of` derives a key from any uri; replacing needs one the store
-        // actually holds, or the layer would keep pointing at bytes nobody can
-        // decode and the relink would look like it worked.
-        let Some(key) = self.key_of(uri).filter(|key| self.bytes.contains_key(key)) else {
+        let Some(key) = self.key_of(uri) else {
             return false;
         };
-        // The decoded picture is stale the moment the bytes change; a cached
-        // frame of the old file showing over the new one is the worst outcome.
-        if let Ok(mut cache) = self.cache.lock() {
-            cache.images.insert(key.clone(), None);
-            cache
-                .frames
-                .retain(|(hash, _), _| !hash.eq_ignore_ascii_case(&key));
-        }
         self.insert(&key, mime, bytes);
         true
+    }
+
+    /// The raw file behind a URI, if there is one.
+    pub fn bytes(&self, uri: &str) -> Option<&[u8]> {
+        self.bytes.get(&self.key_of(uri)?).map(|b| b.as_slice())
+    }
+
+    /// A copy of the media as it is now, for a worker thread to render from
+    /// while this one goes on being edited. The files and everything already
+    /// decoded are shared, so it is cheap; running decoders are not.
+    pub fn snapshot(&self) -> Self {
+        let cache = self.cache.lock().map(|c| c.fork()).unwrap_or_default();
+        Self {
+            bytes: self.bytes.clone(),
+            kinds: self.kinds.clone(),
+            names: self.names.clone(),
+            cache: Mutex::new(cache),
+            video_side: self.video_side,
+        }
+    }
+
+    /// Lets go of decoded video and running decoders, for a store that is only
+    /// being held in case it is wanted again.
+    pub fn trim(&self) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.decoders.clear();
+            cache.drop_frames(|_| true);
+        }
+    }
+
+    /// Decodes video no larger than `side` on its long edge. A preview has no
+    /// use for more, and it is several times quicker; an export passes `None`.
+    pub fn set_video_side(&mut self, side: Option<u32>) {
+        if self.video_side == side {
+            return;
+        }
+        self.video_side = side;
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.decoders.clear();
+            cache.drop_frames(|_| true);
+        }
     }
 
     /// The hash a URI resolves to: by file name when the scene wrote one, by
@@ -254,28 +294,45 @@ impl MediaStore {
     /// The video frame showing at `time_s` seconds into the clip.
     ///
     /// Quantises to the source frame rate, so asking twice inside one frame's
-    /// span returns the same picture from the cache instead of starting ffmpeg
-    /// again.
+    /// span returns the same picture from the cache. `None` for a still picture:
+    /// ffmpeg would open one happily, as a film one frame long.
     pub fn video_frame(&self, uri: &str, time_s: f64) -> Option<Arc<Image>> {
         let key = self.key_of(uri)?;
+        if self.kinds.get(&key) == Some(&Kind::Image) {
+            return None;
+        }
         let info = self.video_info(&key)?;
         let index = (time_s.max(0.0) * info.fps).round() as i64;
         let cache_key = (key.clone(), index);
+        // Close enough ahead that reading up to it beats starting again.
+        let reach = (info.fps * 2.0) as i64;
 
-        {
+        let running = {
             let mut cache = self.cache.lock().ok()?;
             if let Some(hit) = cache.frames.get(&cache_key) {
                 return hit.clone();
             }
-            // One frame per timestamp adds up over a long scrub; keep it small.
-            if cache.frames.len() > 240 {
-                cache.frames.clear();
-            }
-        }
+            let best = cache
+                .decoders
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| d.key == key && d.next <= index && index - d.next <= reach)
+                .max_by_key(|(_, d)| d.next)
+                .map(|(i, _)| i);
+            best.map(|i| cache.decoders.remove(i))
+        };
 
-        let frame = extract_frame(&info, index).map(Arc::new);
+        // Decoded outside the lock: other layers go on being served meanwhile.
+        let mut decoder = running.or_else(|| Decoder::start(&key, &info, index, self.video_side));
+        let frame = decoder.as_mut().and_then(|d| d.frame(index)).map(Arc::new);
         let mut cache = self.cache.lock().ok()?;
-        cache.frames.insert(cache_key, frame.clone());
+        if let (Some(decoder), true) = (decoder, frame.is_some()) {
+            if cache.decoders.len() >= DECODERS {
+                cache.decoders.remove(0);
+            }
+            cache.decoders.push(decoder);
+        }
+        cache.keep(cache_key, frame.clone());
         frame
     }
 
@@ -340,9 +397,51 @@ fn ffmpeg() -> String {
     std::env::var("AM_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_string())
 }
 
+/// Whether `ffmpeg` can be started at all. Without it every video layer stays a
+/// flat tint, so the window says so. Asked once: the header draws every frame.
+pub fn ffmpeg_available() -> bool {
+    static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FOUND.get_or_init(|| {
+        std::process::Command::new(ffmpeg())
+            .arg("-version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+    })
+}
+
+/// Pixel size and, for video and sound, length in microseconds: what a saved
+/// project writes beside a file.
+pub fn describe(path: &Path) -> (Option<(u32, u32)>, Option<u64>) {
+    if let Ok(size) = image::image_dimensions(path) {
+        return (Some(size), None);
+    }
+    let duration = std::process::Command::new(ffmpeg())
+        .args(["-hide_banner", "-i"])
+        .arg(path)
+        .output()
+        .ok()
+        .and_then(|out| {
+            let text = String::from_utf8_lossy(&out.stderr);
+            let time = text.split("Duration: ").nth(1)?.split(',').next()?;
+            let mut seconds = 0.0;
+            for part in time.split(':') {
+                seconds = seconds * 60.0 + part.trim().parse::<f64>().ok()?;
+            }
+            Some((seconds * 1e6) as u64)
+        });
+    let size = probe_dimensions(path).map(|(w, h, _)| (w, h));
+    (size, duration)
+}
+
 fn probe_video(key: &str, bytes: &[u8]) -> Option<VideoInfo> {
-    let path = temp_path(key, "mp4");
-    if std::fs::write(&path, bytes).is_err() {
+    let clean: String = key
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(32)
+        .collect();
+    let path = temp_path(&format!("{clean}-{}", bytes.len()), "mp4");
+    let written = std::fs::metadata(&path).is_ok_and(|m| m.len() == bytes.len() as u64);
+    if !written && std::fs::write(&path, bytes).is_err() {
         return None;
     }
     let (width, height, fps) = probe_dimensions(&path)?;
@@ -377,7 +476,17 @@ fn probe_dimensions(path: &Path) -> Option<(u32, u32, f64)> {
             }
         }
     }
-    let (w, h) = dims?;
+    let (mut w, mut h) = dims?;
+    // A phone clip is often stored on its side; ffmpeg turns it upright as it
+    // decodes, so the size to expect is the turned one.
+    let turned = text.lines().any(|l| {
+        let l = l.trim();
+        (l.contains("rotation of") || l.starts_with("rotate"))
+            && (l.contains("90") || l.contains("270"))
+    });
+    if turned {
+        std::mem::swap(&mut w, &mut h);
+    }
 
     // "30 fps" or "29.97 fps"
     let fps = line
@@ -391,37 +500,159 @@ fn probe_dimensions(path: &Path) -> Option<(u32, u32, f64)> {
     Some((w, h, if fps > 0.0 { fps } else { 30.0 }))
 }
 
-/// Grabs one frame by seeking. `-ss` before `-i` seeks the container, which is
-/// much faster than decoding up to the timestamp.
-fn extract_frame(info: &VideoInfo, index: i64) -> Option<Image> {
-    let time = (index as f64 / info.fps).max(0.0);
-    let out = std::process::Command::new(ffmpeg())
-        .args(["-v", "error", "-ss", &format!("{time:.4}"), "-i"])
-        .arg(&info.path)
-        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
-        .output()
-        .ok()?;
-
-    let expected = (info.width * info.height * 4) as usize;
-    if out.stdout.len() < expected {
-        return None;
+impl Cache {
+    fn keep(&mut self, key: (String, i64), frame: Option<Arc<Image>>) {
+        let size = frame.as_ref().map_or(0, |f| f.rgba.len());
+        if self.frames.insert(key.clone(), frame).is_some() {
+            return;
+        }
+        self.order.push_back(key);
+        self.frame_bytes += size;
+        while self.frame_bytes > FRAME_BUDGET && self.order.len() > 1 {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(Some(gone)) = self.frames.remove(&old) {
+                self.frame_bytes -= gone.rgba.len();
+            }
+        }
     }
-    Some(Image::from_rgba(
-        info.width,
-        info.height,
-        out.stdout[..expected].to_vec(),
-    ))
+
+    fn drop_frames(&mut self, gone: impl Fn(&str) -> bool) {
+        self.frames.retain(|(hash, _), _| !gone(hash));
+        self.order.retain(|(hash, _)| !gone(hash));
+        self.frame_bytes = self
+            .frames
+            .values()
+            .map(|f| f.as_ref().map_or(0, |f| f.rgba.len()))
+            .sum();
+    }
+
+    fn fork(&self) -> Self {
+        Self {
+            images: self.images.clone(),
+            videos: self.videos.clone(),
+            frames: self.frames.clone(),
+            order: self.order.clone(),
+            frame_bytes: self.frame_bytes,
+            decoders: Vec::new(),
+        }
+    }
+}
+
+/// One ffmpeg left running, handing out a clip's frames in order.
+struct Decoder {
+    key: String,
+    /// The index of the frame the pipe holds next.
+    next: i64,
+    width: u32,
+    height: u32,
+    child: Child,
+    out: ChildStdout,
+}
+
+impl Decoder {
+    /// Starts at frame `index`. `-ss` before `-i` seeks the container, which is
+    /// much faster than decoding up to the timestamp; `fps` makes the frames
+    /// evenly spaced, so the nth read is `n / fps` seconds further on even for a
+    /// recording whose own rate wanders.
+    fn start(key: &str, info: &VideoInfo, index: i64, side: Option<u32>) -> Option<Self> {
+        let long = info.width.max(info.height).max(1);
+        let scale = side.map_or(1.0, |s| (s as f64 / long as f64).min(1.0));
+        let width = ((info.width as f64 * scale).round() as u32).max(1);
+        let height = ((info.height as f64 * scale).round() as u32).max(1);
+        let time = (index as f64 / info.fps).max(0.0);
+        let mut child = Command::new(ffmpeg())
+            .args(["-v", "error", "-nostdin", "-ss", &format!("{time:.4}"), "-i"])
+            .arg(&info.path)
+            .args(["-an", "-vf", &format!("fps={},scale={width}:{height}", info.fps)])
+            .args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let out = child.stdout.take()?;
+        Some(Self {
+            key: key.to_string(),
+            next: index,
+            width,
+            height,
+            child,
+            out,
+        })
+    }
+
+    /// Reads on to frame `index`. `None` once the clip has ended.
+    fn frame(&mut self, index: i64) -> Option<Image> {
+        let mut rgba = vec![0; (self.width * self.height * 4) as usize];
+        while self.next <= index {
+            self.out.read_exact(&mut rgba).ok()?;
+            self.next += 1;
+        }
+        Some(Image::from_rgba(self.width, self.height, rgba))
+    }
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 fn temp_path(key: &str, extension: &str) -> PathBuf {
     let dir = std::env::temp_dir().join("am-studio-media");
     let _ = std::fs::create_dir_all(&dir);
-    dir.join(format!("{}.{extension}", &key[..key.len().min(32)]))
+    dir.join(format!("{key}.{extension}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_still_picture_is_not_played_as_a_film() {
+        let mut store = MediaStore::new();
+        store.insert("PHOTO", Some("image/png"), png(2, 2, [1, 2, 3, 255]));
+        assert!(store.video_frame("amproj:PHOTO.png", 0.0).is_none());
+        assert!(store.image("amproj:PHOTO.png").is_some());
+    }
+
+    /// Needs ffmpeg, so it is skipped where there is none.
+    #[test]
+    fn a_clip_reads_the_same_whether_played_or_jumped_to() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let path = temp_path("decoder-test", "mp4");
+        let made = Command::new(ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .args(["testsrc=size=64x48:rate=10:duration=2", "-pix_fmt", "yuv420p"])
+            .arg(&path)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(made);
+        let bytes = std::fs::read(&path).expect("clip");
+        let fill = |side| {
+            let mut store = MediaStore::new();
+            store.insert("CLIP", Some("video/mp4"), bytes.clone());
+            store.set_video_side(side);
+            store
+        };
+        let (played, jumped) = (fill(None), fill(None));
+        let in_order: Vec<_> = (0..15)
+            .map(|i| played.video_frame("am:CLIP.mp4", i as f64 / 10.0).expect("frame"))
+            .collect();
+        for i in [12usize, 3, 7, 0] {
+            let lone = jumped.video_frame("am:CLIP.mp4", i as f64 / 10.0).expect("frame");
+            assert_eq!(lone.rgba, in_order[i].rgba, "frame {i}");
+        }
+        assert_ne!(in_order[0].rgba, in_order[12].rgba);
+        assert!(played.video_frame("am:CLIP.mp4", 9.0).is_none());
+        let small = fill(Some(32)).video_frame("am:CLIP.mp4", 0.5).expect("frame");
+        assert_eq!((small.width, small.height), (32, 24));
+    }
 
     /// An RGBA buffer encoded as a PNG, the way a picked file would arrive.
     fn png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
@@ -466,13 +697,14 @@ mod tests {
         );
 
         assert!(
-            !store.replace(
+            store.replace(
                 "am-internal:///nobody.png",
                 Some("image/png"),
                 png(2, 2, [0, 0, 0, 255])
             ),
-            "a uri the store never held cannot be replaced"
+            "an empty slot can be filled"
         );
+        assert!(!store.replace("", None, Vec::new()), "no uri, no slot");
     }
 
     fn solid(width: u32, height: u32, rgba: [u8; 4]) -> Image {

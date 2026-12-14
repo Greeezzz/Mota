@@ -124,6 +124,15 @@ fn draw_layers(
     for (index, layer) in layers.iter().enumerate() {
         // `t` is a fraction of the layer's window, which is what keyframes are
         // written in; the effect scripts that count in seconds get seconds.
+        // A parented layer's transform is relative to its parent's, which may
+        // itself be parented. This shadows `parent` for the whole iteration.
+        let mut parent = parent;
+        let mut depth = 0.0;
+        for link in am_core::scene::parent_chain(layers, layer) {
+            let pose = link.transform.sample(link.held_time(playhead_ms));
+            parent = parent.mul(Mat::from_transform(&pose));
+            depth += pose.z;
+        }
         let local = layer.local_time(playhead_ms);
         let t = local.unwrap_or(0.0);
         let seconds = layer.local_seconds(playhead_ms);
@@ -151,7 +160,12 @@ fn draw_layers(
         // layer's own geometry, which the scripts do not get handed.
         move_along_path(layer, &mut xf, t);
 
-        let matrix = parent.mul(Mat::from_transform(&xf));
+        // Depth adds up along the parent chain, then the camera turns it into
+        // size. A layer at or behind the camera is not drawn.
+        let Some(lens) = perspective(ctx.scene_center, depth + xf.z) else {
+            continue;
+        };
+        let matrix = lens.mul(parent.mul(Mat::from_transform(&xf)));
 
         // Non-local effects act on the composite, so they run last. The ones
         // that read the backdrop (`lift`) need the canvas as it was *before*
@@ -350,11 +364,25 @@ pub fn add_font(bytes: Vec<u8>) -> bool {
     fonts().load_font_bytes(bytes);
     let added = fonts().face_count() > before;
     if added {
-        // Every cached picture was drawn with the fallback; the key does not
-        // change when a font appears, so the cache has to go.
-        clear_text_cache();
+        forget_drawn_text();
     }
     added
+}
+
+/// Looks at the installed fonts again, for one installed while Mota was open.
+pub fn refresh_fonts() {
+    fonts().refresh();
+    forget_drawn_text();
+}
+
+/// Counts changes to the set of fonts. It is part of every cached text picture's
+/// key, so a frame being drawn while the fonts change cannot leave its stand-in
+/// behind for the next one.
+static FONT_CHANGES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn forget_drawn_text() {
+    FONT_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    clear_text_cache();
 }
 
 fn clear_text_cache() {
@@ -406,7 +434,8 @@ fn text_picture(text: &TextContent, t: f32, style: TextStyle) -> Option<std::syn
     }
 
     let key = format!(
-        "{:?}|{}|{:.2}|{:?}|{:?}|{:.3}|{:.3}|{:?}",
+        "{}|{:?}|{}|{:.2}|{:?}|{:?}|{:.3}|{:.3}|{:?}",
+        FONT_CHANGES.load(std::sync::atomic::Ordering::Relaxed),
         text.font,
         content,
         size,
@@ -421,7 +450,17 @@ fn text_picture(text: &TextContent, t: f32, style: TextStyle) -> Option<std::syn
     }
 
     let spec = text.font.as_deref().map(am_text::FontSpec::parse)?;
-    let bytes = fonts().resolve(&spec)?;
+    // A font that is not here still draws, in a stand-in, so the words and
+    // their place can be read. The UI marks the layer as missing its font.
+    // One lock for the whole chain: taking it twice in a statement deadlocks.
+    let bytes = {
+        let store = fonts();
+        store.resolve(&spec).or_else(|| {
+            ["Roboto", "Segoe UI", "Arial", "Helvetica", "DejaVu Sans", "Liberation Sans"]
+                .iter()
+                .find_map(|name| store.resolve(&am_text::FontSpec::parse(name)))
+        })
+    }?;
     let align = text.align;
     // The original leaves `wrapWidth` at 0 when the preset does not wrap.
     let wrap = text.wrap_width.filter(|w| *w > 0.5);
@@ -449,7 +488,7 @@ fn text_picture(text: &TextContent, t: f32, style: TextStyle) -> Option<std::syn
     });
     if let Ok(mut cache) = text_cache().lock() {
         // Bounded so a long animation over many strings cannot grow forever.
-        if cache.len() > 64 {
+        if cache.len() > 512 {
             cache.clear();
         }
         cache.insert(key, image.clone());
@@ -3515,7 +3554,7 @@ fn layer_polygon(layer: &Layer, ctx: &Ctx) -> Option<Vec<[f32; 2]>> {
             // out as a path.
             _ => [scene_w * 0.09, scene_h * 0.09],
         },
-        LayerKind::Group | LayerKind::Brush(_) | LayerKind::Nested(_) => return None,
+        LayerKind::Group | LayerKind::Null | LayerKind::Brush(_) | LayerKind::Nested(_) => return None,
     };
     Some(vec![
         [-half[0], -half[1]],
@@ -3552,6 +3591,23 @@ fn rounded_rect(half: [f32; 2], radius: f32) -> Vec<[f32; 2]> {
         }
     }
     points
+}
+
+/// The default camera: it looks at the middle of the canvas with a 60 degree
+/// field of view across the longer side, from just far enough back that depth 0
+/// is drawn at its own size. Farther (positive) shrinks towards the middle.
+fn perspective(center: [f32; 2], depth: f32) -> Option<Mat> {
+    let zoom = center[0].max(center[1]) / 30.0_f32.to_radians().tan();
+    let distance = zoom + depth;
+    if distance <= 1.0 {
+        return None;
+    }
+    let k = zoom / distance;
+    Some(
+        Mat::translate(center)
+            .mul(Mat::scale([k, k]))
+            .mul(Mat::translate([-center[0], -center[1]])),
+    )
 }
 
 fn fill_color(layer: &Layer, t: f32) -> Option<Color> {
@@ -3630,6 +3686,18 @@ mod tests {
 
     fn scene() -> Scene {
         parse_scene(include_str!("../../../testdata/synthetic-preset.xml")).expect("parses")
+    }
+
+    #[test]
+    fn depth_shrinks_towards_the_middle_of_the_canvas() {
+        let center = [540.0, 540.0];
+        let zoom = 540.0 / 30.0_f32.to_radians().tan();
+        let flat = perspective(center, 0.0).unwrap().apply([0.0, 0.0]);
+        assert!(flat[0].abs() < 1e-3 && flat[1].abs() < 1e-3);
+        // Twice as far is half as big.
+        let far = perspective(center, zoom).unwrap().apply([0.0, 0.0]);
+        assert!((far[0] - 270.0).abs() < 1e-2 && (far[1] - 270.0).abs() < 1e-2);
+        assert!(perspective(center, -zoom).is_none());
     }
 
     /// One device for the whole test binary. Several tests draw through the GPU,

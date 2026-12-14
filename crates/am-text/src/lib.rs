@@ -72,6 +72,24 @@ impl FontSpec {
                 ..Default::default()
             };
         }
+        // A font the author imported into their phone, known only by the name
+        // of the file they picked.
+        if let Some(name) = raw.strip_prefix("imported?name=") {
+            let stem = match name.rsplit_once('.') {
+                Some((stem, ext))
+                    if ["ttf", "otf", "ttc"]
+                        .iter()
+                        .any(|known| ext.eq_ignore_ascii_case(known)) =>
+                {
+                    stem
+                }
+                _ => name,
+            };
+            return Self {
+                family: stem.to_string(),
+                ..Default::default()
+            };
+        }
         if let Some(query) = raw
             .strip_prefix("googlefonts?")
             .or_else(|| raw.strip_prefix("googlefonts:"))
@@ -99,6 +117,22 @@ impl FontSpec {
         Self {
             family: raw.to_string(),
             ..Default::default()
+        }
+    }
+
+    /// How this font is named to a person.
+    pub fn label(&self) -> String {
+        if let Some(asset) = &self.asset {
+            format!("embedded font {asset}")
+        } else if self.weight == 400 && !self.italic {
+            self.family.clone()
+        } else {
+            format!(
+                "{} {} {}",
+                self.family,
+                self.weight,
+                if self.italic { "italic" } else { "upright" }
+            )
         }
     }
 
@@ -150,6 +184,19 @@ impl FontSpec {
         let slant = if self.italic { "italic" } else { "upright" };
         format!("{slug}-{}-{slant}.ttf", self.weight)
     }
+}
+
+/// A name reduced to its letters and digits, without a trailing "regular".
+fn squash(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    if let Some(cut) = out.strip_suffix("regular").map(str::len) {
+        out.truncate(cut);
+    }
+    out
 }
 
 /// `%20` and `+` both mean a space in a query value.
@@ -293,13 +340,24 @@ impl FontStore {
     /// System fonts plus every font file in `dir`. A missing directory is not
     /// an error: it just means nothing has been downloaded yet.
     pub fn with_cache(dir: impl AsRef<Path>) -> Self {
-        let dir = dir.as_ref().to_path_buf();
-        let mut store = Self::new();
-        if dir.is_dir() {
-            store.db.load_fonts_dir(&dir);
-        }
-        store.cache_dir = Some(dir);
+        let mut store = Self {
+            db: Database::new(),
+            assets: HashMap::new(),
+            cache_dir: Some(dir.as_ref().to_path_buf()),
+        };
+        store.refresh();
         store
+    }
+
+    /// Reads the installed and downloaded fonts again, for one that arrived
+    /// while the program was running. Fonts carried by a package stay.
+    pub fn refresh(&mut self) {
+        let mut db = Database::new();
+        db.load_system_fonts();
+        if let Some(dir) = self.cache_dir.as_ref().filter(|dir| dir.is_dir()) {
+            db.load_fonts_dir(dir);
+        }
+        self.db = db;
     }
 
     /// Adds a font file the store did not know about: a download the user just
@@ -350,8 +408,44 @@ impl FontStore {
                 Style::Normal
             },
         };
-        let id = self.db.query(&query)?;
+        let id = self
+            .db
+            .query(&query)
+            .or_else(|| self.loosely(spec))?;
         self.db.with_face_data(id, |data, _index| data.to_vec())
+    }
+
+    /// A face whose family, PostScript name or file name is the wanted one
+    /// apart from case, spaces and punctuation. A preset may name a font by the
+    /// file it came from, which need not be what the font calls itself.
+    fn loosely(&self, spec: &FontSpec) -> Option<fontdb::ID> {
+        let wanted = squash(&spec.family);
+        if wanted.is_empty() {
+            return None;
+        }
+        self.db
+            .faces()
+            .filter(|face| {
+                let file = match &face.source {
+                    fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => {
+                        path.file_stem().and_then(|s| s.to_str())
+                    }
+                    fontdb::Source::Binary(_) => None,
+                };
+                face.families
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .chain([face.post_script_name.as_str()])
+                    .chain(file)
+                    .any(|name| squash(name) == wanted)
+            })
+            .min_by_key(|face| {
+                (
+                    (face.style == Style::Italic) != spec.italic,
+                    face.weight.0.abs_diff(spec.weight),
+                )
+            })
+            .map(|face| face.id)
     }
 
     pub fn has(&self, spec: &FontSpec) -> bool {
@@ -364,20 +458,7 @@ impl FontStore {
         let mut out: Vec<String> = specs
             .into_iter()
             .filter(|spec| !self.has(spec))
-            .map(|spec| {
-                if let Some(asset) = &spec.asset {
-                    format!("embedded font {asset}")
-                } else if spec.weight == 400 && !spec.italic {
-                    spec.family.clone()
-                } else {
-                    format!(
-                        "{} {} {}",
-                        spec.family,
-                        spec.weight,
-                        if spec.italic { "italic" } else { "upright" }
-                    )
-                }
-            })
+            .map(FontSpec::label)
             .collect();
         out.sort();
         out.dedup();
@@ -388,6 +469,22 @@ impl FontStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_imported_font_is_found_by_its_file_name_after_a_refresh() {
+        let dir = std::env::temp_dir().join(format!("mota-fonts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let spec = FontSpec::parse("imported?name=Zz Mota Probe.ttf");
+        assert_eq!(spec.label(), "Zz Mota Probe");
+        let mut store = FontStore::with_cache(&dir);
+        store.insert_asset("abc", vec![1]);
+        assert!(!store.has(&spec));
+        std::fs::write(dir.join("zz-mota_probe.TTF"), a_font()).expect("writes");
+        store.refresh();
+        assert!(store.has(&spec));
+        assert_eq!(store.asset_count(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     /// The picker hands bytes over after start-up, and a bad file has to be
     /// refused rather than counted.

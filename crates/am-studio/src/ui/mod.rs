@@ -16,24 +16,29 @@ use theme as t;
 /// Builds the whole window.
 pub fn render(player: &mut Player, window: &mut Window, cx: &mut Context<Player>) -> gpui::Div {
     player.tick();
+    let typing = [&player.text_focus, &player.size_focus, &player.color_focus]
+        .iter()
+        .any(|focus| focus.is_focused(window));
+    player.commit(typing);
     if player.playing && player.loaded.is_some() {
         window.request_animation_frame();
     }
 
-    // Release last frame's atlas entry before allocating this one: GPUI keys its
-    // atlas by image id and every `RenderImage` is a fresh id.
+    let picture = player
+        .preview
+        .frame(player.playhead_ms, player.playing)
+        .filter(|_| player.loaded.is_some());
+    // GPUI keys its atlas by image id, so a picture that is no longer shown is
+    // released or the atlas keeps every frame ever painted.
     if let Some(previous) = player.last_image.take() {
-        let _ = window.drop_image(previous);
+        if picture.as_ref().map(|p| p.id) != Some(previous.id) {
+            let _ = window.drop_image(previous);
+        }
     }
-    let picture = player.loaded.as_ref().map(|l| {
-        crate::to_render_image(&crate::raster::render_with(
-            &l.scene,
-            player.playhead_ms,
-            player.gpu.as_ref(),
-            Some(&l.media),
-        ))
-    });
     player.last_image = picture.clone();
+    if player.media_tab {
+        player.make_thumbnails();
+    }
 
     div()
         // The import sheet is an absolute child of the shell, so the shell has
@@ -86,6 +91,12 @@ pub fn render(player: &mut Player, window: &mut Window, cx: &mut Context<Player>
                 "delete" | "backspace" => {
                     this.drop_mark();
                 }
+                "s" if ev.keystroke.modifiers.control => this.begin_save(),
+                "z" if ev.keystroke.modifiers.control && ev.keystroke.modifiers.shift => {
+                    this.redo()
+                }
+                "z" if ev.keystroke.modifiers.control => this.undo(),
+                "y" if ev.keystroke.modifiers.control => this.redo(),
                 "o" if ev.keystroke.modifiers.control => {
                     this.url_open = true;
                     this.url_error = None;
@@ -104,7 +115,7 @@ pub fn render(player: &mut Player, window: &mut Window, cx: &mut Context<Player>
                 .flex_1()
                 .min_h_0()
                 .flex()
-                .child(layers_panel(player, cx))
+                .child(left_panel(player, cx))
                 .child(
                     div()
                         .flex_1()
@@ -129,11 +140,83 @@ fn header(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
         .and_then(|l| l.source.file_name())
         .map(|f| f.to_string_lossy().to_string())
         .unwrap_or_else(|| "no project".to_string());
-    let fps = player
+    let meta = player
         .loaded
         .as_ref()
-        .map(|l| format!("{:.0} fps", l.scene.fps))
+        .map(|l| {
+            format!(
+                "{}×{}   ·   {:.0} fps",
+                l.scene.width, l.scene.height, l.scene.fps
+            )
+        })
         .unwrap_or_default();
+    let fonts_missing = player
+        .loaded
+        .as_ref()
+        .map(|l| l.missing_fonts.clone())
+        .unwrap_or_default();
+
+    let video_blocked = player.loaded.as_ref().is_some_and(|l| {
+        l.scene.media.iter().any(|m| {
+            m.filename.as_deref().is_some_and(|name| {
+                let name = name.to_ascii_lowercase();
+                name.ends_with(".mp4") || name.ends_with(".mov") || name.ends_with(".webm")
+            })
+        })
+    }) && !am_media::ffmpeg_available();
+
+    let mut left = div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .min_w_0()
+        .child(div().w(px(10.0)).h(px(10.0)).rounded_sm().bg(t::accent()))
+        .child(
+            div()
+                .text_sm()
+                .font_weight(gpui::FontWeight::BOLD)
+                .child("Mota"),
+        )
+        .child(div().w(px(1.0)).h(px(16.0)).bg(t::border()))
+        .child(
+            div()
+                .text_xs()
+                .text_color(t::text())
+                .child(shorten(&name, 48)),
+        );
+    if player.error.is_some() {
+        left = left.child(div().text_xs().text_color(t::danger()).child("ERROR"));
+    }
+    if !fonts_missing.is_empty() {
+        let said = match fonts_missing.as_slice() {
+            [one] => format!("missing font: {}", shorten(one, 28)),
+            many => format!("{} fonts missing", many.len()),
+        };
+        left = left.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(warn_mark())
+                .child(div().text_xs().text_color(t::danger()).child(said)),
+        );
+    }
+
+    if video_blocked {
+        left = left.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(warn_mark())
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(t::danger())
+                        .child("ffmpeg not found: video layers are blank"),
+                ),
+        );
+    }
 
     div()
         .h(px(44.0))
@@ -142,52 +225,36 @@ fn header(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
         .flex()
         .items_center()
         .justify_between()
-        .bg(t::panel())
+        .bg(t::bar())
         .border_b_1()
         .border_color(t::border())
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(div().w(px(14.0)).h(px(14.0)).bg(t::accent()))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .child("Mota"),
-                )
-                .child(div().w(px(1.0)).h(px(14.0)).bg(t::hairline()))
-                .child(div().text_xs().text_color(t::muted()).child(name))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(t::ok())
-                        .child(if player.error.is_some() {
-                            "ERROR"
-                        } else {
-                            "SAVED"
-                        }),
-                ),
-        )
+        .child(left)
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap_3()
                 .child(notice_line(player))
-                .child(div().text_xs().text_color(t::muted()).child(fps))
+                .child(
+                    div()
+                        .font_family(t::MONO)
+                        .text_xs()
+                        .text_color(t::muted())
+                        .child(meta),
+                )
                 .child(
                     div()
                         .id("import-open")
-                        .h(px(26.0))
+                        .h(px(28.0))
                         .px_3()
                         .flex()
                         .items_center()
+                        .rounded_sm()
                         .border_1()
                         .border_color(t::border())
-                        .text_color(t::muted())
+                        .text_color(t::text())
                         .text_xs()
+                        .hover(|st| st.bg(t::elevated()))
                         .child("Import")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.url_open = true;
@@ -195,16 +262,52 @@ fn header(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
                             cx.notify();
                         })),
                 )
+                .child(history_button(
+                    "undo",
+                    "Undo",
+                    player.history.as_ref().is_some_and(|h| h.can_undo()),
+                    Player::undo,
+                    cx,
+                ))
+                .child(history_button(
+                    "redo",
+                    "Redo",
+                    player.history.as_ref().is_some_and(|h| h.can_redo()),
+                    Player::redo,
+                    cx,
+                ))
                 .child(
                     div()
-                        .id("export")
-                        .h(px(26.0))
+                        .id("save")
+                        .h(px(28.0))
                         .px_3()
                         .flex()
                         .items_center()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(t::border())
+                        .text_color(t::text())
+                        .text_xs()
+                        .hover(|st| st.bg(t::elevated()))
+                        .child("Save")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.begin_save();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .id("export")
+                        .h(px(28.0))
+                        .px_4()
+                        .flex()
+                        .items_center()
+                        .rounded_sm()
                         .bg(t::accent_fill())
                         .text_color(t::on_accent())
                         .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .hover(|st| st.bg(t::accent()))
                         .child("Export")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.begin_export();
@@ -214,17 +317,103 @@ fn header(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
         )
 }
 
-fn ghost_button(label: &'static str, _cx: &mut Context<Player>) -> gpui::Div {
+// ---------------------------------------------------------------- shared bits
+
+/// The layer's own name, or something a person can recognise when it has none:
+/// a text layer's first line beats its id.
+pub fn display_name(layer: &Layer) -> String {
+    if !layer.label.is_empty() {
+        return layer.label.clone();
+    }
+    if let am_core::scene::LayerKind::Text(text) = &layer.kind {
+        let line = text.content.lines().next().unwrap_or("").trim();
+        if !line.is_empty() {
+            return line.to_string();
+        }
+    }
+    format!("layer {}", layer.id)
+}
+
+/// Cuts the middle out of a long name, so both the start and the extension or
+/// counter at the end stay readable.
+pub fn shorten(name: &str, max: usize) -> String {
+    let count = name.chars().count();
+    if count <= max || max < 4 {
+        return name.to_string();
+    }
+    let head = (max - 1).div_ceil(2);
+    let tail = max - 1 - head;
+    let mut out: String = name.chars().take(head).collect();
+    out.push('…');
+    out.extend(name.chars().skip(count - tail));
+    out
+}
+
+/// Whether this layer asks for a font the machine cannot supply.
+pub fn font_missing(missing: &[String], layer: &Layer) -> bool {
+    if missing.is_empty() {
+        return false;
+    }
+    let am_core::scene::LayerKind::Text(text) = &layer.kind else {
+        return false;
+    };
+    // By name against the list made at load and refresh, not by searching the
+    // installed fonts again on every repaint.
+    text.font
+        .as_deref()
+        .is_some_and(|font| missing.contains(&am_text::FontSpec::parse(font).label()))
+}
+
+/// The small red "!" that marks anything missing.
+pub fn warn_mark() -> gpui::Div {
     div()
-        .h(px(26.0))
-        .px_3()
+        .w(px(14.0))
+        .h(px(14.0))
+        .flex_shrink_0()
         .flex()
         .items_center()
+        .justify_center()
+        .rounded_sm()
         .border_1()
-        .border_color(t::border())
-        .text_color(t::muted())
-        .text_xs()
-        .child(label)
+        .border_color(t::danger())
+        .text_size(px(10.0))
+        .font_weight(gpui::FontWeight::BOLD)
+        .text_color(t::danger())
+        .child("!")
+}
+
+/// Letter and colour for a layer's kind. A shape filled with media is shown as
+/// media, which is what it is to the person looking at it.
+pub fn kind_badge(layer: &Layer) -> (&'static str, gpui::Hsla) {
+    use am_core::scene::{Fill, LayerKind};
+    if matches!(layer.fill, Fill::Media { .. }) {
+        return ("M", t::badge_image());
+    }
+    let tone = match layer.kind {
+        LayerKind::Text(_) => t::badge_text(),
+        LayerKind::Group | LayerKind::Nested(_) => t::badge_group(),
+        _ => t::badge_shape(),
+    };
+    (kind_mark(layer), tone)
+}
+
+fn badge(layer: &Layer) -> gpui::Div {
+    let (mark, tone) = kind_badge(layer);
+    let mut wash = tone;
+    wash.a = 0.16;
+    div()
+        .w(px(18.0))
+        .h(px(18.0))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_sm()
+        .bg(wash)
+        .text_size(px(10.0))
+        .font_weight(gpui::FontWeight::BOLD)
+        .text_color(tone)
+        .child(mark)
 }
 
 // ---------------------------------------------------------------- left rail
@@ -249,76 +438,125 @@ fn layers_panel(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
         .as_ref()
         .map(|l| flatten(&l.scene.layers))
         .unwrap_or_default();
+    let missing = player
+        .loaded
+        .as_ref()
+        .map(|l| l.missing_fonts.as_slice())
+        .unwrap_or_default();
+    let count = rows.len();
 
     let mut list = div().id("layers").flex_1().min_h_0().overflow_y_scroll();
     for (depth, layer) in rows {
         let selected = player.selected == Some(layer.id);
-        let hidden = layer.hidden;
         let id = layer.id;
+        let room = 27usize.saturating_sub(depth * 2).max(8);
         let mut row = div()
             .id(gpui::SharedString::from(format!("layer-{id}")))
             .h(px(30.0))
+            .relative()
             .flex()
             .items_center()
             .gap_2()
             .pr_2()
-            .pl(px(8.0 + depth as f32 * 14.0))
+            .pl(px(10.0 + depth as f32 * 14.0))
             .bg(if selected {
                 t::row_selected()
             } else {
                 t::panel()
             })
-            .text_color(if selected {
-                t::accent()
-            } else if hidden {
-                t::faint()
-            } else {
-                t::muted()
-            })
+            .hover(|st| st.bg(t::elevated()))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.selected = Some(id);
                 cx.notify();
             }))
-            .child(
-                div()
-                    .w(px(2.0))
-                    .h(px(30.0))
-                    .ml(px(-8.0))
-                    .flex_shrink_0()
-                    .bg(if selected { t::accent() } else { t::panel() }),
-            )
-            .child(div().text_xs().child(kind_mark(layer)))
+            .child(badge(layer))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text_color(if selected {
-                        t::text()
-                    } else if hidden {
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .text_color(if layer.hidden {
                         t::faint()
-                    } else {
+                    } else if selected {
                         t::text()
-                    })
-                    .child(if layer.label.is_empty() {
-                        format!("layer {}", layer.id)
                     } else {
-                        layer.label.clone()
-                    }),
-            )
-            .child(
-                div()
-                    .w(px(10.0))
-                    .h(px(6.0))
-                    .border_1()
-                    .border_color(if hidden { t::faint() } else { t::muted() }),
+                        t::muted()
+                    })
+                    .child(shorten(&display_name(layer), room)),
             );
-        if layer.children.is_empty() {
-            row = row.child(div().w(px(10.0)));
+        if selected {
+            row = row.child(
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(0.0))
+                    .bottom(px(0.0))
+                    .w(px(2.0))
+                    .bg(t::accent()),
+            );
+        }
+        if layer.hidden {
+            row = row.child(div().text_size(px(10.0)).text_color(t::faint()).child("hidden"));
+        }
+        if font_missing(missing, layer) {
+            row = row.child(warn_mark());
         }
         list = list.child(row);
     }
 
+    div().flex_1().min_h_0().flex().flex_col().child(list)
+}
+
+/// The layer list, or the things a preset lets you swap.
+fn left_panel(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
+    let (layers, slots) = player.loaded.as_ref().map_or((0, 0), |l| {
+        (
+            flatten(&l.scene.layers).len(),
+            crate::slots::media_slots(&l.scene, &l.media).len()
+                + crate::slots::text_slots(&l.scene).len(),
+        )
+    });
+    let mut tabs = div()
+        .h(px(34.0))
+        .flex_shrink_0()
+        .flex()
+        .border_b_1()
+        .border_color(t::border())
+        .text_xs();
+    for (name, label, count, media) in [
+        ("tab-layers", "LAYERS", layers, false),
+        ("tab-media", "MEDIA", slots, true),
+    ] {
+        let on = player.media_tab == media;
+        let mut tab = div()
+            .id(name)
+            .flex_1()
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(if on { t::text() } else { t::faint() })
+            .hover(|st| st.bg(t::elevated()))
+            .child(label)
+            .child(div().text_color(t::faint()).child(format!("{count}")))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.media_tab = media;
+                cx.notify();
+            }));
+        if on {
+            tab = tab.border_b_2().border_color(t::accent());
+        }
+        tabs = tabs.child(tab);
+    }
+    let body = if player.media_tab {
+        media_panel(player, cx)
+    } else {
+        layers_panel(player, cx)
+    };
     div()
         .w(px(244.0))
         .flex_shrink_0()
@@ -327,26 +565,140 @@ fn layers_panel(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
         .bg(t::panel())
         .border_r_1()
         .border_color(t::border())
-        .child(
+        .child(tabs)
+        .child(body)
+}
+
+fn media_panel(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
+    use crate::slots::SlotKind;
+    let mut list = div()
+        .id("media-list")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll();
+    let Some(loaded) = &player.loaded else {
+        return div().flex_1().min_h_0().flex().flex_col().child(list);
+    };
+
+    let media = crate::slots::media_slots(&loaded.scene, &loaded.media);
+    list = list.child(section(&format!("MEDIA  {}", media.len())));
+    for (i, slot) in media.into_iter().enumerate() {
+        let what = match slot.kind {
+            SlotKind::Photo => "Photo",
+            SlotKind::Video => "Video",
+            SlotKind::Audio => "Sound",
+        };
+        let detail = if !slot.filled {
+            format!("{what} · empty")
+        } else if slot.uses > 1 {
+            format!("{what} · {} layers", slot.uses)
+        } else {
+            what.to_string()
+        };
+        let mut picture = div()
+            .w(px(44.0))
+            .h(px(44.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_sm()
+            .bg(t::elevated())
+            .text_xs()
+            .text_color(t::faint());
+        picture = match player.thumbs.get(&slot.uri) {
+            Some(thumb) => picture.child(gpui::img(thumb.clone()).size_full()),
+            None => picture.child(match slot.kind {
+                SlotKind::Audio => "♪",
+                _ => "?",
+            }),
+        };
+        let (layer, at, uri, kind) = (slot.layer, slot.at_ms, slot.uri.clone(), slot.kind);
+        list = list.child(
             div()
-                .h(px(28.0))
+                .id(("slot", i))
+                .h(px(56.0))
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_2()
+                .hover(|st| st.bg(t::elevated()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.show_slot(layer, at);
+                    cx.notify();
+                }))
+                .child(picture)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .child(div().child(shorten(&slot.name, 18)))
+                        .child(
+                            div()
+                                .text_color(if slot.filled {
+                                    t::faint()
+                                } else {
+                                    t::danger()
+                                })
+                                .child(detail),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(("replace", i))
+                        .h(px(24.0))
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(t::accent())
+                        .text_size(px(10.0))
+                        .text_color(t::accent())
+                        .hover(|st| st.bg(t::row_selected()))
+                        .child(if slot.filled { "REPLACE" } else { "ADD" })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.begin_replace(uri.clone(), kind);
+                            cx.notify();
+                        })),
+                ),
+        );
+    }
+
+    let texts = crate::slots::text_slots(&loaded.scene);
+    list = list.child(section(&format!("TEXT  {}", texts.len())));
+    for (i, slot) in texts.into_iter().enumerate() {
+        let (layer, at) = (slot.layer, slot.at_ms);
+        let selected = player.selected == Some(layer);
+        list = list.child(
+            div()
+                .id(("text-slot", i))
+                .h(px(30.0))
                 .px_3()
                 .flex()
                 .items_center()
-                .justify_between()
-                .border_b_1()
-                .border_color(t::hairline())
-                .child(div().text_xs().text_color(t::muted()).child("LAYERS"))
-                .child(div().text_xs().text_color(t::faint()).child(format!(
-                        "{}",
-                        player
-                            .loaded
-                            .as_ref()
-                            .map(|l| l.scene.all_layers().len())
-                            .unwrap_or(0)
-                    ))),
-        )
-        .child(list)
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_xs()
+                .bg(if selected {
+                    t::row_selected()
+                } else {
+                    t::panel()
+                })
+                .hover(|st| st.bg(t::elevated()))
+                .child(shorten(&slot.text, 30))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.show_slot(Some(layer), at);
+                    window.focus(&this.text_focus);
+                    cx.notify();
+                })),
+        );
+    }
+    div().flex_1().min_h_0().flex().flex_col().child(list)
 }
 
 fn kind_mark(layer: &Layer) -> &'static str {
@@ -357,46 +709,89 @@ fn kind_mark(layer: &Layer) -> &'static str {
         LayerKind::Group => "G",
         LayerKind::Nested(_) => "N",
         LayerKind::Solid => "F",
+        LayerKind::Null => "\u{d8}",
         LayerKind::Shape => "S",
     }
+}
+
+/// Undo or redo, dimmed when there is nowhere to go.
+fn history_button(
+    id: &'static str,
+    label: &'static str,
+    live: bool,
+    act: fn(&mut Player),
+    cx: &mut Context<Player>,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .h(px(28.0))
+        .px_2()
+        .flex()
+        .items_center()
+        .rounded_sm()
+        .text_xs()
+        .text_color(if live { t::text() } else { t::faint() })
+        .hover(|st| st.bg(t::elevated()))
+        .child(label)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            act(this);
+            cx.notify();
+        }))
 }
 
 // ---------------------------------------------------------------- canvas
 
 fn canvas(player: &Player, picture: Option<std::sync::Arc<gpui::RenderImage>>) -> gpui::Div {
-    let mut stage = div()
+    let stage = div()
         .size_full()
-        .p_6()
+        .relative()
+        .overflow_hidden()
+        .bg(t::stage());
+    // Inset absolutely: that gives the picture a definite box to fit inside.
+    // In normal flow its own 720 px pushed the box open and got cut off.
+    let frame = div()
+        .absolute()
+        .top(px(20.0))
+        .bottom(px(20.0))
+        .left(px(20.0))
+        .right(px(20.0))
+        .flex()
+        .items_center()
+        .justify_center();
+    stage.child(match picture {
+        Some(picture) => frame.child(img(picture).object_fit(ObjectFit::Contain).size_full()),
+        None => frame.child(div().text_xs().text_color(t::muted()).child(
+            player.error.clone().unwrap_or_else(|| {
+                "pass a preset .xml or a project .alight on the command line".to_string()
+            }),
+        )),
+    })
+}
+
+/// One square transport button.
+fn transport_button(id: &'static str, mark: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .h(px(28.0))
+        .w(px(32.0))
         .flex()
         .items_center()
         .justify_center()
-        .bg(t::backdrop());
-    match picture {
-        Some(picture) => {
-            stage = stage.child(
-                div()
-                    .size_full()
-                    .border_1()
-                    .border_color(t::hairline())
-                    .child(img(picture).object_fit(ObjectFit::Contain).size_full()),
-            );
-        }
-        None => {
-            stage = stage.child(div().text_xs().text_color(t::muted()).child(
-                player.error.clone().unwrap_or_else(|| {
-                    "pass a preset .xml or a project .alight on the command line".to_string()
-                }),
-            ));
-        }
-    }
-    stage
+        .rounded_sm()
+        .text_xs()
+        .text_color(t::muted())
+        .hover(|st| st.bg(t::elevated()))
+        .child(mark)
 }
 
 fn transport(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
     let fps = player.loaded.as_ref().map(|l| l.scene.fps).unwrap_or(30.0);
     let total = player.duration_ms();
+    let frame = (player.playhead_ms / 1000.0 * fps as f64).floor() as i64;
+    let frames = (total / 1000.0 * fps as f64).floor() as i64;
+    let side = || div().w(px(190.0)).flex().items_center().gap_2().font_family(t::MONO);
     div()
-        .h(px(40.0))
+        .h(px(44.0))
         .flex_shrink_0()
         .px_3()
         .flex()
@@ -406,14 +801,11 @@ fn transport(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
         .border_t_1()
         .border_color(t::border())
         .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .font_family(t::MONO)
+            side()
                 .child(
                     div()
                         .text_sm()
+                        .font_weight(gpui::FontWeight::BOLD)
                         .text_color(t::accent())
                         .child(timecode(player.playhead_ms, fps)),
                 )
@@ -426,44 +818,57 @@ fn transport(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
         )
         .child(
             div()
-                .id("play")
-                .h(px(24.0))
-                .w(px(56.0))
                 .flex()
                 .items_center()
-                .justify_center()
-                .border_1()
-                .border_color(t::border())
-                .text_xs()
-                .text_color(if player.playing {
-                    t::accent()
-                } else {
-                    t::muted()
-                })
-                .child(if player.playing { "PAUSE" } else { "PLAY" })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.playing = !this.playing;
-                    this.last_tick = None;
-                    cx.notify();
-                })),
+                .gap_1()
+                .child(transport_button("to-start", "|\u{25c0}").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.playing = false;
+                        this.playhead_ms = 0.0;
+                        cx.notify();
+                    },
+                )))
+                .child(transport_button("back", "\u{2039}").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.playing = false;
+                        this.step_frames(-1.0);
+                        cx.notify();
+                    },
+                )))
+                .child(
+                    transport_button("play", if player.playing { "\u{275a}\u{275a}" } else { "\u{25b6}" })
+                        .w(px(40.0))
+                        .border_1()
+                        .border_color(t::border())
+                        .bg(t::elevated())
+                        .text_color(t::text())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.playing = !this.playing;
+                            this.last_tick = None;
+                            cx.notify();
+                        })),
+                )
+                .child(transport_button("forward", "\u{203a}").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.playing = false;
+                        this.step_frames(1.0);
+                        cx.notify();
+                    },
+                )))
+                .child(transport_button("to-end", "\u{25b6}|").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.playing = false;
+                        this.playhead_ms = this.duration_ms();
+                        cx.notify();
+                    },
+                ))),
         )
         .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
+            side()
+                .justify_end()
                 .text_xs()
                 .text_color(t::faint())
-                .font_family(t::MONO)
-                .child(format!("{fps:.0} fps"))
-                .child(
-                    player
-                        .loaded
-                        .as_ref()
-                        .map(|l| format!("{}x{}", l.scene.width, l.scene.height))
-                        .unwrap_or_default(),
-                )
-                .child("FIT"),
+                .child(format!("frame {frame} / {frames}")),
         )
 }
 
@@ -502,45 +907,44 @@ fn inspector(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
     body = body
         .child(
             div()
+                .h(px(44.0))
                 .px_3()
-                .py_2()
                 .flex()
                 .items_center()
                 .gap_2()
                 .border_b_1()
-                .border_color(t::hairline())
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(t::accent())
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .child(kind_mark(layer)),
-                )
+                .border_color(t::border())
+                .child(badge(layer))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
                         .text_sm()
-                        .child(layer.label.clone()),
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(shorten(&display_name(layer), 28)),
                 ),
         )
         .child(section("TRANSFORM"))
-        .child(prop_row(
+        .child(pair_row(
             "Position",
-            &format!("{:.1} / {:.1}", xf.location[0], xf.location[1]),
+            ("X", format!("{:.1}", xf.location[0])),
+            ("Y", format!("{:.1}", xf.location[1])),
         ))
-        .child(prop_row(
+        .child(pair_row(
             "Scale",
-            &format!("{:.1}% / {:.1}%", xf.scale[0] * 100.0, xf.scale[1] * 100.0),
+            ("X", format!("{:.1}%", xf.scale[0] * 100.0)),
+            ("Y", format!("{:.1}%", xf.scale[1] * 100.0)),
         ))
         .child(prop_row(
             "Rotation",
-            &format!("{:.1}°", xf.rotation.to_degrees()),
+            &format!("{:.1}°", xf.rotation),
         ))
-        .child(prop_row(
+        .child(pair_row(
             "Anchor",
-            &format!("{:.1} / {:.1}", xf.anchor[0], xf.anchor[1]),
+            ("X", format!("{:.1}", xf.anchor[0])),
+            ("Y", format!("{:.1}", xf.anchor[1])),
         ))
         .child(prop_row("Opacity", &format!("{:.0}%", xf.opacity * 100.0)))
         .child(text_section(player, layer, cx))
@@ -559,7 +963,7 @@ fn inspector(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
                     .border_color(t::accent())
                     .text_xs()
                     .text_color(t::accent())
-                    .child("REPLACE PICTURE")
+                    .child("REPLACE MEDIA")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.begin_relink(id);
                         cx.notify();
@@ -568,6 +972,7 @@ fn inspector(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
                 div().id("relink-none")
             },
         )
+        .child(style_block(player, cx))
         .child(fonts_block(player, cx))
         .child(section("BLEND & TRIM"))
         .child(prop_row("Blend", &format!("{:?}", layer.blend)))
@@ -613,37 +1018,60 @@ fn panel_shell(body: gpui::Stateful<gpui::Div>) -> gpui::Div {
 fn section(title: &str) -> gpui::Div {
     div()
         .px_3()
-        .pt_3()
-        .pb_1()
-        .border_b_1()
+        .pt_4()
+        .pb_2()
+        .mt_1()
+        .border_t_1()
         .border_color(t::hairline())
-        .text_xs()
+        .text_size(px(10.0))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(t::faint())
         .child(title.to_string())
 }
 
-fn prop_row(label: &str, value: &str) -> gpui::Div {
+/// A value in its own quiet box, so columns line up down the panel.
+fn value_box(axis: &str, value: String) -> gpui::Div {
     div()
+        .flex_1()
+        .min_w_0()
         .h(px(24.0))
-        .px_3()
+        .px_2()
         .flex()
         .items_center()
         .justify_between()
-        .border_b_1()
-        .border_color(t::bg())
+        .rounded_sm()
+        .bg(t::field_colour())
+        .text_xs()
+        .font_family(t::MONO)
+        .child(div().text_color(t::faint()).child(axis.to_string()))
+        .child(div().text_color(t::text()).child(value))
+}
+
+fn labelled(label: &str) -> gpui::Div {
+    div()
+        .h(px(30.0))
+        .px_3()
+        .flex()
+        .items_center()
+        .gap_2()
         .child(
             div()
+                .w(px(64.0))
+                .flex_shrink_0()
                 .text_xs()
                 .text_color(t::muted())
                 .child(label.to_string()),
         )
-        .child(
-            div()
-                .text_xs()
-                .font_family(t::MONO)
-                .text_color(t::text())
-                .child(value.to_string()),
-        )
+}
+
+fn prop_row(label: &str, value: &str) -> gpui::Div {
+    labelled(label).child(value_box("", value.to_string()))
+}
+
+fn pair_row(label: &str, a: (&str, String), b: (&str, String)) -> gpui::Div {
+    labelled(label)
+        .child(value_box(a.0, a.1))
+        .child(value_box(b.0, b.1))
 }
 
 fn effect_row(effect: &am_core::scene::Effect, t_layer: f32) -> gpui::Div {
@@ -860,6 +1288,84 @@ fn import_sheet(
 /// Every keystroke is written straight into the scene, so the canvas changes
 /// while typing rather than after a commit — that is the difference between
 /// editing a preset and looking at one.
+/// Copy one layer's effects and movement, and put them on another.
+fn style_block(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
+    let button = |id: &'static str, label: &'static str| {
+        div()
+            .id(id)
+            .flex_1()
+            .h(px(26.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .border_1()
+            .border_color(t::accent())
+            .text_xs()
+            .text_color(t::accent())
+            .hover(|st| st.bg(t::elevated()))
+            .child(label)
+    };
+    let row = || div().flex().gap_2().mx_3().mt_2();
+    let mut block = div()
+        .flex()
+        .flex_col()
+        .child(section("EFFECTS & MOTION"))
+        .child(
+            row()
+                .child(button("copy-style", "COPY LAYER").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.copy_style();
+                        cx.notify();
+                    },
+                )))
+                .child(button("load-style", "LOAD PRESET").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.begin_load_clip();
+                        cx.notify();
+                    },
+                ))),
+        );
+    let Some((from, clip)) = &player.clip else {
+        return block;
+    };
+    let effects = clip.effect_count();
+    let holds = match (clip.has_motion(), effects) {
+        (true, 0) => "movement".to_string(),
+        (true, 1) => "movement + 1 effect".to_string(),
+        (true, n) => format!("movement + {n} effects"),
+        (false, 1) => "1 effect".to_string(),
+        (false, n) => format!("{n} effects"),
+    };
+    block = block.child(
+        div()
+            .mx_3()
+            .mt_2()
+            .text_xs()
+            .text_color(t::text())
+            .child(format!("{from}: {holds}")),
+    );
+    let mut paste = row();
+    let (motion, effects) = (clip.has_motion(), effects > 0);
+    for (id, label, with_motion, with_effects, offered) in [
+        ("paste-all", "PASTE ALL", true, true, motion && effects),
+        ("paste-motion", "MOVEMENT", true, false, motion),
+        ("paste-effects", "EFFECTS", false, true, effects),
+    ] {
+        if offered {
+            paste = paste.child(button(id, label).on_click(cx.listener(move |this, _, _, cx| {
+                this.paste_style(with_motion, with_effects);
+                cx.notify();
+            })));
+        }
+    }
+    block.child(paste).child(row().child(
+        button("save-style", "SAVE AS PRESET").on_click(cx.listener(|this, _, _, cx| {
+            this.begin_save_clip();
+            cx.notify();
+        })),
+    ))
+}
+
 fn text_section(
     player: &Player,
     layer: &Layer,
@@ -943,37 +1449,65 @@ fn fonts_block(player: &Player, cx: &mut Context<Player>) -> gpui::Stateful<gpui
             .pb_1()
             .text_xs()
             .text_color(t::faint())
-            .child("Text draws in a fallback face. Pick the file once and it stays."),
+            .child("This project uses fonts this computer does not have:"),
     );
     for font in missing {
         block = block.child(
             div()
                 .mx_3()
                 .py_1()
-                .text_xs()
-                .text_color(t::muted())
+                .text_sm()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(t::danger())
                 .child(font),
         );
     }
-    block.child(
-        div()
-            .id("add-font")
-            .mx_3()
-            .mt_2()
-            .h(px(26.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .border_1()
-            .border_color(t::accent())
-            .text_xs()
-            .text_color(t::accent())
-            .child("ADD FONT FILE")
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.begin_add_font();
-                cx.notify();
-            })),
-    )
+    block
+        .child(
+            div()
+                .px_3()
+                .pt_1()
+                .text_xs()
+                .text_color(t::faint())
+                .child("Install it, then press REFRESH. Or pick the file itself. Until then the text uses a stand-in."),
+        )
+        .child(
+            div()
+                .mx_3()
+                .mt_2()
+                .flex()
+                .gap_2()
+                .child(
+                    font_button("refresh-fonts", "REFRESH").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.refresh_fonts();
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(font_button("add-font", "ADD FONT FILE").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.begin_add_font();
+                        cx.notify();
+                    },
+                ))),
+        )
+}
+
+fn font_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_1()
+        .h(px(26.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .border_1()
+        .border_color(t::accent())
+        .text_xs()
+        .text_color(t::accent())
+        .hover(|s| s.bg(t::elevated()))
+        .child(label)
 }
 
 /// One inspector row you can click into and type.
@@ -1056,4 +1590,16 @@ fn edit_field(
         } else {
             div().text_xs().child(value.replace('\n', " "))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shorten;
+
+    #[test]
+    fn shorten_keeps_both_ends() {
+        assert_eq!(shorten("abc", 10), "abc");
+        assert_eq!(shorten("Screenshot_20260202.png", 11), "Scree\u{2026}2.png");
+        assert_eq!(shorten("ab\u{e9}\u{e9}\u{e9}\u{e9}cd", 5), "ab\u{2026}cd");
+    }
 }

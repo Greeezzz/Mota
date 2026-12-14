@@ -21,6 +21,7 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 
 pub mod package;
+pub mod save;
 pub use package::{open_package, open_package_bytes, Package};
 
 #[derive(Debug)]
@@ -133,7 +134,7 @@ pub fn parse_scene(xml: &str) -> Result<Scene, ImportError> {
                     // presets are timed against.
                     "audio" => push_audio(&mut nesting, &mut scene, &e),
                     "bookmark" => push_bookmark(&mut nesting, &mut scene, &e),
-                    "shape" | "text" | "group" | "brush" | "solid" | "image" | "embedScene" => {
+                    "shape" | "text" | "group" | "brush" | "solid" | "image" | "embedScene" | "nullobj" => {
                         stack.push(layer_from_attrs(&e, &name));
                     }
                     "location" | "scale" | "rotation" | "anchor" | "opacity" | "skew" | "z" => {
@@ -330,7 +331,7 @@ pub fn parse_scene(xml: &str) -> Result<Scene, ImportError> {
                             apply_keyframe(&mut stack, sink, k);
                         }
                     }
-                    "shape" | "text" | "group" | "brush" | "solid" | "image" | "embedScene" => {
+                    "shape" | "text" | "group" | "brush" | "solid" | "image" | "embedScene" | "nullobj" => {
                         // A self-closing layer (`<shape ... />`) has no children.
                         let layer = layer_from_attrs(&e, &name);
                         attach_layer(&mut stack, &mut scene, &mut nesting, layer);
@@ -357,7 +358,7 @@ pub fn parse_scene(xml: &str) -> Result<Scene, ImportError> {
                         in_text_content = false;
                     }
                     "effect" => in_effect = false,
-                    "shape" | "text" | "group" | "brush" | "solid" | "image" | "embedScene" => {
+                    "shape" | "text" | "group" | "brush" | "solid" | "image" | "embedScene" | "nullobj" => {
                         if let Some(done) = stack.pop() {
                             attach_layer(&mut stack, &mut scene, &mut nesting, done);
                         }
@@ -507,6 +508,7 @@ fn layer_from_attrs(e: &BytesStart<'_>, tag: &str) -> Layer {
         "group" => LayerKind::Group,
         "brush" => LayerKind::Brush(BrushContent::default()),
         "solid" => LayerKind::Solid,
+        "nullobj" => LayerKind::Null,
         _ => LayerKind::Shape,
     };
 
@@ -518,10 +520,14 @@ fn layer_from_attrs(e: &BytesStart<'_>, tag: &str) -> Layer {
                 .unwrap_or_default(),
             cover: attr(e, "mediaFillMode").as_deref() == Some("fill"),
         },
+        // A preset leaves `<fillColor>` out when the colour is the default,
+        // white. A child `<fillColor>` or `<gradient>` replaces this.
+        Some("color") => Fill::Color(Animated::Static(Color::rgba(1.0, 1.0, 1.0, 1.0))),
         _ => Fill::None,
     };
 
     Layer {
+        parent: attr(e, "parent").and_then(|v| v.parse().ok()),
         id: attr_i64(e, "id").unwrap_or(0) as u32,
         label: attr(e, "label").unwrap_or_default(),
         start_time: attr_i64(e, "startTime").unwrap_or(0),
@@ -640,7 +646,13 @@ fn prop_from(t: PropType, raw: &str) -> PropValue {
 fn apply_transform_channel(layer: &mut Layer, name: &str, e: &BytesStart<'_>) {
     let Some(raw) = attr(e, "value") else { return };
     match name {
-        "location" => layer.transform.location = Animated::Static(point2(&raw, [0.0, 0.0])),
+        "location" => {
+            layer.transform.location = Animated::Static(point2(&raw, [0.0, 0.0]));
+            // The third number is depth: distance away from the camera.
+            if let Some(&z) = split_nums(&raw).get(2) {
+                layer.transform.z = Animated::Static(z);
+            }
+        }
         "scale" => layer.transform.scale = Animated::Static(point2(&raw, [1.0, 1.0])),
         "anchor" => layer.transform.anchor = Animated::Static(point2(&raw, [0.0, 0.0])),
         "rotation" => {
@@ -715,6 +727,9 @@ fn push_transform_kf(t: &mut Transform, channel: &str, k: RawKf) {
     match channel {
         "location" => {
             let v = point2(&k.value, [0.0, 0.0]);
+            if let Some(&z) = split_nums(&k.value).get(2) {
+                keyframed(&mut t.z).push(Keyframe::new(k.time, z).with_easing(k.easing.clone()));
+            }
             keyframed(&mut t.location).push(Keyframe::new(k.time, v).with_easing(k.easing));
         }
         "scale" => {
@@ -783,6 +798,10 @@ fn sort_all_keyframes(scene: &mut Scene) {
         sort(&mut t.opacity);
         sort(&mut t.skew);
         sort(&mut t.z);
+        // A flat layer's location keys all carry z = 0: that is not animation.
+        if !t.z.keyframes().is_empty() && t.z.keyframes().iter().all(|k| k.value == 0.0) {
+            t.z = Animated::Static(0.0);
+        }
     }
     fn visit(l: &mut Layer) {
         sort_transform(&mut l.transform);
@@ -1262,5 +1281,55 @@ mod tests {
         let t = s.layers[0].transform.sample(0.5);
         assert!((t.location[0] - 50.0).abs() < 1e-3);
         assert!((t.location[1] - 100.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn null_objects_and_parenting_are_read() {
+        let scene = parse_scene(
+            r#"<scene width="100" height="100" totalTime="1000" fps="30">
+                 <nullobj id="7" label="Null 1" startTime="0" endTime="500">
+                   <transform><location value="50,50"/></transform>
+                 </nullobj>
+                 <shape id="8" parent="7" startTime="0" endTime="1000">
+                   <transform><location value="1,2"/></transform>
+                 </shape>
+               </scene>"#,
+        )
+        .expect("parses");
+        assert_eq!(scene.layers.len(), 2);
+        assert!(matches!(scene.layers[0].kind, LayerKind::Null));
+        assert_eq!(scene.layers[1].parent, Some(7));
+        assert_eq!(scene.layers[0].transform.sample(0.0).location, [50.0, 50.0]);
+        assert_eq!(scene.layers[1].transform.sample(0.0).location, [1.0, 2.0]);
+    }
+
+    #[test]
+    fn a_colour_fill_without_a_colour_is_white() {
+        let scene = parse_scene(
+            r#"<scene width="100" height="100"><shape id="1" startTime="0" endTime="1000" fillType="color" s=".rect"></shape></scene>"#,
+        )
+        .expect("parses");
+        match &scene.layers[0].fill {
+            Fill::Color(c) => {
+                let c = c.sample(0.0);
+                assert_eq!((c.r, c.g, c.b, c.a), (1.0, 1.0, 1.0, 1.0));
+            }
+            other => panic!("expected a colour, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_third_location_number_is_depth() {
+        let scene = parse_scene(
+            r#"<scene width="100" height="100">
+                <shape id="1" startTime="0" endTime="1000"><transform><location value="1,2,30"/></transform></shape>
+                <shape id="2" startTime="0" endTime="1000"><transform><location><kf t="0" v="0,0,0"/><kf t="1" v="0,0,-50"/></location></transform></shape>
+                <shape id="3" startTime="0" endTime="1000"><transform><location><kf t="0" v="0,0,0"/><kf t="1" v="5,5,0"/></location></transform></shape>
+            </scene>"#,
+        )
+        .expect("parses");
+        assert_eq!(scene.layers[0].transform.sample(0.0).z, 30.0);
+        assert_eq!(scene.layers[1].transform.sample(1.0).z, -50.0);
+        assert!(scene.layers[2].transform.z.keyframes().is_empty());
     }
 }

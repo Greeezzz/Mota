@@ -110,6 +110,26 @@ impl Transform {
     }
 }
 
+/// The layers `layer` is parented to, outermost first, so their transforms can
+/// be applied in that order. A missing id ends the chain, and the length cap
+/// keeps a file with a parenting loop from hanging.
+pub fn parent_chain<'a>(siblings: &'a [Layer], layer: &Layer) -> Vec<&'a Layer> {
+    let mut chain: Vec<&Layer> = Vec::new();
+    let mut next = layer.parent;
+    while let Some(id) = next {
+        if chain.len() >= siblings.len() {
+            break;
+        }
+        let Some(found) = siblings.iter().find(|l| l.id == id) else {
+            break;
+        };
+        chain.push(found);
+        next = found.parent;
+    }
+    chain.reverse();
+    chain
+}
+
 /// A transform flattened to concrete numbers at one instant.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TransformSample {
@@ -263,6 +283,9 @@ pub enum LayerKind {
     /// original calls `brushPath`s, each with its own width.
     Brush(BrushContent),
     Solid,
+    /// `<nullobj>`: draws nothing. It exists to carry a transform that the
+    /// layers naming it in `parent` follow.
+    Null,
     /// A nested scene embedded via `<embedScene>`.
     Nested(Box<Scene>),
 }
@@ -302,6 +325,9 @@ pub enum TextAlign {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Layer {
     pub id: u32,
+    /// `parent="<id>"`: the sibling whose transform this layer's own transform
+    /// is relative to.
+    pub parent: Option<u32>,
     pub label: String,
     /// Milliseconds from the scene start.
     pub start_time: i64,
@@ -364,6 +390,16 @@ impl Layer {
             return Some(0.0);
         }
         Some((((scene_ms - self.start_time as f64) as f32) / window).clamp(0.0, 1.0))
+    }
+
+    /// Like [`Layer::local_time`], but holds the first or last moment outside
+    /// the window: a parent keeps placing its children after it has ended.
+    pub fn held_time(&self, scene_ms: f64) -> f32 {
+        let clamped = scene_ms.clamp(
+            self.start_time as f64,
+            self.end_time.max(self.start_time) as f64,
+        );
+        self.local_time(clamped).unwrap_or(0.0)
     }
 
     /// Seconds since this layer started, for the effect scripts that count in
@@ -516,6 +552,7 @@ mod tests {
 
     fn layer(start: i64, end: i64) -> Layer {
         Layer {
+            parent: None,
             id: 1,
             label: "l".into(),
             start_time: start,
@@ -533,6 +570,33 @@ mod tests {
             hidden: false,
             clipping_mask: false,
         }
+    }
+
+    #[test]
+    fn parent_chain_runs_outermost_first_and_survives_loops() {
+        let mut a = layer(0, 1000);
+        a.id = 1;
+        let mut b = layer(0, 1000);
+        b.id = 2;
+        b.parent = Some(1);
+        let mut c = layer(0, 1000);
+        c.id = 3;
+        c.parent = Some(2);
+        let all = vec![a.clone(), b.clone(), c.clone()];
+        let ids: Vec<u32> = parent_chain(&all, &c).iter().map(|l| l.id).collect();
+        assert_eq!(ids, [1, 2]);
+
+        a.parent = Some(2);
+        let looped = vec![a, b, c];
+        assert!(parent_chain(&looped, &looped[2]).len() <= looped.len());
+    }
+
+    #[test]
+    fn a_parent_holds_its_pose_outside_its_window() {
+        let l = layer(2000, 4000);
+        assert_eq!(l.held_time(0.0), 0.0);
+        assert_eq!(l.held_time(3000.0), 0.5);
+        assert_eq!(l.held_time(9000.0), 1.0);
     }
 
     #[test]

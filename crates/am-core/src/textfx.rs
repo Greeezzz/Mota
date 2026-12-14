@@ -152,6 +152,7 @@ mod tests {
 
     fn layer_with(id: &str, params: &[(&str, f32)]) -> Layer {
         let mut layer = Layer {
+            parent: None,
             id: 1,
             label: String::new(),
             start_time: 0,

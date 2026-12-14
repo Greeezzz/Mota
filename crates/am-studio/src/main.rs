@@ -11,6 +11,9 @@ mod audio;
 mod export;
 mod path;
 mod raster;
+mod history;
+mod preview;
+mod slots;
 mod ui;
 
 use std::path::PathBuf;
@@ -18,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use am_core::scene::Scene;
+use am_import::save::{build_project, copy_clip, write_package, Clip, Paste, Swap};
 use am_import::{open_package, parse_scene};
 use am_media::MediaStore;
 use am_render::{Frame, Gpu};
@@ -31,8 +35,14 @@ use gpui::{
 pub(crate) enum Work {
     /// Open this project.
     Load(PathBuf),
-    /// Put this picture in place of the one `u32` layer was authored with.
-    Relink(u32, PathBuf),
+    /// Write the project, edits and all, here.
+    Save(PathBuf),
+    /// Write the copied effects and movement here, to reuse later.
+    SaveClip(PathBuf),
+    /// Read effects and movement back from a file.
+    LoadClip(PathBuf),
+    /// Put this file where the preset's media of this URI was.
+    Replace(String, PathBuf),
     /// Frames written, and where.
     Exported(u32, PathBuf),
     /// A font file the user picked, and its bytes.
@@ -44,7 +54,9 @@ struct Loaded {
     source: PathBuf,
     missing_media: usize,
     /// Decoded-on-demand pictures for the layers that reference media.
-    media: MediaStore,
+    /// Shared with the preview and the undo history, so a swap makes a new
+    /// store rather than changing this one.
+    media: Arc<MediaStore>,
     /// Fonts the scene asks for that this machine cannot supply. Reported at
     /// load time because a preset never carries its fonts: without them the
     /// text renders in whatever the system falls back to, which is a silent
@@ -53,6 +65,15 @@ struct Loaded {
     /// The soundtrack unpacked to a temp file, kept for `audio::Preview` and
     /// removed when the next project replaces it.
     soundtrack: Option<PathBuf>,
+    /// Where on the timeline the soundtrack starts.
+    soundtrack_delay_ms: i64,
+    /// The XML the project came from and its name, which saving starts from.
+    xml: String,
+    xml_name: String,
+    /// Effects and movement copied between layers, in order.
+    pastes: Vec<Paste>,
+    /// Media the person has put in: the preset's URI to the file they picked.
+    replaced: std::collections::BTreeMap<String, PathBuf>,
 }
 
 /// Opens a package or a bare XML and renders it to video.
@@ -138,7 +159,12 @@ struct Player {
     playing: bool,
     last_tick: Option<Instant>,
     error: Option<String>,
-    gpu: Option<Gpu>,
+    preview: preview::Preview,
+    history: Option<history::History>,
+    /// The last frame-arrived count the window was repainted for.
+    seen_frames: u64,
+    /// Soundtrack copies an undo may still go back to.
+    old_sounds: Vec<PathBuf>,
     /// Adapter name, or why effects are off, for the status line.
     gpu_note: String,
     /// The soundtrack under the preview, if the project has one and the machine
@@ -150,6 +176,12 @@ struct Player {
     last_image: Option<Arc<RenderImage>>,
     /// The layer the inspector follows, by `Layer::id`.
     selected: Option<u32>,
+    /// Effects and movement picked up to put elsewhere, and where from. It
+    /// outlives the project, so it can be carried into another.
+    clip: Option<(String, Clip)>,
+    /// Whether the left rail shows the media slots instead of the layers.
+    pub(crate) media_tab: bool,
+    pub(crate) thumbs: std::collections::HashMap<String, Arc<RenderImage>>,
     /// Window shortcuts need the root to hold focus.
     root_focus: gpui::FocusHandle,
     /// Work finished by a worker thread, picked up by the poll loop.
@@ -395,6 +427,19 @@ fn marks_on(layer: &am_core::scene::Layer) -> Vec<Mark> {
     }
     for (prop, animated) in scalars {
         for kf in animated.keyframes() {
+            // Depth is written inside a position keyframe, so the position's
+            // diamond stands for both. A second one on top of it would edit
+            // only half of the keyframe, which cannot be saved.
+            let part_of_position = prop == Prop::Z
+                && layer
+                    .transform
+                    .location
+                    .keyframes()
+                    .iter()
+                    .any(|k| (k.time - kf.time).abs() < 1e-4);
+            if part_of_position {
+                continue;
+            }
             out.push(Mark {
                 layer: layer.id,
                 prop,
@@ -432,16 +477,66 @@ fn layer_mut<'a>(
     None
 }
 
+/// Video is decoded no larger than this for the preview.
+const PREVIEW_VIDEO_SIDE: u32 = 1280;
+
+fn state_of(loaded: &Loaded) -> history::State {
+    history::State {
+        scene: Arc::new(loaded.scene.clone()),
+        media: loaded.media.clone(),
+        replaced: loaded.replaced.clone(),
+        pastes: loaded.pastes.clone(),
+        soundtrack: loaded.soundtrack.clone(),
+        soundtrack_delay_ms: loaded.soundtrack_delay_ms,
+    }
+}
+
+/// Takes the channels the clip moves; the rest of the layer stays where it was.
+fn paste_motion(
+    into: &mut am_core::scene::Transform,
+    from: &am_core::scene::Transform,
+    clip: &Clip,
+) {
+    if clip.moves("location") {
+        // Depth is written inside the position, so the two travel together.
+        into.location = from.location.clone();
+        into.z = from.z.clone();
+    }
+    if clip.moves("z") {
+        into.z = from.z.clone();
+    }
+    if clip.moves("scale") {
+        into.scale = from.scale.clone();
+    }
+    if clip.moves("rotation") {
+        into.rotation = from.rotation.clone();
+    }
+    if clip.moves("anchor") {
+        into.anchor = from.anchor.clone();
+    }
+    if clip.moves("opacity") {
+        into.opacity = from.opacity.clone();
+    }
+    if clip.moves("skew") {
+        into.skew = from.skew.clone();
+    }
+}
+
 /// Moves one keyframe of `prop` from `from` to `to`. False when there is no
 /// keyframe at `from` any more.
 fn retime_prop(layer: &mut am_core::scene::Layer, prop: Prop, from: f32, to: f32) -> bool {
     use am_core::keyframe::retime;
     let moved = match prop {
-        Prop::Location => layer
-            .transform
-            .location
-            .keyframes_mut()
-            .map(|k| retime(k, from, to)),
+        Prop::Location => {
+            if let Some(k) = layer.transform.z.keyframes_mut() {
+                retime(k, from, to);
+            }
+            layer
+                .transform
+                .location
+                .keyframes_mut()
+                .map(|k| retime(k, from, to))
+        }
         Prop::Scale => layer
             .transform
             .scale
@@ -480,11 +575,16 @@ fn retime_prop(layer: &mut am_core::scene::Layer, prop: Prop, from: f32, to: f32
 fn drop_prop(layer: &mut am_core::scene::Layer, prop: Prop, at: f32, tolerance: f32) -> bool {
     use am_core::keyframe::remove;
     let gone = match prop {
-        Prop::Location => layer
-            .transform
-            .location
-            .keyframes_mut()
-            .map(|k| remove(k, at, tolerance)),
+        Prop::Location => {
+            if let Some(k) = layer.transform.z.keyframes_mut() {
+                remove(k, at, tolerance);
+            }
+            layer
+                .transform
+                .location
+                .keyframes_mut()
+                .map(|k| remove(k, at, tolerance))
+        }
         Prop::Scale => layer
             .transform
             .scale
@@ -587,11 +687,17 @@ impl Player {
             playing: true,
             last_tick: None,
             error: None,
-            gpu,
+            preview: preview::Preview::new(gpu.map(Arc::new)),
+            history: None,
+            seen_frames: 0,
+            old_sounds: Vec::new(),
             gpu_note,
             audio: None,
             last_image: None,
             selected: None,
+            clip: None,
+            media_tab: false,
+            thumbs: Default::default(),
             root_focus: cx.focus_handle(),
             job: Arc::new(Mutex::new(None)),
             // `MOTA_SHEET=1` opens the import sheet at launch: a way to see it
@@ -620,11 +726,13 @@ impl Player {
     fn start_polling(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
-                .timer(Duration::from_millis(120))
+                .timer(Duration::from_millis(30))
                 .await;
             let alive = this
                 .update(cx, |this, cx| {
-                    if this.poll_job() {
+                    let drawn = this.preview.revision();
+                    let fresh = std::mem::replace(&mut this.seen_frames, drawn) != drawn;
+                    if this.poll_job() || fresh {
                         cx.notify();
                     }
                 })
@@ -647,7 +755,22 @@ impl Player {
                     path.file_name().unwrap_or_default().to_string_lossy()
                 ));
             }
-            Ok(Work::Relink(layer_id, path)) => self.relink(layer_id, &path),
+            Ok(Work::Replace(uri, path)) => self.replace_media(&uri, &path),
+            Ok(Work::SaveClip(path)) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                self.notice = Some(match self.save_clip(&path) {
+                    Ok(()) => format!("saved preset {name}"),
+                    Err(e) => e,
+                });
+            }
+            Ok(Work::LoadClip(path)) => self.load_clip(&path),
+            Ok(Work::Save(path)) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                self.notice = Some(match self.save(&path) {
+                    Ok(()) => format!("saved {name}"),
+                    Err(e) => e,
+                });
+            }
             Ok(Work::Font(path, bytes)) => self.take_font(&path, bytes),
             Ok(Work::Exported(frames, path)) => {
                 self.notice = Some(format!(
@@ -683,17 +806,29 @@ impl Player {
         });
     }
 
-    /// Renders the project to an mp4 beside it, on a worker thread.
+    /// Renders the project to an mp4, on a worker thread.
     ///
-    /// The worker re-opens the project itself: the scene and its decoded media
-    /// live in UI state, which cannot cross a thread boundary, and opening a
-    /// package is cheap next to rendering every frame of it.
+    /// The worker gets a copy of the scene and media as they are now, so what
+    /// was replaced and retyped is what comes out.
     pub(crate) fn begin_export(&mut self) {
         let Some(loaded) = &self.loaded else {
             self.notice = Some("nothing to export".into());
             return;
         };
         let source = loaded.source.clone();
+        let scene = loaded.scene.clone();
+        let mut media = loaded.media.snapshot();
+        media.set_video_side(None);
+        // A copy, so opening another project cannot delete it mid-export.
+        let audio = loaded.soundtrack.as_ref().and_then(|path| {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("m4a");
+            let copy = temp_file("mota-export", ext);
+            std::fs::copy(path, &copy).ok()?;
+            Some(export::Audio {
+                path: copy,
+                delay_ms: loaded.soundtrack_delay_ms,
+            })
+        });
         let suggested = source
             .file_stem()
             .map(|stem| format!("{}.mp4", stem.to_string_lossy()))
@@ -720,7 +855,12 @@ impl Player {
                 from_ms: None,
                 to_ms: None,
             };
-            let outcome = export_to(&source, &options)
+            let gpu = Gpu::new();
+            let result = export::run(&scene, &media, gpu.as_ref(), &options, audio.as_ref());
+            if let Some(audio) = &audio {
+                let _ = std::fs::remove_file(&audio.path);
+            }
+            let outcome = result
                 .map(|frames| Work::Exported(frames, out.clone()))
                 .map_err(|error| format!("export failed: {error}"));
             if let Ok(mut slot) = job.lock() {
@@ -769,6 +909,7 @@ impl Player {
             self.notice = Some(format!("{name} is not a font this build can read"));
             return;
         }
+        self.preview.redraw();
         let Some(loaded) = self.loaded.as_mut() else {
             self.notice = Some(format!("added {name} to {}", dir.display()));
             return;
@@ -779,6 +920,24 @@ impl Player {
         } else {
             format!(
                 "added {name}, still missing: {}",
+                loaded.missing_fonts.join(", ")
+            )
+        });
+    }
+
+    /// Picks up fonts installed since the project was opened.
+    pub(crate) fn refresh_fonts(&mut self) {
+        crate::raster::refresh_fonts();
+        self.preview.redraw();
+        let Some(loaded) = self.loaded.as_mut() else {
+            return;
+        };
+        loaded.missing_fonts = missing_fonts_in(&loaded.scene);
+        self.notice = Some(if loaded.missing_fonts.is_empty() {
+            "fonts refreshed: every font now resolves".into()
+        } else {
+            format!(
+                "fonts refreshed, still missing: {}",
                 loaded.missing_fonts.join(", ")
             )
         });
@@ -799,18 +958,374 @@ impl Player {
         });
     }
 
-    /// Asks for a picture and puts it where the preset had one.
-    pub(crate) fn begin_relink(&mut self, layer_id: u32) {
+    /// Keeps the editor's state as an undo step if it changed, and hands the
+    /// preview the new one to draw. `typing` folds keystrokes together.
+    pub(crate) fn commit(&mut self, typing: bool) {
+        let (Some(loaded), Some(history)) = (&self.loaded, &mut self.history) else {
+            return;
+        };
+        if !history.differs(
+            &loaded.scene,
+            &loaded.media,
+            &loaded.replaced,
+            loaded.pastes.len(),
+        ) {
+            return;
+        }
+        history.record(state_of(loaded), typing);
+        let now = history.now();
+        self.preview.show(now.scene.clone(), now.media.clone());
+    }
+
+    pub(crate) fn undo(&mut self) {
+        self.commit(false);
+        match self.history.as_mut().and_then(history::History::undo) {
+            Some(state) => {
+                self.restore(state);
+                self.notice = Some("undone".into());
+            }
+            None => self.notice = Some("nothing to undo".into()),
+        }
+    }
+
+    pub(crate) fn redo(&mut self) {
+        self.commit(false);
+        match self.history.as_mut().and_then(history::History::redo) {
+            Some(state) => {
+                self.restore(state);
+                self.notice = Some("redone".into());
+            }
+            None => self.notice = Some("nothing to redo".into()),
+        }
+    }
+
+    fn restore(&mut self, state: history::State) {
+        let Some(loaded) = self.loaded.as_mut() else {
+            return;
+        };
+        let sound_changed = loaded.soundtrack != state.soundtrack;
+        self.preview.show(state.scene.clone(), state.media.clone());
+        loaded.scene = (*state.scene).clone();
+        loaded.media = state.media;
+        loaded.replaced = state.replaced;
+        loaded.pastes = state.pastes;
+        loaded.soundtrack_delay_ms = state.soundtrack_delay_ms;
+        if let Some(path) = std::mem::replace(&mut loaded.soundtrack, state.soundtrack) {
+            if sound_changed {
+                self.old_sounds.push(path);
+            }
+        }
+        if sound_changed {
+            self.audio = None;
+            if std::env::var_os("MOTA_NO_AUDIO").is_none() {
+                self.audio = loaded
+                    .soundtrack
+                    .clone()
+                    .and_then(|path| audio::Preview::open(path).ok());
+            }
+        }
+        self.thumbs.clear();
+        self.mark = None;
+    }
+
+    /// Picks up the selected layer's effects and movement.
+    pub(crate) fn copy_style(&mut self) {
+        let (Some(loaded), Some(id)) = (&self.loaded, self.selected) else {
+            return;
+        };
+        let name = loaded
+            .scene
+            .all_layers()
+            .iter()
+            .find(|l| l.id == id)
+            .map(|l| l.label.clone())
+            .filter(|l| !l.is_empty())
+            .unwrap_or_else(|| format!("layer {id}"));
+        match copy_clip(&loaded.xml, &loaded.scene, &loaded.pastes, id) {
+            Ok(clip) if clip.has_motion() || clip.effect_count() > 0 => {
+                self.notice = Some(format!("copied from {name}"));
+                self.clip = Some((name, clip));
+            }
+            Ok(_) => self.notice = Some(format!("{name} has no effects or movement")),
+            Err(e) => self.notice = Some(e.to_string()),
+        }
+    }
+
+    /// Puts what was copied onto the selected layer.
+    pub(crate) fn paste_style(&mut self, motion: bool, effects: bool) {
+        let (Some(loaded), Some(id), Some((_, clip))) =
+            (self.loaded.as_mut(), self.selected, self.clip.as_ref())
+        else {
+            return;
+        };
+        let (transform, applied) = match clip.values() {
+            Ok(values) => values,
+            Err(e) => {
+                self.notice = Some(e.to_string());
+                return;
+            }
+        };
+        let Some(layer) = layer_mut(&mut loaded.scene.layers, id) else {
+            self.notice = Some("that layer cannot be pasted onto".into());
+            return;
+        };
+        if motion {
+            paste_motion(&mut layer.transform, &transform, clip);
+        }
+        if effects && !applied.is_empty() {
+            layer.effects = applied;
+        }
+        loaded.pastes.push(Paste {
+            to: id,
+            clip: clip.clone(),
+            motion,
+            effects,
+        });
+        self.mark = None;
+        self.notice = Some("pasted".into());
+    }
+
+    /// Asks where to keep the copied effects and movement.
+    pub(crate) fn begin_save_clip(&mut self) {
         let job = self.job.clone();
-        self.notice = Some("choosing a picture...".into());
         std::thread::spawn(move || {
             let picked = rfd::FileDialog::new()
-                .add_filter("image", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
-                .pick_file();
-            if let (Some(path), Ok(mut slot)) = (picked, job.lock()) {
-                *slot = Some(Ok(Work::Relink(layer_id, path)));
+                .set_file_name("preset.motapreset")
+                .add_filter("Mota preset", &["motapreset"])
+                .save_file();
+            if let Ok(mut slot) = job.lock() {
+                *slot = Some(match picked {
+                    Some(path) => Ok(Work::SaveClip(path)),
+                    None => Err("preset not saved".into()),
+                });
             }
         });
+    }
+
+    pub(crate) fn begin_load_clip(&mut self) {
+        let job = self.job.clone();
+        std::thread::spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .add_filter("Mota preset", &["motapreset"])
+                .pick_file();
+            if let Ok(mut slot) = job.lock() {
+                *slot = Some(match picked {
+                    Some(path) => Ok(Work::LoadClip(path)),
+                    None => Err("no preset picked".into()),
+                });
+            }
+        });
+    }
+
+    fn save_clip(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let (_, clip) = self.clip.as_ref().ok_or("nothing copied")?;
+        let xml = clip.to_xml().map_err(|e| e.to_string())?;
+        std::fs::write(path, xml).map_err(|e| format!("could not save: {e}"))
+    }
+
+    fn load_clip(&mut self, path: &std::path::Path) {
+        let name = path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let clip = std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|xml| Clip::from_xml(&xml).map_err(|e| e.to_string()));
+        match clip {
+            Ok(clip) => {
+                self.notice = Some(format!("loaded preset {name}"));
+                self.clip = Some((name, clip));
+            }
+            Err(e) => self.notice = Some(e),
+        }
+    }
+
+    /// Asks where to save the project, on a worker thread.
+    pub(crate) fn begin_save(&mut self) {
+        let Some(loaded) = &self.loaded else {
+            self.notice = Some("nothing to save".into());
+            return;
+        };
+        let stem = loaded
+            .source
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "project".into());
+        let stem = stem.trim_end_matches("-mota").to_string();
+        let job = self.job.clone();
+        self.notice = Some("choosing where to save...".into());
+        std::thread::spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .set_file_name(format!("{stem}-mota.alight"))
+                .add_filter("Alight Motion project", &["alight"])
+                .save_file();
+            if let Ok(mut slot) = job.lock() {
+                *slot = Some(match picked {
+                    Some(path) => Ok(Work::Save(path)),
+                    None => Err("not saved".into()),
+                });
+            }
+        });
+    }
+
+    fn save(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let loaded = self.loaded.as_ref().ok_or("nothing to save")?;
+        let swaps: Vec<Swap> = loaded
+            .replaced
+            .iter()
+            .filter_map(|(uri, file)| {
+                let bytes = loaded.media.bytes(uri)?.to_vec();
+                // The copy in memory is what is saved; the person's file is only
+                // read for its size and length, if it is still there.
+                let (dimensions, duration_us) = am_media::describe(file);
+                Some(Swap {
+                    uri: uri.clone(),
+                    name: file.file_name()?.to_string_lossy().into_owned(),
+                    mime: mime_of(file).unwrap_or("application/octet-stream").into(),
+                    bytes,
+                    dimensions,
+                    duration_us,
+                })
+            })
+            .collect();
+        let project = build_project(&loaded.xml, &loaded.scene, &swaps, &loaded.pastes, |uri| {
+            loaded.media.bytes(uri)
+        })
+        .map_err(|e| e.to_string())?;
+        let bytes = write_package(&loaded.xml_name, &project).map_err(|e| e.to_string())?;
+        // Written beside and moved into place, so a failure half way leaves the
+        // previous save as it was.
+        let part = path.with_extension("alight.part");
+        std::fs::write(&part, bytes)
+            .and_then(|()| std::fs::rename(&part, path))
+            .map_err(|e| format!("could not save: {e}"))
+    }
+
+    /// Asks for a file to put in one media slot, on a worker thread.
+    pub(crate) fn begin_replace(&mut self, uri: String, kind: slots::SlotKind) {
+        let job = self.job.clone();
+        self.notice = Some("choosing a file...".into());
+        std::thread::spawn(move || {
+            let dialog = rfd::FileDialog::new();
+            let dialog = match kind {
+                slots::SlotKind::Audio => {
+                    dialog.add_filter("audio or video", &["mp3", "m4a", "aac", "wav", "mp4"])
+                }
+                _ => dialog.add_filter(
+                    "photo or video",
+                    &[
+                        "png", "jpg", "jpeg", "webp", "gif", "bmp", "mp4", "mov", "m4v", "webm",
+                    ],
+                ),
+            };
+            if let Ok(mut slot) = job.lock() {
+                *slot = Some(match dialog.pick_file() {
+                    Some(path) => Ok(Work::Replace(uri, path)),
+                    None => Err("nothing picked".into()),
+                });
+            }
+        });
+    }
+
+    /// Replaces whatever a layer is filled with.
+    pub(crate) fn begin_relink(&mut self, layer_id: u32) {
+        let uri = self.loaded.as_ref().and_then(|l| {
+            l.scene
+                .all_layers()
+                .into_iter()
+                .find(|layer| layer.id == layer_id)
+                .and_then(media_uri_of)
+        });
+        match uri {
+            Some(uri) => self.begin_replace(uri, slots::SlotKind::Photo),
+            None => self.notice = Some("this layer has no media to replace".into()),
+        }
+    }
+
+    fn replace_media(&mut self, uri: &str, path: &std::path::Path) {
+        let Some(loaded) = self.loaded.as_mut() else {
+            return;
+        };
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.notice = Some(format!("could not read {name}: {e}"));
+                return;
+            }
+        };
+        let is_sound = loaded.scene.audio.iter().any(|clip| clip.src == uri);
+        let mut next = loaded.media.snapshot();
+        if !next.replace(uri, mime_of(path), bytes) {
+            self.notice = Some("that slot cannot take a file".into());
+            return;
+        }
+        // The old store stays in the history; its decoded frames need not.
+        std::mem::replace(&mut loaded.media, Arc::new(next)).trim();
+        loaded.replaced.insert(uri.to_string(), path.to_path_buf());
+        self.thumbs.remove(uri);
+        self.notice = Some(format!("put in {name}"));
+        if is_sound {
+            self.reload_soundtrack(uri, path);
+        }
+    }
+
+    /// The preview and the export both read the sound from a file of our own,
+    /// so the person can move or delete theirs.
+    fn reload_soundtrack(&mut self, uri: &str, path: &std::path::Path) {
+        self.audio = None;
+        let Some(loaded) = self.loaded.as_mut() else {
+            return;
+        };
+        let Some(clip) = loaded.scene.audio.iter().find(|clip| clip.src == uri) else {
+            return;
+        };
+        loaded.soundtrack_delay_ms = clip.start_time;
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("m4a");
+        let copy = temp_file("mota-audio", ext);
+        if let Err(e) = std::fs::copy(path, &copy) {
+            self.notice = Some(format!("could not copy the sound: {e}"));
+            return;
+        }
+        self.old_sounds.extend(loaded.soundtrack.replace(copy.clone()));
+        if std::env::var_os("MOTA_NO_AUDIO").is_none() {
+            match audio::Preview::open(copy) {
+                Ok(preview) => self.audio = Some(preview),
+                Err(reason) => {
+                    self.notice = Some(format!("in the export, but no preview: {reason}"))
+                }
+            }
+        }
+    }
+
+    /// Selects a slot's layer and shows the moment it is on screen.
+    pub(crate) fn show_slot(&mut self, layer: Option<u32>, at_ms: i64) {
+        if let Some(id) = layer {
+            self.selected = Some(id);
+        }
+        self.playing = false;
+        self.playhead_ms = (at_ms as f64 + 300.0).min(self.duration_ms());
+    }
+
+    /// Small pictures for the media list, decoded once each.
+    pub(crate) fn make_thumbnails(&mut self) {
+        let Some(loaded) = &self.loaded else { return };
+        for slot in slots::media_slots(&loaded.scene, &loaded.media) {
+            if !slot.filled || slot.kind == slots::SlotKind::Audio {
+                continue;
+            }
+            if self.thumbs.contains_key(&slot.uri) {
+                continue;
+            }
+            let picture = loaded
+                .media
+                .video_frame(&slot.uri, 0.0)
+                .or_else(|| loaded.media.image(&slot.uri));
+            if let Some(picture) = picture {
+                self.thumbs.insert(slot.uri, thumbnail(&picture));
+            }
+        }
     }
 
     /// Rewrites a text layer's content and redraws on the next frame.
@@ -893,52 +1408,16 @@ impl Player {
         gone
     }
 
-    fn relink(&mut self, layer_id: u32, path: &std::path::Path) {
-        let Some(loaded) = self.loaded.as_mut() else {
-            return;
-        };
-        let Some(layer) = loaded
-            .scene
-            .all_layers()
-            .into_iter()
-            .find(|l| l.id == layer_id)
-        else {
-            self.notice = Some("that layer is gone".into());
-            return;
-        };
-        let Some(uri) = media_uri_of(layer) else {
-            self.notice = Some("this layer has no picture to replace".into());
-            return;
-        };
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                self.notice = Some(format!("could not read the picture: {e}"));
-                return;
-            }
-        };
-        let mime = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| format!("image/{}", e.to_lowercase()));
-        let replaced = loaded.media.replace(&uri, mime.as_deref(), bytes);
-        self.notice = Some(if replaced {
-            format!(
-                "replaced the picture with {}",
-                path.file_name().unwrap_or_default().to_string_lossy()
-            )
-        } else {
-            "this project never had that media; nothing to replace".into()
-        });
-    }
-
     fn load(&mut self, path: &std::path::Path) {
         let is_xml = path.extension().and_then(|e| e.to_str()) == Some("xml");
         let result = if is_xml {
             std::fs::read_to_string(path)
                 .map_err(|e| e.to_string())
-                .and_then(|xml| parse_scene(&xml).map_err(|e| e.to_string()))
-                .map(|scene| {
+                .and_then(|xml| {
+                    let scene = parse_scene(&xml).map_err(|e| e.to_string())?;
+                    Ok((xml, scene))
+                })
+                .map(|(xml, scene)| {
                     let missing_fonts = missing_fonts_in(&scene);
                     Loaded {
                         scene,
@@ -946,29 +1425,46 @@ impl Player {
                         // A bare XML has no package to take bytes from, so media
                         // layers fall back to their placeholder tint.
                         missing_media: 0,
-                        media: MediaStore::new(),
+                        media: Arc::new(MediaStore::new()),
                         missing_fonts,
                         soundtrack: None,
+                        soundtrack_delay_ms: 0,
+                        replaced: Default::default(),
+                        xml,
+                        xml_name: path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned(),
+                        pastes: Vec::new(),
                     }
                 })
         } else {
             open_package(&path.to_string_lossy())
                 .map(|pkg| {
-                    let media = media_store_for(&pkg);
+                    let mut media = media_store_for(&pkg);
+                    media.set_video_side(Some(PREVIEW_VIDEO_SIDE));
                     // A preset may point at font bytes it carries
                     // (`am-internal:///<sha1>`) instead of a Google family;
                     // those have to be in the store before the missing list is
                     // worked out, or a font that is right there reads as absent.
                     install_package_fonts(&pkg);
                     let missing_fonts = missing_fonts_in(&pkg.scene);
-                    let soundtrack = audio_temp_for(&pkg.scene, &pkg).map(|a| a.path);
+                    let sound = audio_temp_for(&pkg.scene, &pkg);
+                    let soundtrack_delay_ms = sound.as_ref().map_or(0, |a| a.delay_ms);
+                    let soundtrack = sound.map(|a| a.path);
                     Loaded {
                         scene: pkg.scene,
                         source: path.to_path_buf(),
                         missing_media: pkg.missing.len(),
-                        media,
+                        media: Arc::new(media),
                         missing_fonts,
                         soundtrack,
+                        soundtrack_delay_ms,
+                        replaced: Default::default(),
+                        xml: pkg.xml,
+                        xml_name: pkg.xml_name,
+                        pastes: Vec::new(),
                     }
                 })
                 .map_err(|e| e.to_string())
@@ -990,10 +1486,16 @@ impl Player {
                 );
                 self.audio = None;
                 if let Some(old) = self.loaded.take() {
-                    if let Some(path) = old.soundtrack {
+                    for path in old.soundtrack.into_iter().chain(self.old_sounds.drain(..)) {
                         let _ = std::fs::remove_file(path);
                     }
                 }
+                self.history = Some(history::History::new(state_of(&loaded)));
+                self.preview.forget();
+                self.preview.show(
+                    Arc::new(loaded.scene.clone()),
+                    loaded.media.clone(),
+                );
                 self.audio = match &loaded.soundtrack {
                     // `MOTA_NO_AUDIO=1` keeps a machine with a broken audio
                     // device usable: the picture is the work, the sound is not.
@@ -1018,6 +1520,11 @@ impl Player {
                 // Something has to be selected on open, or the inspector greets
                 // the user with an empty column.
                 self.selected = loaded.scene.all_layers().first().map(|layer| layer.id);
+                // Empty slots are the first thing to deal with.
+                self.media_tab = slots::media_slots(&loaded.scene, &loaded.media)
+                    .iter()
+                    .any(|slot| !slot.filled);
+                self.thumbs.clear();
                 self.loaded = Some(loaded);
                 self.playhead_ms = 0.0;
                 self.mark = None;
@@ -1099,6 +1606,49 @@ impl Player {
 
 /// Converts a rendered frame into the format GPUI uploads. GPUI's
 /// `RenderImage` is documented as BGRA, so red and blue swap on the way out.
+fn mime_of(path: &std::path::Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "m4a" | "aac" => "audio/mp4",
+        "wav" => "audio/wav",
+        _ => return None,
+    })
+}
+
+/// A temp file nobody else is using.
+fn temp_file(stem: &str, ext: &str) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!("{stem}-{}-{n}.{ext}", std::process::id()))
+}
+
+/// The middle square of a picture, 88 pixels a side, in GPUI's BGRA order.
+fn thumbnail(picture: &am_media::Image) -> Arc<RenderImage> {
+    const SIDE: u32 = 88;
+    let crop = picture.width.min(picture.height).max(1);
+    let (left, top) = (
+        (picture.width - crop) / 2,
+        (picture.height.max(1) - crop) / 2,
+    );
+    let buffer = image::RgbaImage::from_fn(SIDE, SIDE, |x, y| {
+        let sx = left + x * crop / SIDE;
+        let sy = top + y * crop / SIDE;
+        let at = ((sy * picture.width + sx) * 4) as usize;
+        let px = &picture.rgba[at..at + 4];
+        image::Rgba([px[2], px[1], px[0], px[3]])
+    });
+    Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]))
+}
+
 fn to_render_image(frame: &Frame) -> Arc<RenderImage> {
     let mut buffer = image::RgbaImage::new(frame.width, frame.height);
     let raw: &mut [u8] = buffer.as_mut();

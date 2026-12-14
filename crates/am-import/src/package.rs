@@ -17,6 +17,9 @@ use crate::{parse_scene, ImportError};
 #[derive(Debug)]
 pub struct Package {
     pub scene: Scene,
+    /// The scene's XML and its name in the archive, for saving it again.
+    pub xml: String,
+    pub xml_name: String,
     /// Content hash (uppercase hex) to raw file bytes.
     pub media: HashMap<String, Vec<u8>>,
     /// `<media>` refs that had no matching entry in the zip.
@@ -113,8 +116,6 @@ pub fn open_package_bytes(bytes: &[u8]) -> Result<Package, ImportError> {
     let (xml_name, xml) = scene_xml.ok_or_else(|| {
         ImportError::Io("package has no scene XML (looked for *.xml containing <scene>)".into())
     })?;
-    let _ = xml_name;
-
     let scene = parse_scene(&xml)?;
     let missing = scene
         .media
@@ -129,6 +130,8 @@ pub fn open_package_bytes(bytes: &[u8]) -> Result<Package, ImportError> {
 
     Ok(Package {
         scene,
+        xml,
+        xml_name,
         media,
         missing,
         entries,

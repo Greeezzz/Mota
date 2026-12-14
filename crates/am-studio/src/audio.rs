@@ -72,9 +72,10 @@ fn needs_seek(played_ms: f64, playhead_ms: f64) -> bool {
 
 fn append(path: &Path, sink: &Sink) -> Result<(), String> {
     let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    // `File` straight in: wrapped in a `BufReader`, rodio 0.20's symphonia path
-    // panicked on AAC-in-MP4 (a seek during probe it never expects).
-    let decoder = Decoder::new(file).map_err(|e| format!("decode: {e}"))?;
+    // `try_from`, not `new`: it tells the decoder the file length, so it can seek.
+    // Without it an MP4 with `moov` at the end, video track first, fails with
+    // "Unrecognized format".
+    let decoder = Decoder::try_from(file).map_err(|e| format!("decode: {e}"))?;
     sink.append(decoder);
     Ok(())
 }

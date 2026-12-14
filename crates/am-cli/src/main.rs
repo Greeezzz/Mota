@@ -190,6 +190,7 @@ fn print_scene(s: &Scene) {
             LayerKind::Group => "group",
             LayerKind::Brush(_) => "brush",
             LayerKind::Solid => "solid",
+            LayerKind::Null => "null",
             LayerKind::Nested(_) => "nested",
         };
         println!(
