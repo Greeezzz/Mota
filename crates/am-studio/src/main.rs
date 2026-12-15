@@ -241,6 +241,8 @@ struct Player {
     pub(crate) export_menu: bool,
     pub(crate) add_menu: bool,
     pub(crate) effect_menu: bool,
+    /// The kind the Effect menu is narrowed to; `None` shows them all.
+    pub(crate) effect_group: Option<&'static str>,
     /// Edits at the playhead put keys on what is already animated.
     pub(crate) autokey: bool,
     /// Work finished by a worker thread, picked up by the poll loop.
@@ -835,6 +837,7 @@ impl Player {
             export_menu: false,
             add_menu: false,
             effect_menu: false,
+            effect_group: None,
             autokey: false,
             job: Arc::new(Mutex::new(None)),
             // `MOTA_SHEET=1` opens the import sheet at launch: a way to see it

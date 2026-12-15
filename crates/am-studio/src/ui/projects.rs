@@ -193,8 +193,7 @@ fn blank_card(cx: &mut Context<Player>) -> gpui::Stateful<gpui::Div> {
         .border_color(t::accent())
         .text_color(t::accent())
         .hover(|st| st.bg(t::panel()))
-        .child(div().text_size(px(28.0)).child("+"))
-        .child(super::icons::glyph("plus", t::accent()))
+        .child(super::icons::glyph("plus", t::accent()).size(px(28.0)))
         .tooltip(super::icons::tip("New project"))
         .on_click(cx.listener(|this, _, window, cx| {
             this.open_blank_sheet();
@@ -218,8 +217,7 @@ fn new_card(cx: &mut Context<Player>) -> gpui::Stateful<gpui::Div> {
         .border_color(t::border())
         .text_color(t::muted())
         .hover(|st| st.bg(t::panel()).text_color(t::text()))
-        .child(div().text_size(px(28.0)).child("+"))
-        .child(super::icons::glyph("import", t::muted()))
+        .child(super::icons::glyph("import", t::muted()).size(px(28.0)))
         .tooltip(super::icons::tip("Import a preset"))
         .on_click(cx.listener(|this, _, window, cx| {
             this.url_open = true;

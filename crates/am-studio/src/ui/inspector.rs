@@ -696,27 +696,42 @@ fn effects_tool(
     cx: &mut Context<Player>,
 ) -> gpui::Stateful<gpui::Div> {
     let t_layer = layer.local_time(player.playhead_ms).unwrap_or(0.0);
+    let one = player.selection().len() == 1;
+    // The button leads the list: with a few effects on a layer the bottom of
+    // the panel is out of sight, and a button down there cannot be found.
+    if one {
+        body = body.child(
+            div()
+                .id("add-effect")
+                .mx_3()
+                .mt_2()
+                .mb_1()
+                .h(px(30.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .rounded_md()
+                .border_1()
+                .border_color(t::accent())
+                .text_xs()
+                .text_color(t::accent())
+                .cursor_pointer()
+                .hover(|st| st.bg(t::elevated()))
+                .child(icons::glyph("plus", t::accent()))
+                .child("Add effect")
+                .tooltip(icons::tip("Add an effect to this layer"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.effect_menu = true;
+                    cx.notify();
+                })),
+        );
+    }
     if layer.effects.is_empty() {
         body = body.child(hint("none on this layer"));
     }
-    let one = player.selection().len() == 1;
     for (n, effect) in layer.effects.iter().enumerate().take(24) {
-        body = body.child(effect_row(effect, t_layer));
-        if one {
-            body = body.child(effect_controls(n, effect, cx));
-        }
-    }
-    if one {
-        body = body.child(
-            button_row().child(
-                action("add-effect", "plus", "Add an effect to this layer").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.effect_menu = true;
-                        cx.notify();
-                    },
-                )),
-            ),
-        );
+        body = body.child(effect_card(n, effect, t_layer, one, cx));
     }
     body.child(style_block(player, cx))
 }
@@ -890,23 +905,73 @@ fn style_block(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
     block.child(apply)
 }
 
-fn effect_row(effect: &am_core::scene::Effect, t_layer: f32) -> gpui::Div {
+/// One effect on the layer: its name and a button to take it off, then a
+/// step either way for each setting a number or a switch can set. With
+/// several layers picked the settings stay hidden, and a line of the first
+/// few values says what is there instead.
+fn effect_card(
+    index: usize,
+    effect: &am_core::scene::Effect,
+    t_layer: f32,
+    editable: bool,
+    cx: &mut Context<Player>,
+) -> gpui::Div {
+    use crate::effect_catalog::{find, Kind};
     let name = crate::support::short_name(&effect.id);
     let handled = crate::support::handled(&effect.id);
-    let mut params = Vec::new();
-    for (key, value) in effect.properties.iter().take(3) {
-        use am_core::scene::PropValue;
-        let text = match value {
-            PropValue::Float(_) | PropValue::Int(_) => {
-                format!("{} {:.1}", key, value.as_float_at(t_layer))
-            }
-            PropValue::Bool(on) => format!("{} {}", key, if *on { "on" } else { "off" }),
-            PropValue::Text(s) => format!("{} {}", key, s),
-            _ => key.clone(),
-        };
-        params.push(text);
+
+    let mut header = div()
+        .h(px(24.0))
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(if handled {
+            div()
+                .w(px(8.0))
+                .h(px(8.0))
+                .flex_shrink_0()
+                .bg(t::accent())
+        } else {
+            warn_mark()
+        })
+        .child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_xs()
+                .text_color(t::text())
+                .child(name),
+        )
+        .children((!handled).then(|| {
+            div()
+                .flex_shrink_0()
+                .text_size(px(10.0))
+                .text_color(t::danger())
+                .child("not drawn")
+        }))
+        .child(div().flex_1());
+    if editable {
+        header = header.child(
+            div()
+                .id(SharedString::from(format!("effect-off-{index}")))
+                .size(px(22.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(|st| st.bg(t::elevated()))
+                .child(icons::glyph("close", t::muted()))
+                .tooltip(icons::tip("Take this effect off"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.remove_effect_at(index);
+                    cx.notify();
+                })),
+        );
     }
-    div()
+    let mut card = div()
         .px_3()
         .py_1()
         .border_b_1()
@@ -914,53 +979,30 @@ fn effect_row(effect: &am_core::scene::Effect, t_layer: f32) -> gpui::Div {
         .flex()
         .flex_col()
         .gap_1()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(if handled {
-                    div().w(px(8.0)).h(px(8.0)).bg(t::accent())
-                } else {
-                    warn_mark()
-                })
-                .child(div().text_xs().text_color(t::text()).child(name))
-                .children((!handled).then(|| {
-                    div()
-                        .text_xs()
-                        .text_color(t::danger())
-                        .child("not supported")
-                })),
-        )
-        .child(
+        .child(header);
+
+    let Some(entry) = find(&effect.id).filter(|_| editable) else {
+        // The quiet summary, for a pick of several layers.
+        let mut params = Vec::new();
+        for (key, value) in effect.properties.iter().take(3) {
+            use am_core::scene::PropValue;
+            params.push(match value {
+                PropValue::Float(_) | PropValue::Int(_) => {
+                    format!("{} {:.1}", key, value.as_float_at(t_layer))
+                }
+                PropValue::Bool(on) => format!("{} {}", key, if *on { "on" } else { "off" }),
+                PropValue::Text(s) => format!("{} {}", key, s),
+                _ => key.clone(),
+            });
+        }
+        return card.child(
             div()
                 .pl_4()
                 .text_xs()
                 .font_family(t::MONO)
                 .text_color(t::faint())
                 .child(params.join("   ")),
-        )
-}
-
-/// The buttons under an effect: take it off, and a step either way for each
-/// setting of it that a number or a switch can set.
-fn effect_controls(index: usize, effect: &am_core::scene::Effect, cx: &mut Context<Player>) -> gpui::Div {
-    use crate::effect_catalog::{find, Kind};
-    let mut column = div().flex().flex_col().pb_1().child(
-        button_row().child(
-            action(
-                SharedString::from(format!("effect-off-{index}")),
-                "close",
-                "Take this effect off",
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.remove_effect_at(index);
-                cx.notify();
-            })),
-        ),
-    );
-    let Some(entry) = find(&effect.id) else {
-        return column;
+        );
     };
     for setting in entry.settings.iter().take(6) {
         let name = setting.id;
@@ -979,6 +1021,7 @@ fn effect_controls(index: usize, effect: &am_core::scene::Effect, cx: &mut Conte
                 .items_center()
                 .justify_center()
                 .rounded_md()
+                .cursor_pointer()
                 .bg(t::elevated())
                 .hover(|st| st.bg(t::accent_fill()))
                 .child(icons::glyph(icon, t::text()))
@@ -987,16 +1030,16 @@ fn effect_controls(index: usize, effect: &am_core::scene::Effect, cx: &mut Conte
                     cx.notify();
                 }))
         };
-        column = column.child(
+        card = card.child(
             div()
-                .px_3()
-                .py_px()
+                .h(px(28.0))
+                .pl_4()
                 .flex()
                 .items_center()
                 .gap_2()
                 .child(
                     div()
-                        .w(px(84.0))
+                        .w(px(76.0))
                         .flex_shrink_0()
                         .overflow_hidden()
                         .whitespace_nowrap()
@@ -1022,7 +1065,7 @@ fn effect_controls(index: usize, effect: &am_core::scene::Effect, cx: &mut Conte
                 .child(button("more", "plus", 1.0)),
         );
     }
-    column
+    card.pb_1()
 }
 
 pub(super) fn section(title: &str) -> gpui::Div {
