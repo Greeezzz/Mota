@@ -440,6 +440,13 @@ fn header(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
                         })),
                 )
                 .child(
+                    icon_button("frame-png", "media", "Save this frame as a picture")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.begin_frame_png();
+                            cx.notify();
+                        })),
+                )
+                .child(
                     icon_button("save", "save", "Save")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.begin_save();

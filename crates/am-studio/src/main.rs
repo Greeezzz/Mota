@@ -60,6 +60,8 @@ pub(crate) enum Work {
     Replace(String, PathBuf),
     /// Frames written, and where.
     Exported(u32, PathBuf),
+    /// One frame saved as a picture, and where.
+    FramePng(PathBuf),
     /// A font file the user picked, and its bytes.
     Font(PathBuf, Vec<u8>),
 }
@@ -897,6 +899,12 @@ impl Player {
                 });
             }
             Ok(Work::Font(path, bytes)) => self.take_font(&path, bytes),
+            Ok(Work::FramePng(path)) => {
+                self.notice = Some(format!(
+                    "saved the frame as {}",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                ));
+            }
             Ok(Work::Exported(frames, path)) => {
                 self.notice = Some(format!(
                     "wrote {frames} frames to {}",
@@ -1032,6 +1040,53 @@ impl Player {
             progress.finish(outcome);
             if let Ok(mut slot) = job.lock() {
                 *slot = Some(job_result);
+            }
+        });
+    }
+
+    /// The frame under the playhead, at the scene's own size, as a PNG.
+    pub(crate) fn begin_frame_png(&mut self) {
+        let Some(loaded) = &self.loaded else {
+            self.notice = Some("nothing to save".into());
+            return;
+        };
+        let scene = loaded.scene.clone();
+        let mut media = loaded.media.snapshot();
+        media.set_video_side(None);
+        let at_ms = self.playhead_ms;
+        let frame_no = (at_ms / self.frame_step_ms().max(0.001)).round() as u64;
+        let suggested = format!("{}-frame-{frame_no}.png", self.file_stem_for(&loaded.source));
+        let job = self.job.clone();
+        self.notice = Some("saving the frame...".into());
+        std::thread::spawn(move || {
+            // `MOTA_PNG_FILE` names the file up front, like `MOTA_EXPORT_FILE`.
+            let picked = std::env::var_os("MOTA_PNG_FILE")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    rfd::FileDialog::new()
+                        .set_file_name(&suggested)
+                        .add_filter("picture", &["png"])
+                        .save_file()
+                });
+            let outcome = match picked {
+                None => Err("frame not saved".into()),
+                Some(out) => {
+                    let (w, h) = (scene.width.round().max(1.0) as u32, scene.height.round().max(1.0) as u32);
+                    let gpu = Gpu::new();
+                    let frame = raster::render_sized(&scene, at_ms, gpu.as_ref(), Some(&media), w, h);
+                    image::save_buffer(
+                        &out,
+                        &straight(&frame),
+                        frame.width,
+                        frame.height,
+                        image::ColorType::Rgba8,
+                    )
+                    .map(|_| Work::FramePng(out.clone()))
+                    .map_err(|e| format!("could not save the frame: {e}"))
+                }
+            };
+            if let Ok(mut slot) = job.lock() {
+                *slot = Some(outcome);
             }
         });
     }
@@ -1852,6 +1907,22 @@ fn thumbnail(picture: &am_media::Image) -> Arc<RenderImage> {
     Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]))
 }
 
+/// The frame's pixels as a picture file wants them. The canvas is premultiplied;
+/// over an opaque background nothing changes, and over a see-through one the
+/// colour has to be divided by its coverage or the edges come out dark.
+fn straight(frame: &Frame) -> Vec<u8> {
+    let mut out = frame.data.clone();
+    for px in out.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a != 0 && a != 255 {
+            for c in &mut px[..3] {
+                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    out
+}
+
 fn to_render_image(frame: &Frame) -> Arc<RenderImage> {
     let mut buffer = image::RgbaImage::new(frame.width, frame.height);
     let raw: &mut [u8] = buffer.as_mut();
@@ -2059,6 +2130,16 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_saved_frame_is_straight_colour_not_premultiplied() {
+        let mut frame = Frame::new(3, 1);
+        // Opaque stays as it is, empty stays empty, half-covered is brightened back.
+        frame.data = vec![10, 20, 30, 255, 0, 0, 0, 0, 50, 100, 0, 128];
+        let out = straight(&frame);
+        assert_eq!(&out[..8], &frame.data[..8]);
+        assert_eq!(&out[8..], &[100, 199, 0, 128]);
+    }
+
     use super::*;
     use std::io::Write;
 

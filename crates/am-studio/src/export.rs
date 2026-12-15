@@ -649,4 +649,40 @@ mod tests {
         let _ = std::fs::remove_file(&out);
         let _ = std::fs::remove_file(&tone);
     }
+
+    /// A way to time a real project and to prove a change leaves the picture
+    /// alone: `MOTA_BENCH=<file.alight> MOTA_BENCH_OUT=<file.mp4>` exports
+    /// `MOTA_BENCH_FRAMES` frames (30 by default) from the middle of it and
+    /// prints the time breakdown. Compare two builds with ffmpeg's framemd5.
+    #[test]
+    #[ignore = "needs MOTA_BENCH and ffmpeg"]
+    fn bench_a_real_project() {
+        let Ok(path) = std::env::var("MOTA_BENCH") else {
+            return;
+        };
+        let pkg = am_import::open_package(&path).expect("opens");
+        let mut store = crate::media_store_for(&pkg);
+        store.set_video_side(None);
+        crate::install_package_fonts(&pkg);
+        let gpu = Gpu::new();
+        let frames: f64 = std::env::var("MOTA_BENCH_FRAMES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(30.0);
+        let from: f64 = std::env::var("MOTA_BENCH_FROM")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5000.0);
+        let to = from + frames * 1000.0 / (pkg.scene.fps as f64).max(1.0);
+        let opts = Options {
+            out: std::env::var("MOTA_BENCH_OUT").unwrap_or_else(|_| "/tmp/mota-bench.mp4".into()),
+            fps: None,
+            long_side: std::env::var("MOTA_BENCH_SIDE").ok().and_then(|v| v.parse().ok()),
+            from_ms: Some(from),
+            to_ms: Some(to),
+        };
+        let t = Instant::now();
+        let n = run(&pkg.scene, &store, gpu.as_ref(), &opts, None, None).expect("exports");
+        println!("{n} frames in {:.2}s", t.elapsed().as_secs_f64());
+    }
 }
