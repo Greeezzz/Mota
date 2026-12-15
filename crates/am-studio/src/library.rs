@@ -142,6 +142,40 @@ impl Player {
         });
     }
 
+    /// A press on a library tile: into the selected layers, or as the song.
+    pub(crate) fn use_item(&mut self, item: &Item) {
+        if item.kind == Kind::Sound {
+            self.use_as_song(&item.path);
+            return;
+        }
+        let ids = self.selection();
+        if ids.is_empty() {
+            self.notice = Some("select a layer first, or drag this onto one".into());
+            return;
+        }
+        self.show_on(&item.path, &ids);
+    }
+
+    /// Picks files to put in as a new layer at the playhead.
+    pub(crate) fn begin_add_layer(&mut self) {
+        let job = self.job.clone();
+        self.notice = Some("choosing files...".into());
+        std::thread::spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .add_filter(
+                    "photo or video",
+                    &["png", "jpg", "jpeg", "webp", "gif", "bmp", "mp4", "mov", "m4v", "webm"],
+                )
+                .pick_files();
+            if let Ok(mut slot) = job.lock() {
+                *slot = Some(match picked {
+                    Some(paths) => Ok(Work::AddLayer(paths)),
+                    None => Err("nothing picked".into()),
+                });
+            }
+        });
+    }
+
     /// A drop from the library.
     pub(crate) fn drop_item(&mut self, item: &Item, onto: Onto) {
         match (item.kind, onto) {
@@ -195,6 +229,10 @@ impl Player {
         else {
             return;
         };
+        if done == 0 {
+            self.notice = Some("that layer cannot show a photo or video".into());
+            return;
+        }
         let name = short(&file.media.name);
         self.hold(&uri, file);
         self.notice = Some(if done == 1 {

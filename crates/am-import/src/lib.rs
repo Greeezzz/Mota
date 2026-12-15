@@ -644,6 +644,7 @@ fn layer_from_attrs(e: &BytesStart<'_>, tag: &str) -> Layer {
         label: attr(e, "label").unwrap_or_default(),
         start_time: attr_i64(e, "startTime").unwrap_or(0),
         end_time: attr_i64(e, "endTime").unwrap_or(0),
+        in_time: attr_i64(e, "inTime").unwrap_or(0),
         kind,
         shape_ref: attr(e, "s"),
         shape_size: None,

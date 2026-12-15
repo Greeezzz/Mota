@@ -242,6 +242,7 @@ impl Player {
         self.playhead_ms = 0.0;
         self.mark = None;
         self.drag = None;
+        self.gesture = None;
         self.style_open = false;
         self.error = None;
         self.notice = None;

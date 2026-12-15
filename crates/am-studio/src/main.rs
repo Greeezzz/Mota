@@ -23,6 +23,7 @@ mod preview;
 mod slots;
 mod support;
 mod arrange;
+mod gesture;
 mod ui;
 
 use std::path::PathBuf;
@@ -46,6 +47,8 @@ pub(crate) enum Work {
     Load(PathBuf),
     /// Put these files in the library.
     Add(Vec<PathBuf>),
+    /// Put these files in the library, the first as a new layer too.
+    AddLayer(Vec<PathBuf>),
     /// Write the project, edits and all, here.
     Save(PathBuf),
     /// Write the copied effects and movement here, to reuse later.
@@ -207,8 +210,13 @@ struct Player {
     /// Effects and movement picked up to put elsewhere, and where from. It
     /// outlives the project, so it can be carried into another.
     clip: Option<(String, Clip)>,
-    /// Whether the left rail shows the media slots instead of the layers.
-    pub(crate) media_tab: bool,
+    /// Which shelf the left panel shows, and which tool the right one.
+    pub(crate) shelf: ui::library::Shelf,
+    pub(crate) tool: ui::inspector::Tool,
+    /// What a held button is doing to the timeline.
+    pub(crate) gesture: Option<gesture::Gesture>,
+    /// Where the timeline was last painted.
+    pub(crate) track: gesture::Track,
     pub(crate) thumbs: std::collections::HashMap<String, Arc<RenderImage>>,
     /// Window shortcuts need the root to hold focus.
     root_focus: gpui::FocusHandle,
@@ -787,7 +795,10 @@ impl Player {
             stage: Default::default(),
             opened: 0,
             clip: None,
-            media_tab: false,
+            shelf: Default::default(),
+            tool: Default::default(),
+            gesture: None,
+            track: Default::default(),
             thumbs: Default::default(),
             root_focus: cx.focus_handle(),
             job: Arc::new(Mutex::new(None)),
@@ -844,6 +855,10 @@ impl Player {
         match job {
             Ok(Work::Load(path)) => self.import(&path),
             Ok(Work::Add(paths)) => self.drop_files(&paths, None),
+            Ok(Work::AddLayer(paths)) => {
+                let at_ms = self.playhead_ms as i64;
+                self.drop_files(&paths, Some(library::Onto::New { at_ms }));
+            }
             Ok(Work::Replace(uri, path)) => self.replace_media(&uri, &path),
             Ok(Work::SaveClip(path)) => {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -1637,9 +1652,15 @@ impl Player {
                 // the user with an empty column.
                 self.selected = ui::flatten(&loaded.scene.layers).first().map(|(_, l)| l.id);
                 // Empty slots are the first thing to deal with.
-                self.media_tab = slots::media_slots(&loaded.scene, &loaded.media)
+                self.shelf = if slots::media_slots(&loaded.scene, &loaded.media)
                     .iter()
-                    .any(|slot| !slot.filled);
+                    .any(|slot| !slot.filled)
+                {
+                    ui::library::Shelf::Project
+                } else {
+                    Default::default()
+                };
+                self.gesture = None;
                 self.thumbs.clear();
                 self.loaded = Some(loaded);
                 self.playhead_ms = 0.0;

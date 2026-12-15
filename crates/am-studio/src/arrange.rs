@@ -150,13 +150,130 @@ impl Player {
         }
     }
 
+    /// The circle on a row: into the selection, or out of it, the last one
+    /// included.
+    pub(crate) fn tick_layer(&mut self, id: u32) {
+        if self.selected == Some(id) && self.also.is_empty() {
+            self.mark = None;
+            self.selected = None;
+        } else {
+            self.click_layer(id, true);
+        }
+    }
+
+    /// The eye on a row: that layer alone, whatever is selected.
+    pub(crate) fn set_layer_hidden(&mut self, id: u32) {
+        let Some(loaded) = &self.loaded else { return };
+        let Some(hidden) = loaded
+            .scene
+            .all_layers()
+            .iter()
+            .find(|l| l.id == id)
+            .map(|l| l.hidden)
+        else {
+            return;
+        };
+        self.commit(false);
+        if self
+            .restructure(|xml| edit::set_hidden(xml, &[id], !hidden).map(|x| (x, ())))
+            .is_some()
+        {
+            self.commit(false);
+        }
+    }
+
+    /// The selected layers again, as new ones just above, leaving what was
+    /// copied alone.
+    pub(crate) fn duplicate_selected(&mut self) {
+        let ids = self.selection();
+        if ids.is_empty() {
+            return;
+        }
+        self.commit(false);
+        let Some(put) = self.restructure(|xml| {
+            let clip = edit::copy_layers(xml, &ids)?;
+            edit::insert_layers(xml, &clip, ids.first().copied(), true)
+        }) else {
+            return;
+        };
+        self.select_all_of(&put);
+        self.notice = Some(format!("duplicated {}", count(put.len())));
+        self.commit(false);
+    }
+
+    /// Rewrites the selected layers, leaving those another of them carries.
+    fn change_selected(
+        &mut self,
+        said: &str,
+        change: impl FnOnce(&str, &Scene, &[u32]) -> Result<String, ImportError>,
+    ) {
+        if self.drag.is_some() {
+            return;
+        }
+        let ids = self.selection();
+        let Some(loaded) = &self.loaded else { return };
+        let ids = movers(&loaded.scene, &ids);
+        if ids.is_empty() {
+            return;
+        }
+        let scene = loaded.scene.clone();
+        if self
+            .restructure(|xml| change(xml, &scene, &ids).map(|x| (x, ())))
+            .is_some()
+        {
+            self.notice = Some(format!("{said} {}", count(ids.len())));
+            // A run of presses undoes as one.
+            self.commit(true);
+        }
+    }
+
+    /// Moves the selection by so many project pixels, as seen on screen.
+    pub(crate) fn nudge_selected(&mut self, x: f32, y: f32) {
+        let at = self.playhead_ms;
+        self.change_selected("moved", |xml, scene, ids| {
+            let moves: Vec<(u32, [f32; 2])> = ids
+                .iter()
+                .filter_map(|&id| {
+                    crate::raster::local_delta(scene, id, at, [x, y]).map(|by| (id, by))
+                })
+                .collect();
+            edit::offset_layers(xml, &moves)
+        });
+    }
+
+    pub(crate) fn turn_selected(&mut self, degrees: f32) {
+        self.change_selected("turned", |xml, _, ids| edit::turn_layers(xml, ids, degrees));
+    }
+
+    pub(crate) fn fade_selected(&mut self, by: f32) {
+        self.change_selected("faded", |xml, _, ids| edit::fade_layers(xml, ids, by));
+    }
+
+    /// Gives every selected layer that has a flat colour this one.
+    pub(crate) fn color_selected(&mut self, value: &str) {
+        let Some(colour) = am_core::keyframe::Color::from_hex(value) else {
+            return;
+        };
+        for id in self.selection() {
+            let flat = self.loaded.as_ref().is_some_and(|l| {
+                l.scene
+                    .all_layers()
+                    .iter()
+                    .any(|l| l.id == id && matches!(l.fill, am_core::scene::Fill::Color(_)))
+            });
+            if flat {
+                self.set_fill_color(id, colour);
+            }
+        }
+    }
+
     /// The project's XML with every edit so far in it.
-    fn xml_now(loaded: &Loaded) -> Result<String, ImportError> {
+    pub(crate) fn xml_now(loaded: &Loaded) -> Result<String, ImportError> {
         current_xml(&loaded.xml, &loaded.scene, &loaded.pastes)
     }
 
     /// Takes `xml` as the project from here on.
-    fn adopt(&mut self, xml: String) -> Result<(), ImportError> {
+    pub(crate) fn adopt(&mut self, xml: String) -> Result<(), ImportError> {
         let Some(loaded) = self.loaded.as_mut() else {
             return Ok(());
         };

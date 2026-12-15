@@ -1340,7 +1340,9 @@ fn draw_one(
             cover: fill_cover,
         } => {
             cover = *fill_cover;
-            store.video_frame(uri, time_s).or_else(|| store.image(uri))
+            store
+                .video_frame(uri, layer.source_ms(playhead_ms) / 1000.0)
+                .or_else(|| store.image(uri))
         }
         _ => None,
     });
@@ -1355,7 +1357,7 @@ fn draw_one(
             ctx,
             gpu,
             media,
-            (playhead_ms - layer.start_time as f64).max(0.0),
+            layer.source_ms(playhead_ms),
         ) {
             // The picture is in preview pixels; the layer's own coordinates are
             // scene units, and at any scale but 1:1 those differ. Dividing by

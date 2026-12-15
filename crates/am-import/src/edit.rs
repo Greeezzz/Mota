@@ -618,6 +618,156 @@ pub fn scale_layers(xml: &str, ids: &[u32], factor: f32) -> Result<String, Impor
     write(&events)
 }
 
+/// The layers that keep the scene's clock along with the one at `at`: itself
+/// and, for a group, what is in it. A precomposition's insides run on a clock of
+/// their own.
+fn on_one_clock(events: &[Event<'static>], at: usize) -> Vec<usize> {
+    let end = end_of(events, at);
+    layer_starts(&events[at..end])
+        .into_iter()
+        .map(|i| at + i)
+        .collect()
+}
+
+fn time_of(events: &[Event<'static>], at: usize, key: &str) -> i64 {
+    element(&events[at])
+        .and_then(|e| get(e, key))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Moves layers earlier or later, keyframes and all: they are written as
+/// fractions of the layer's own window, so they travel with it.
+pub fn shift_layers(xml: &str, ids: &[u32], by_ms: i64) -> Result<String, ImportError> {
+    let mut events = read(xml)?;
+    for (a, _, _) in ranges(&events, ids) {
+        for at in on_one_clock(&events, a) {
+            let start = time_of(&events, at, "startTime") + by_ms;
+            let end = time_of(&events, at, "endTime") + by_ms;
+            set_attributes(
+                &mut events,
+                at,
+                &[],
+                &[("startTime", start.to_string()), ("endTime", end.to_string())],
+            )?;
+        }
+    }
+    write(&events)
+}
+
+/// Gives a layer a new window. Everything it does stays at the second it was
+/// at: each keyframe is rewritten as a fraction of the new window, those left
+/// outside it included.
+pub fn trim_layer(xml: &str, id: u32, start: i64, end: i64) -> Result<String, ImportError> {
+    let mut events = read(xml)?;
+    let at = find_layer(&events, id).ok_or_else(|| fail("that layer is gone"))?;
+    let (was_start, was_end) = (
+        time_of(&events, at, "startTime"),
+        time_of(&events, at, "endTime"),
+    );
+    let was = (was_end - was_start) as f64;
+    let length = (end - start).max(1);
+    if was > 0.0 && (start, end) != (was_start, was_end) {
+        let stop = end_of(&events, at);
+        let mut i = at + 1;
+        while i < stop {
+            let Some(e) = element(&events[i]) else {
+                i += 1;
+                continue;
+            };
+            let name = tag(e);
+            // Layers inside, and a precomposition's scene, keep their own.
+            if name == "scene" || LAYER_TAGS.contains(&name.as_str()) {
+                i = end_of(&events, i);
+                continue;
+            }
+            if name == "kf" {
+                if let Some(t) = get(e, "t").and_then(|v| v.trim().parse::<f64>().ok()) {
+                    let ms = was_start as f64 + t * was;
+                    let t = (ms - start as f64) / length as f64;
+                    set_attributes(&mut events, i, &[], &[("t", format!("{t:.6}"))])?;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    let footage = element(&events[at]).is_some_and(|e| {
+        tag(e) == "embedScene" || get(e, "fillVideo").is_some() || get(e, "inTime").is_some()
+    });
+    let mut add = vec![
+        ("startTime", start.to_string()),
+        ("endTime", (start + length).to_string()),
+    ];
+    if footage {
+        let in_time = time_of(&events, at, "inTime") + (start - was_start);
+        add.push(("inTime", in_time.to_string()));
+        add.push(("outTime", (in_time + length).to_string()));
+    }
+    set_attributes(&mut events, at, &[], &add)?;
+    write(&events)
+}
+
+/// Puts layers just above or just below `target` in the stack. Only layers of
+/// one group (or of the scene) can change places.
+pub fn restack_layers(
+    xml: &str,
+    ids: &[u32],
+    target: u32,
+    above: bool,
+) -> Result<String, ImportError> {
+    let mut events = read(xml)?;
+    let found = ranges(&events, ids);
+    let to = find_layer(&events, target).ok_or_else(|| fail("that layer is gone"))?;
+    let home = container(&events, to)?;
+    for &(a, b, _) in &found {
+        if (a..b).contains(&to) {
+            return Err(fail("a layer cannot go above or below itself"));
+        }
+        if container(&events, a)? != home {
+            return Err(fail("layers can only change places inside one group"));
+        }
+    }
+    // Taken out from the back, so the earlier ranges stay where they are.
+    let mut taken: Vec<Events> = found
+        .iter()
+        .rev()
+        .map(|&(a, b, _)| events.drain(a..b).collect())
+        .collect();
+    taken.reverse();
+    let to = find_layer(&events, target).ok_or_else(|| fail("that layer is gone"))?;
+    // The file lists back to front: above on screen is later in the file.
+    let put = if above { end_of(&events, to) } else { to };
+    events.splice(put..put, taken.into_iter().flatten());
+    write(&events)
+}
+
+/// Turns layers, every keyframe with them.
+pub fn turn_layers(xml: &str, ids: &[u32], degrees: f32) -> Result<String, ImportError> {
+    let mut events = read(xml)?;
+    for &id in ids {
+        if let Some(at) = find_layer(&events, id) {
+            change_channel(&mut events, at, "rotation", "0", |[a, b, c]| {
+                [a + degrees, b, c]
+            })?;
+        }
+    }
+    write(&events)
+}
+
+/// Makes layers more or less opaque, every keyframe with them.
+pub fn fade_layers(xml: &str, ids: &[u32], by: f32) -> Result<String, ImportError> {
+    let mut events = read(xml)?;
+    for &id in ids {
+        if let Some(at) = find_layer(&events, id) {
+            change_channel(&mut events, at, "opacity", "1", |[a, b, c]| {
+                [(a + by).clamp(0.0, 1.0), b, c]
+            })?;
+        }
+    }
+    write(&events)
+}
+
 /// The kinds of thing "paste style" can carry across.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Style {
@@ -1164,6 +1314,106 @@ mod tests {
         let xml = paste_style(XML, &clip, &[1], want).unwrap();
         assert_eq!(effects(&parse_scene(&xml).unwrap().layers[1]), ["fx.one"]);
     }
+
+    const TIMED: &str = r##"<scene width="100" height="100" totalTime="4000" fps="30">
+  <shape id="1" label="a" startTime="1000" endTime="3000" fillType="color" s=".rect">
+    <transform><location><kf t="-0.5" v="0,0,0"/><kf t="0.5" v="10,0,0"/><kf t="1" v="20,0,0"/></location></transform>
+    <effect id="fx.one"><property name="p" type="float"><kf t="0" v="1"/><kf t="1" v="3"/></property></effect>
+  </shape>
+  <group id="2" label="g" startTime="0" endTime="4000">
+    <transform><rotation><kf t="0.25" v="90"/></rotation></transform>
+    <shape id="3" startTime="500" endTime="1500" fillType="color" s=".rect">
+      <transform><opacity><kf t="0.5" v="0.25"/></opacity></transform>
+    </shape>
+  </group>
+  <embedScene id="4" startTime="1000" endTime="2000" inTime="100" outTime="1100">
+    <scene width="10" height="10" totalTime="5000"><shape id="9" startTime="0" endTime="500" s=".rect"/></scene>
+  </embedScene>
+</scene>"##;
+
+    /// The scene second each rotation, position and effect key of a layer sits on.
+    fn key_times(layer: &am_core::scene::Layer) -> Vec<i64> {
+        let mut out: Vec<i64> = layer
+            .transform
+            .location
+            .keyframes()
+            .iter()
+            .map(|k| layer.keyframe_ms(k.time).round() as i64)
+            .collect();
+        for k in layer.transform.rotation.keyframes() {
+            out.push(layer.keyframe_ms(k.time).round() as i64);
+        }
+        for effect in &layer.effects {
+            if let Some(am_core::scene::PropValue::Float(a)) = effect.prop("p") {
+                out.extend(
+                    a.keyframes()
+                        .iter()
+                        .map(|k| layer.keyframe_ms(k.time).round() as i64),
+                );
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_trimmed_layer_keeps_every_key_at_its_second() {
+        let before = parse_scene(TIMED).unwrap();
+        let xml = trim_layer(TIMED, 1, 1500, 2500).unwrap();
+        let after = parse_scene(&xml).unwrap();
+        let (was, now) = (&before.layers[0], &after.layers[0]);
+        assert_eq!((now.start_time, now.end_time), (1500, 2500));
+        assert_eq!(key_times(now), key_times(was));
+        assert_eq!(key_times(now), [0, 2000, 3000, 1000, 3000]);
+        // A layer with no footage of its own gets no source offset.
+        assert_eq!(now.in_time, 0);
+
+        // A group's keys are its own; what is in it has its own window.
+        let xml = trim_layer(TIMED, 2, 1000, 3000).unwrap();
+        let group = &parse_scene(&xml).unwrap().layers[1];
+        assert_eq!(key_times(group), [1000]);
+        assert_eq!(group.children, before.layers[1].children);
+
+        // A precomposition cut at the front starts further into its own footage.
+        let xml = trim_layer(TIMED, 4, 1400, 2000).unwrap();
+        let nested = &parse_scene(&xml).unwrap().layers[2];
+        assert_eq!((nested.start_time, nested.in_time), (1400, 500));
+        assert!(xml.contains(r#"outTime="1100""#), "{xml}");
+    }
+
+    #[test]
+    fn moving_a_group_takes_its_layers_along() {
+        let xml = shift_layers(TIMED, &[2, 4], 250).unwrap();
+        let scene = parse_scene(&xml).unwrap();
+        let group = &scene.layers[1];
+        assert_eq!((group.start_time, group.end_time), (250, 4250));
+        assert_eq!(
+            (group.children[0].start_time, group.children[0].end_time),
+            (750, 1750)
+        );
+        // The precomposition moves; its insides run on their own clock.
+        assert_eq!(scene.layers[2].start_time, 1250);
+        assert!(xml.contains(r#"<shape id="9" startTime="0" endTime="500""#));
+        assert_eq!(scene.layers[0].start_time, 1000);
+    }
+
+    #[test]
+    fn layers_change_places_within_their_group() {
+        assert_eq!(ids(&restack_layers(TIMED, &[1], 4, true).unwrap()), [2, 4, 1]);
+        assert_eq!(ids(&restack_layers(TIMED, &[4], 1, false).unwrap()), [4, 1, 2]);
+        assert_eq!(ids(&restack_layers(TIMED, &[1, 4], 2, true).unwrap()), [2, 1, 4]);
+        assert!(restack_layers(TIMED, &[3], 1, true).is_err());
+        assert!(restack_layers(TIMED, &[2], 3, true).is_err());
+    }
+
+    #[test]
+    fn turning_and_fading_change_every_key() {
+        let xml = turn_layers(TIMED, &[2], -15.0).unwrap();
+        let group = &parse_scene(&xml).unwrap().layers[1];
+        assert_eq!(group.transform.rotation.sample(0.25), 75.0);
+        let xml = fade_layers(TIMED, &[3], 0.9).unwrap();
+        let child = &parse_scene(&xml).unwrap().layers[1].children[0];
+        assert_eq!(child.transform.opacity.sample(0.5), 1.0);
+    }
 }
 
 #[cfg(test)]
@@ -1238,4 +1488,5 @@ mod media_tests {
         assert_eq!(one.location.sample(1.0), [30.0, 40.0]);
         assert_eq!(scene.layers[1].transform.z.sample(0.0), 100.0);
     }
+
 }

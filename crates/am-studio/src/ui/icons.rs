@@ -54,6 +54,21 @@ icons! {
     "effects" => r#"<path d="M12 3l2 6 6 3-6 3-2 6-2-6-6-3 6-3z"/>"#,
     "swap" => r#"<path d="M4 8h14M15 4l4 4-4 4M20 16H6M9 12l-4 4 4 4"/>"#,
     "refresh" => r#"<path d="M20 12a8 8 0 11-3-6M17 2v5h-5"/>"#,
+    "check" => r#"<path d="M5 12l5 5 9-10" stroke-width="3"/>"#,
+    "close" => r#"<path d="M6 6l12 12M18 6L6 18"/>"#,
+    "duplicate" => r#"<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 4H6a2 2 0 00-2 2v10M14 11v6M11 14h6"/>"#,
+    "video" => r#"<rect x="3" y="6" width="13" height="12" rx="2"/><path d="M16 10l5-3v10l-5-3z"/>"#,
+    "sound" => r#"<path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/>"#,
+    "text" => r#"<path d="M5 6V4h14v2M12 4v16M9 20h6"/>"#,
+    "shape" => r#"<circle cx="9" cy="9" r="6"/><rect x="10" y="10" width="10" height="10" rx="1"/>"#,
+    "group" => r#"<rect x="3" y="3" width="18" height="18" rx="2" stroke-dasharray="4 3"/><rect x="8" y="8" width="8" height="8" rx="1"/>"#,
+    "null" => r#"<circle cx="12" cy="12" r="7"/><path d="M5 19L19 5"/>"#,
+    "brush" => r#"<path d="M20 4c-6 2-10 7-11 10l3 3c3-1 8-5 8-13zM9 15c-3 0-3 4-6 5 3 1 8 1 8-3"/>"#,
+    "fill" => r#"<path d="M5 12l7-8 7 8-7 8z"/><path d="M5 12h14"/>"#,
+    "blend" => r#"<path d="M12 3s7 7 7 11a7 7 0 01-14 0c0-4 7-11 7-11z"/>"#,
+    "turn" => r#"<path d="M20 12a8 8 0 11-3-6M17 2v5h-5"/>"#,
+    "opacity" => r##"<circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 010 16z" fill="#000"/>"##,
+    "scale" => r#"<path d="M4 20L20 4M13 4h7v7M11 20H4v-7"/>"#,
 }
 
 /// Serves the icons above to `svg()`.
