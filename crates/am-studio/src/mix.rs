@@ -214,6 +214,72 @@ pub(crate) struct State {
     files: std::collections::HashMap<(String, usize), PathBuf>,
     dir: Option<PathBuf>,
     next: u32,
+    /// How loud each video's footage is, by name and size; `None` for a film
+    /// with no sound.
+    peaks: std::collections::HashMap<(String, usize), Option<Arc<Peaks>>>,
+    peaking: std::collections::HashSet<(String, usize)>,
+    #[allow(clippy::type_complexity)]
+    peaked: Arc<Mutex<Vec<((String, usize), Option<Peaks>)>>>,
+}
+
+/// The loudness of a film's sound from start to end, one byte a bar.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Peaks {
+    pub bars: Vec<u8>,
+    pub duration_ms: i64,
+}
+
+impl Peaks {
+    /// The loudest of the bars between `from` and `to` ms of the footage, 0 to 255.
+    pub(crate) fn between(&self, from: i64, to: i64) -> u8 {
+        if self.bars.is_empty() || self.duration_ms <= 0 {
+            return 0;
+        }
+        let at = |ms: i64| {
+            ((ms.clamp(0, self.duration_ms) as f64 / self.duration_ms as f64) * self.bars.len() as f64)
+                as usize
+        };
+        let (a, b) = (at(from).min(self.bars.len() - 1), at(to).min(self.bars.len()));
+        self.bars[a..b.max(a + 1).min(self.bars.len())]
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/// Reads a film's sound at a low rate and keeps the loudest of each stretch.
+fn count_peaks(file: &Path) -> Option<Peaks> {
+    const RATE: i64 = 4000;
+    let out = am_media::quiet("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(file)
+        .args(["-vn", "-map", "0:a:0?", "-ac", "1", "-ar", &RATE.to_string(), "-f", "s16le", "-"])
+        .output()
+        .ok()?;
+    let samples: Vec<i16> = out
+        .stdout
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]))
+        .collect();
+    if samples.len() < RATE as usize / 20 {
+        return None;
+    }
+    // A bar a twentieth of a second, but never more than 3000 of them.
+    let bars = (samples.len() / (RATE as usize / 20)).clamp(1, 3000);
+    let step = samples.len().div_ceil(bars);
+    let bars: Vec<u8> = samples
+        .chunks(step)
+        .map(|chunk| {
+            let loud = chunk.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0) as f32 / 32768.0;
+            // A square root, so quiet speech still shows beside loud music.
+            (loud.sqrt() * 255.0).round().clamp(0.0, 255.0) as u8
+        })
+        .collect();
+    Some(Peaks {
+        bars,
+        duration_ms: samples.len() as i64 * 1000 / RATE,
+    })
 }
 
 impl State {
@@ -287,44 +353,109 @@ impl Player {
                 gain: 1.0,
             });
         }
-        let media = loaded.media.clone();
-        for clip in found {
-            let Some(bytes) = media.bytes(&clip.uri) else {
+        let wanted: Vec<(String, i64, i64, i64, f32)> = found
+            .iter()
+            .map(|c| (c.uri.clone(), c.start_ms, c.end_ms, c.in_ms, c.gain))
+            .collect();
+        for (uri, start_ms, end_ms, in_ms, gain) in wanted {
+            let Some(file) = self.video_file(&uri) else {
                 continue;
-            };
-            let key = (clip.uri.clone(), bytes.len());
-            let file = match self.mix.files.get(&key) {
-                Some(file) => file.clone(),
-                None => {
-                    let ext = crate::slots::file_name(&clip.uri)
-                        .rsplit('.')
-                        .next()
-                        .filter(|e| e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()))
-                        .unwrap_or("mp4");
-                    let file = dir.join(format!("v-{}.{ext}", store::hash(bytes)));
-                    if !file.exists() && std::fs::write(&file, bytes).is_err() {
-                        continue;
-                    }
-                    self.mix.files.insert(key, file.clone());
-                    file
-                }
             };
             sources.push(Source {
                 file,
-                start_ms: clip.start_ms,
-                part: Some((clip.in_ms, clip.end_ms - clip.start_ms)),
-                gain: clip.gain,
+                start_ms,
+                part: Some((in_ms, end_ms - start_ms)),
+                gain,
             });
         }
         sources
     }
 
+    /// A video's bytes as a file ffmpeg can read, written once.
+    fn video_file(&mut self, uri: &str) -> Option<PathBuf> {
+        let dir = self.mix_dir();
+        let loaded = self.loaded.as_ref()?;
+        let bytes = loaded.media.bytes(uri)?;
+        let key = (uri.to_string(), bytes.len());
+        if let Some(file) = self.mix.files.get(&key) {
+            return Some(file.clone());
+        }
+        let ext = crate::slots::file_name(uri)
+            .rsplit('.')
+            .next()
+            .filter(|e| e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+            .unwrap_or("mp4");
+        let file = dir.join(format!("v-{}.{ext}", store::hash(bytes)));
+        if !file.exists() {
+            std::fs::write(&file, bytes).ok()?;
+        }
+        self.mix.files.insert(key, file.clone());
+        Some(file)
+    }
+
+    /// How loud a video is, bar by bar, for the timeline, once it is known.
+    pub(crate) fn peaks_of(&self, uri: &str) -> Option<Arc<Peaks>> {
+        let len = self.loaded.as_ref()?.media.bytes(uri)?.len();
+        self.mix.peaks.get(&(uri.to_string(), len))?.clone()
+    }
+
+    /// Starts a count of the loudness of each video layer's footage that has
+    /// none yet, and takes in the ones that have finished. True when some did.
+    fn tick_peaks(&mut self) -> bool {
+        let done: Vec<_> = self
+            .mix
+            .peaked
+            .lock()
+            .map(|mut got| std::mem::take(&mut *got))
+            .unwrap_or_default();
+        let changed = !done.is_empty();
+        for (key, peaks) in done {
+            self.mix.peaking.remove(&key);
+            self.mix.peaks.insert(key, peaks.map(Arc::new));
+        }
+        let uris: Vec<String> = match &self.loaded {
+            Some(loaded) => loaded
+                .scene
+                .all_layers()
+                .into_iter()
+                .filter(|l| is_video_layer(&loaded.scene, l))
+                .filter_map(|l| match &l.fill {
+                    Fill::Media { uri, .. } => Some(uri.clone()),
+                    _ => None,
+                })
+                .collect(),
+            None => return changed,
+        };
+        for uri in uris {
+            let Some(len) = self.loaded.as_ref().and_then(|l| l.media.bytes(&uri)).map(|b| b.len())
+            else {
+                continue;
+            };
+            let key = (uri.clone(), len);
+            if self.mix.peaks.contains_key(&key) || self.mix.peaking.contains(&key) {
+                continue;
+            }
+            let Some(file) = self.video_file(&uri) else {
+                continue;
+            };
+            self.mix.peaking.insert(key.clone());
+            let slot = self.mix.peaked.clone();
+            std::thread::spawn(move || {
+                let peaks = count_peaks(&file);
+                if let Ok(mut got) = slot.lock() {
+                    got.push((key, peaks));
+                }
+            });
+        }
+        changed
+    }
+
     /// Called often: takes a finished mix into use, and starts the next one a
     /// moment after the layers stop changing. True when something changed.
     pub(crate) fn tick_mix(&mut self) -> bool {
+        let mut changed = self.tick_peaks();
         let (found, wanted) = self.mix_wanted();
         let finished = self.mix.result.lock().ok().and_then(|mut slot| slot.take());
-        let mut changed = false;
         if let Some((sig, outcome)) = finished {
             self.mix.building = None;
             match outcome {
@@ -494,6 +625,41 @@ mod tests {
             "{g}"
         );
         assert!(g.ends_with("[a0][a1]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.97[m]"), "{g}");
+    }
+
+    /// A tone then silence shows as loud then flat, and a film with no sound as none.
+    #[test]
+    fn the_loudness_of_a_film_follows_its_sound() {
+        if !am_media::ffmpeg_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("mota-peaks-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let film = dir.join("tone.mp4");
+        let made = am_media::quiet("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=red:s=64x64:d=2:r=10"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=1,apad=whole_dur=2", "-shortest"])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+            .arg(&film)
+            .status()
+            .is_ok_and(|s| s.success());
+        let mute = dir.join("mute.mp4");
+        let made_mute = am_media::quiet("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=blue:s=64x64:d=2:r=10"])
+            .args(["-an", "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&mute)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !(made && made_mute) {
+            return;
+        }
+        let peaks = count_peaks(&film).expect("it has a sound");
+        assert!((peaks.duration_ms - 2000).abs() < 150, "{}", peaks.duration_ms);
+        assert!(peaks.between(100, 800) > 60, "{}", peaks.between(100, 800));
+        assert!(peaks.between(1300, 1900) < 10, "{}", peaks.between(1300, 1900));
+        assert!(count_peaks(&mute).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The real thing: a tone in a video comes out of the mix, at its place.

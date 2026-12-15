@@ -1099,6 +1099,34 @@ fn append_to_scene(events: &mut Events, element: Events) -> Result<(), ImportErr
     Ok(())
 }
 
+/// Puts a bookmark (a beat marker) at `at` ms, or takes away the one that is
+/// already within `reach` ms of it. True when one was put, false when one went.
+pub fn toggle_bookmark(xml: &str, at: i64, reach: i64) -> Result<(String, bool), ImportError> {
+    let mut events = read(xml)?;
+    let scene = root(&events)?;
+    let near = children(&events, scene, "bookmark")
+        .into_iter()
+        .filter_map(|(a, b)| {
+            let t = element(&events[a]).and_then(|e| get(e, "t"))?.trim().parse::<f64>().ok()?;
+            let gap = (t - at as f64).abs();
+            (gap <= reach as f64).then_some((gap, a, b))
+        })
+        .min_by(|x, y| x.0.total_cmp(&y.0));
+    let added = match near {
+        Some((_, a, b)) => {
+            events.drain(a..b);
+            false
+        }
+        None => {
+            let mut mark = BytesStart::new("bookmark");
+            mark.push_attribute(("t", at.max(0).to_string().as_str()));
+            append_to_scene(&mut events, vec![Event::Empty(mark)])?;
+            true
+        }
+    };
+    write(&events).map(|xml| (xml, added))
+}
+
 /// Sets how long the project runs, in milliseconds.
 pub fn set_total_time(xml: &str, ms: i64) -> Result<String, ImportError> {
     let mut events = read(xml)?;
@@ -1560,6 +1588,20 @@ mod tests {
         // A cut outside the layer, or on its edge, is refused.
         assert!(split_layer(TIMED, 1, 1000).is_err());
         assert!(split_layer(TIMED, 1, 3500).is_err());
+    }
+
+    #[test]
+    fn a_bookmark_is_put_down_and_taken_up_again() {
+        let (xml, added) = toggle_bookmark(TIMED, 1200, 60).unwrap();
+        assert!(added);
+        assert_eq!(parse_scene(&xml).unwrap().bookmarks, vec![1200.0]);
+        // Another a little way off is a second one; the same place removes it.
+        let (xml, added) = toggle_bookmark(&xml, 2000, 60).unwrap();
+        assert!(added);
+        assert_eq!(parse_scene(&xml).unwrap().bookmarks, vec![1200.0, 2000.0]);
+        let (xml, added) = toggle_bookmark(&xml, 1230, 60).unwrap();
+        assert!(!added);
+        assert_eq!(parse_scene(&xml).unwrap().bookmarks, vec![2000.0]);
     }
 
     #[test]

@@ -283,6 +283,35 @@ pub fn render(player: &mut Player, cx: &mut Context<Player>) -> gpui::Div {
             .border_color(if selected { t::pick() } else { fill })
             .cursor(CursorStyle::OpenHand)
             .tooltip(icons::tip_text(label.clone()));
+        // How loud the footage is where this layer shows it.
+        if let Fill::Media { uri, .. } = &layer.fill {
+            if let Some(peaks) = player.peaks_of(uri) {
+                let across = (width * wide).max(1.0);
+                let columns = ((across / 3.0) as usize).clamp(4, 240);
+                let length = (layer.end_time - layer.start_time).max(1);
+                let from = layer.in_time + (0 - layer.start_time).max(0);
+                let mut ink = t::text();
+                ink.a = if layer.muted { 0.12 } else { 0.4 };
+                for c in 0..columns {
+                    let a = from + length * c as i64 / columns as i64;
+                    let b = from + length * (c as i64 + 1) / columns as i64;
+                    let loud = peaks.between(a, b) as f32 / 255.0;
+                    if loud <= 0.02 {
+                        continue;
+                    }
+                    bar = bar.child(
+                        div()
+                            .absolute()
+                            .bottom(px(1.0))
+                            .left(relative(c as f32 / columns as f32))
+                            .w(relative(0.7 / columns as f32))
+                            .h(px((BAR - 6.0) * loud.max(0.06)))
+                            .rounded_sm()
+                            .bg(ink),
+                    );
+                }
+            }
+        }
         if inside {
             bar = bar.child(
                 div()

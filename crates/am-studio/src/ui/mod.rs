@@ -113,6 +113,7 @@ pub fn render(player: &mut Player, window: &mut Window, cx: &mut Context<Player>
                 "d" if held.control && !typing => this.duplicate_selected(),
                 "h" if !held.control && !typing => this.toggle_hidden(),
                 "s" if !held.control && !held.alt && !typing => this.split_selected(),
+                "b" if !held.control && !held.alt && !typing => this.toggle_bookmark(),
                 "m" if !held.control && !held.alt && !typing => this.toggle_mute(),
                 "space" => {
                     this.playing = !this.playing;

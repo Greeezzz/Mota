@@ -356,6 +356,24 @@ impl Player {
         self.commit(false);
     }
 
+    /// A beat marker at the playhead, or the one already there taken away. The
+    /// timeline's drags catch on them.
+    pub(crate) fn toggle_bookmark(&mut self) {
+        let at = self.playhead_ms.round() as i64;
+        // About two frames either side counts as the same place.
+        let reach = self
+            .loaded
+            .as_ref()
+            .map_or(60, |l| (2000.0 / l.scene.fps.max(1.0) as f64).round() as i64);
+        self.commit(false);
+        if let Some(added) = self
+            .restructure(|xml| edit::toggle_bookmark(xml, at, reach))
+        {
+            self.notice = Some(if added { "marker added" } else { "marker removed" }.into());
+            self.commit(false);
+        }
+    }
+
     /// Louder or quieter, by `by` of the recorded level.
     pub(crate) fn volume_selected(&mut self, by: f32) {
         let Some(loaded) = &self.loaded else { return };
