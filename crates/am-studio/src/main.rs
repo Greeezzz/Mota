@@ -208,6 +208,8 @@ struct Player {
     pub(crate) drag: Option<arrange::Drag>,
     /// The lines a move in progress has lined up with.
     pub(crate) guides: Vec<arrange::Guide>,
+    /// The mouse pointer over the preview: it says what a press there does.
+    pub(crate) cursor: gpui::CursorStyle,
     /// Where the preview's picture area was last painted.
     pub(crate) stage: std::rc::Rc<std::cell::RefCell<Option<gpui::Bounds<gpui::Pixels>>>>,
     /// Projects opened so far.
@@ -805,6 +807,7 @@ impl Player {
             },
             drag: None,
             guides: Vec::new(),
+            cursor: gpui::CursorStyle::Arrow,
             stage: Default::default(),
             opened: 0,
             clip: None,
@@ -1473,7 +1476,7 @@ impl Player {
                 _ => dialog.add_filter(
                     "photo or video",
                     &[
-                        "png", "jpg", "jpeg", "webp", "gif", "bmp", "mp4", "mov", "m4v", "webm",
+                        "png", "jpg", "jpeg", "webp", "gif", "bmp", "mp4", "mov", "m4v", "webm", "mkv",
                     ],
                 ),
             };
@@ -1892,6 +1895,7 @@ fn mime_of(path: &std::path::Path) -> Option<&'static str> {
         "mp4" | "m4v" => "video/mp4",
         "mov" => "video/quicktime",
         "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
         "mp3" => "audio/mpeg",
         "m4a" | "aac" => "audio/mp4",
         "wav" => "audio/wav",

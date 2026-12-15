@@ -53,7 +53,7 @@ fn cached_bars(player: &Player) -> Vec<gpui::Div> {
 /// person looking at it.
 pub(super) fn kind_of(layer: &Layer) -> (&'static str, gpui::Hsla) {
     if let Fill::Media { uri, .. } = &layer.fill {
-        let video = [".mp4", ".mov", ".webm", ".m4v"]
+        let video = [".mp4", ".mov", ".webm", ".m4v", ".mkv"]
             .iter()
             .any(|end| uri.to_ascii_lowercase().ends_with(end));
         return (if video { "video" } else { "media" }, t::bar_media());

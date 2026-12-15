@@ -128,7 +128,7 @@ impl Player {
                 .add_filter(
                     "photo, video or sound",
                     &[
-                        "png", "jpg", "jpeg", "webp", "gif", "bmp", "mp4", "mov", "m4v", "webm",
+                        "png", "jpg", "jpeg", "webp", "gif", "bmp", "mp4", "mov", "m4v", "webm", "mkv",
                         "mp3", "m4a", "aac", "wav",
                     ],
                 )
@@ -164,7 +164,7 @@ impl Player {
             let picked = rfd::FileDialog::new()
                 .add_filter(
                     "photo or video",
-                    &["png", "jpg", "jpeg", "webp", "gif", "bmp", "mp4", "mov", "m4v", "webm"],
+                    &["png", "jpg", "jpeg", "webp", "gif", "bmp", "mp4", "mov", "m4v", "webm", "mkv"],
                 )
                 .pick_files();
             if let Ok(mut slot) = job.lock() {

@@ -326,7 +326,7 @@ fn header(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
         l.scene.media.iter().any(|m| {
             m.filename.as_deref().is_some_and(|name| {
                 let name = name.to_ascii_lowercase();
-                name.ends_with(".mp4") || name.ends_with(".mov") || name.ends_with(".webm")
+                name.ends_with(".mp4") || name.ends_with(".mov") || name.ends_with(".webm") || name.ends_with(".mkv")
             })
         })
     }) && !am_media::ffmpeg_available();
@@ -639,6 +639,7 @@ fn canvas(
         .relative()
         .overflow_hidden()
         .bg(t::stage())
+        .cursor(player.cursor)
         .on_mouse_down(
             gpui::MouseButton::Left,
             cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
@@ -648,6 +649,11 @@ fn canvas(
             }),
         )
         .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+            let cursor = this.cursor_at(ev.position);
+            if cursor != this.cursor {
+                this.cursor = cursor;
+                cx.notify();
+            }
             if this.drag.is_none() {
                 return;
             }

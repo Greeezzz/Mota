@@ -57,6 +57,18 @@ pub(crate) struct Drag {
     /// own edges and middle are added when it snaps.
     base: Option<[f32; 4]>,
     others: Vec<[f32; 4]>,
+    /// Where each moved layer's middle is, in project pixels: what a scale or
+    /// a turn of several layers swings about the box's middle.
+    centres: Vec<(u32, [f32; 2])>,
+}
+
+/// What the pointer is over on the selection's box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Over {
+    Turn,
+    Corner(usize),
+    Inside,
+    Nothing,
 }
 
 /// A line the move has lined up with, in project pixels: a vertical one at
@@ -761,6 +773,11 @@ impl Player {
             .collect();
         self.mark = None;
         self.guides.clear();
+        let centres: Vec<(u32, [f32; 2])> = quads
+            .iter()
+            .filter(|(id, _)| ids.contains(id))
+            .map(|(id, q)| (*id, [(q[0][0] + q[2][0]) / 2.0, (q[0][1] + q[2][1]) / 2.0]))
+            .collect();
         self.drag = Some(Drag {
             from: at,
             xml,
@@ -770,6 +787,7 @@ impl Player {
             mode,
             base: extent(&moving),
             others,
+            centres,
         });
     }
 
@@ -791,12 +809,23 @@ impl Player {
         })
     }
 
-    /// The box and handles of the one layer that is selected, in the window.
+    /// The box and handles of the selection, in the window: the layer's own
+    /// box for one layer, the box around all of them for several.
     pub(crate) fn handles(&self) -> Option<Handles> {
         let loaded = self.loaded.as_ref()?;
         let ids = movers(&loaded.scene, &self.selection());
-        let [id] = ids[..] else { return None };
-        let quad = crate::raster::selection_quad(&loaded.scene, id, self.playhead_ms)?;
+        let quads: Vec<[[f32; 2]; 4]> = ids
+            .iter()
+            .filter_map(|&id| crate::raster::selection_quad(&loaded.scene, id, self.playhead_ms))
+            .collect();
+        let quad = match quads[..] {
+            [] => return None,
+            [one] => one,
+            _ => {
+                let [x0, y0, x1, y1] = extent(&quads)?;
+                [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+            }
+        };
         let (origin, s) = self.preview_map()?;
         let corners = quad.map(|p| [origin[0] + p[0] * s, origin[1] + p[1] * s]);
         let top = [
@@ -817,6 +846,74 @@ impl Player {
         })
     }
 
+    /// What the pointer at `at` is on: a handle, the inside of the box or
+    /// nothing of it.
+    fn over(&self, at: [f32; 2]) -> Over {
+        let Some(handles) = self.handles() else {
+            return Over::Nothing;
+        };
+        let near = |p: [f32; 2]| ((p[0] - at[0]).powi(2) + (p[1] - at[1]).powi(2)).sqrt() <= GRAB;
+        if near(handles.turn) {
+            return Over::Turn;
+        }
+        if let Some(i) = handles.corners.iter().position(|&c| near(c)) {
+            return Over::Corner(i);
+        }
+        if crate::raster::quad_holds(&handles.corners, at) {
+            Over::Inside
+        } else {
+            Over::Nothing
+        }
+    }
+
+    /// The pointer that says what a press at `at` would do.
+    pub(crate) fn cursor_at(&self, at: Point<Pixels>) -> gpui::CursorStyle {
+        use gpui::CursorStyle as C;
+        if let Some(drag) = &self.drag {
+            return match drag.mode {
+                Mode::Move => C::ClosedHand,
+                Mode::Turn { .. } => C::Crosshair,
+                Mode::Scale { .. } => self.scale_cursor(at),
+            };
+        }
+        match self.over([f32::from(at.x), f32::from(at.y)]) {
+            Over::Turn => C::Crosshair,
+            Over::Corner(_) => self.scale_cursor(at),
+            Over::Inside => C::OpenHand,
+            Over::Nothing => C::Arrow,
+        }
+    }
+
+    /// The two-headed arrow along the line from the box's middle to the pointer.
+    fn scale_cursor(&self, at: Point<Pixels>) -> gpui::CursorStyle {
+        use gpui::CursorStyle as C;
+        let Some(h) = self.handles() else {
+            return C::Arrow;
+        };
+        let c = h.corners;
+        let middle = [(c[0][0] + c[2][0]) / 2.0, (c[0][1] + c[2][1]) / 2.0];
+        // While a corner is held the line goes to the pointer, else to the
+        // nearest corner.
+        let target = match self.over([f32::from(at.x), f32::from(at.y)]) {
+            Over::Corner(i) => c[i],
+            _ => [f32::from(at.x), f32::from(at.y)],
+        };
+        let mut angle = (target[1] - middle[1]).atan2(target[0] - middle[0]).to_degrees();
+        if angle < 0.0 {
+            angle += 180.0;
+        }
+        if angle >= 180.0 {
+            angle -= 180.0;
+        }
+        // 0 is along the screen's x axis and the angle grows clockwise.
+        match ((angle + 22.5) / 45.0).floor() as i32 % 4 {
+            0 => C::ResizeLeftRight,
+            1 => C::ResizeUpLeftDownRight,
+            2 => C::ResizeUpDown,
+            _ => C::ResizeUpRightDownLeft,
+        }
+    }
+
     /// What a press at `at` takes hold of: a handle of the selection's box, or
     /// else the selection itself.
     fn mode_at(&self, at: Point<Pixels>) -> Mode {
@@ -824,25 +921,22 @@ impl Player {
             return Mode::Move;
         };
         let at = [f32::from(at.x), f32::from(at.y)];
-        let near = |p: [f32; 2]| ((p[0] - at[0]).powi(2) + (p[1] - at[1]).powi(2)).sqrt() <= GRAB;
         let to_project = |p: [f32; 2]| [(p[0] - origin[0]) / s, (p[1] - origin[1]) / s];
         let c = handles.corners;
         let middle = to_project([(c[0][0] + c[2][0]) / 2.0, (c[0][1] + c[2][1]) / 2.0]);
         let here = to_project(at);
         let (dx, dy) = (here[0] - middle[0], here[1] - middle[1]);
-        if near(handles.turn) {
-            return Mode::Turn {
+        match self.over(at) {
+            Over::Turn => Mode::Turn {
                 pivot: middle,
                 start: dy.atan2(dx),
-            };
-        }
-        if c.iter().any(|&corner| near(corner)) {
-            return Mode::Scale {
+            },
+            Over::Corner(_) => Mode::Scale {
                 pivot: middle,
                 start: (dx * dx + dy * dy).sqrt().max(1.0),
-            };
+            },
+            _ => Mode::Move,
         }
-        Mode::Move
     }
 
     /// Project pixels for one pixel of the window over the preview.
@@ -894,10 +988,32 @@ impl Player {
                     (f32::from(to.x) - origin[0]) / s - pivot[0],
                     (f32::from(to.y) - origin[1]) / s - pivot[1],
                 ];
+                let ms = self.playhead_ms;
+                // Several layers swing about the box's middle: each one also
+                // goes to where that puts its own middle.
+                let swing = |xml: Result<String, am_import::ImportError>,
+                             to: &dyn Fn([f32; 2]) -> [f32; 2]| {
+                    let xml = xml?;
+                    if drag.ids.len() < 2 {
+                        return Ok(xml);
+                    }
+                    let moves: Vec<(u32, [f32; 2])> = drag
+                        .centres
+                        .iter()
+                        .filter_map(|&(id, c)| {
+                            let now = to([c[0] - pivot[0], c[1] - pivot[1]]);
+                            let by = [now[0] - (c[0] - pivot[0]), now[1] - (c[1] - pivot[1])];
+                            crate::raster::local_delta(&drag.scene, id, ms, by).map(|d| (id, d))
+                        })
+                        .collect();
+                    edit::offset_layers(&xml, &moves)
+                };
                 if matches!(drag.mode, Mode::Scale { .. }) {
                     let distance = (here[0] * here[0] + here[1] * here[1]).sqrt();
                     let factor = (distance / start).clamp(0.02, 50.0);
-                    edit::scale_layers(&drag.xml, &drag.ids, factor)
+                    swing(edit::scale_layers(&drag.xml, &drag.ids, factor), &|v| {
+                        [v[0] * factor, v[1] * factor]
+                    })
                 } else {
                     let mut degrees = (here[1].atan2(here[0]) - start).to_degrees();
                     // The short way round, so crossing the back of the circle
@@ -908,7 +1024,10 @@ impl Player {
                     while degrees < -180.0 {
                         degrees += 360.0;
                     }
-                    edit::turn_layers(&drag.xml, &drag.ids, degrees)
+                    let (sin, cos) = degrees.to_radians().sin_cos();
+                    swing(edit::turn_layers(&drag.xml, &drag.ids, degrees), &|v| {
+                        [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos]
+                    })
                 }
             }
         };
