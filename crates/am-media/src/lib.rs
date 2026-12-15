@@ -16,6 +16,18 @@ use std::sync::{Arc, Mutex};
 use image::imageops::FilterType;
 
 /// A decoded picture, 8-bit straight (non-premultiplied) RGBA, row-major.
+/// `i / 255.0` for every byte, so reading a texel is a lookup instead of a
+/// division. The values are the very ones the division gives.
+pub const INV255: [f32; 256] = {
+    let mut table = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = i as f32 / 255.0;
+        i += 1;
+    }
+    table
+};
+
 #[derive(Clone)]
 pub struct Image {
     pub width: u32,
@@ -54,11 +66,11 @@ impl Image {
 
         let texel = |x: u32, y: u32| -> [f32; 4] {
             let o = ((y * self.width + x) * 4) as usize;
-            let a = self.rgba[o + 3] as f32 / 255.0;
+            let a = INV255[self.rgba[o + 3] as usize];
             [
-                self.rgba[o] as f32 / 255.0 * a,
-                self.rgba[o + 1] as f32 / 255.0 * a,
-                self.rgba[o + 2] as f32 / 255.0 * a,
+                INV255[self.rgba[o] as usize] * a,
+                INV255[self.rgba[o + 1] as usize] * a,
+                INV255[self.rgba[o + 2] as usize] * a,
                 a,
             ]
         };

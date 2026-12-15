@@ -150,14 +150,7 @@ impl Gpu {
     /// Uploads 8-bit pixels, widening them to the float working format.
     pub fn upload(&self, frame: &Frame) -> Texture {
         let tex = self.texture(frame.width, frame.height);
-        let mut wide = Vec::with_capacity(frame.data.len() * 2);
-        for byte in &frame.data {
-            wide.extend_from_slice(
-                &half::f16::from_f32(*byte as f32 / 255.0)
-                    .to_bits()
-                    .to_le_bytes(),
-            );
-        }
+        let wide = widen(frame);
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &tex.texture,
@@ -225,21 +218,183 @@ impl Gpu {
             .expect("poll");
         let mapped = slice.get_mapped_range().expect("mapped range");
 
-        let row_bytes = tex.width as usize * 4;
-        for y in 0..tex.height as usize {
-            let src_row = y * padded;
-            for x in 0..tex.width as usize {
-                let o = src_row + x * BYTES_PER_PIXEL;
-                for c in 0..4 {
-                    let bits = u16::from_le_bytes([mapped[o + c * 2], mapped[o + c * 2 + 1]]);
-                    let v = half::f16::from_bits(bits).to_f32();
-                    let byte = (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                    frame.data[y * row_bytes + x * 4 + c] = byte;
-                }
-            }
-        }
+        narrow(&mapped, padded, &mut frame);
         drop(mapped);
         buffer.unmap();
         frame
+    }
+}
+
+/// Splits `out` into bands of whole rows and runs `work(first_row, band)` on
+/// each band, one band per core. Every conversion below touches each pixel
+/// once and independently, and a 1080x1920 frame is eight million bytes: on
+/// one core that was the larger part of an effect's time, with the graphics
+/// card idle.
+fn spread(out: &mut [u8], row_bytes: usize, work: impl Fn(usize, &mut [u8]) + Sync) {
+    let rows = out.len().checked_div(row_bytes).unwrap_or(0);
+    if rows == 0 {
+        return;
+    }
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let per = rows.div_ceil(cores.min(rows));
+    if per >= rows {
+        work(0, out);
+        return;
+    }
+    std::thread::scope(|scope| {
+        for (n, band) in out.chunks_mut(per * row_bytes).enumerate() {
+            let work = &work;
+            scope.spawn(move || work(n * per, band));
+        }
+    });
+}
+
+/// The half-float bits of `byte / 255`, for every byte.
+fn widen_table() -> &'static [u16; 256] {
+    static TABLE: std::sync::OnceLock<[u16; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = [0u16; 256];
+        for (byte, bits) in table.iter_mut().enumerate() {
+            *bits = half::f16::from_f32(byte as f32 / 255.0).to_bits();
+        }
+        table
+    })
+}
+
+/// The byte a half-float's bits turn into: clamped to 0..1, scaled, rounded.
+fn narrow_table() -> &'static [u8] {
+    static TABLE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        (0..=u16::MAX)
+            .map(|bits| (half::f16::from_bits(bits).to_f32().clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
+            .collect()
+    })
+}
+
+/// 8-bit pixels as little-endian half floats.
+pub(crate) fn widen(frame: &Frame) -> Vec<u8> {
+    let table = widen_table();
+    let mut wide = vec![0u8; frame.data.len() * 2];
+    let row = (frame.width as usize * 4).max(1);
+    spread(&mut wide, row * 2, |first, band| {
+        for (r, out) in band.chunks_exact_mut(row * 2).enumerate() {
+            let src = &frame.data[(first + r) * row..(first + r + 1) * row];
+            for (byte, pair) in src.iter().zip(out.chunks_exact_mut(2)) {
+                pair.copy_from_slice(&table[*byte as usize].to_le_bytes());
+            }
+        }
+    });
+    wide
+}
+
+/// Half floats, `padded` bytes to a row, back to 8-bit pixels.
+pub(crate) fn narrow(mapped: &[u8], padded: usize, frame: &mut Frame) {
+    let table = narrow_table();
+    let row = (frame.width as usize * 4).max(1);
+    spread(&mut frame.data, row, |first, band| {
+        for (r, out) in band.chunks_exact_mut(row).enumerate() {
+            let at = (first + r) * padded;
+            let src = &mapped[at..at + row * 2];
+            for (pair, byte) in src.chunks_exact(2).zip(out.iter_mut()) {
+                *byte = table[u16::from_le_bytes([pair[0], pair[1]]) as usize];
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod convert_tests {
+    use super::*;
+
+    /// The loops this replaced, kept as the reference.
+    fn widen_slowly(frame: &Frame) -> Vec<u8> {
+        let mut wide = Vec::new();
+        for byte in &frame.data {
+            wide.extend_from_slice(
+                &half::f16::from_f32(*byte as f32 / 255.0)
+                    .to_bits()
+                    .to_le_bytes(),
+            );
+        }
+        wide
+    }
+
+    fn narrow_slowly(mapped: &[u8], padded: usize, frame: &mut Frame) {
+        let row_bytes = frame.width as usize * 4;
+        for y in 0..frame.height as usize {
+            for x in 0..frame.width as usize {
+                let o = y * padded + x * BYTES_PER_PIXEL;
+                for c in 0..4 {
+                    let bits = u16::from_le_bytes([mapped[o + c * 2], mapped[o + c * 2 + 1]]);
+                    let v = half::f16::from_bits(bits).to_f32();
+                    frame.data[y * row_bytes + x * 4 + c] = (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                }
+            }
+        }
+    }
+
+    fn noise(n: usize, seed: u32) -> Vec<u8> {
+        let mut state = seed;
+        (0..n)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 24) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn widening_gives_the_same_bytes_as_the_plain_loop() {
+        for (w, h) in [(1, 1), (7, 5), (64, 33), (180, 320)] {
+            let mut frame = Frame::new(w, h);
+            frame.data = noise((w * h * 4) as usize, w + h);
+            assert_eq!(widen(&frame), widen_slowly(&frame), "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn narrowing_gives_the_same_pixels_as_the_plain_loop_for_any_bits() {
+        for (w, h) in [(1, 1), (7, 5), (64, 33), (180, 320)] {
+            let padded = (w as usize * BYTES_PER_PIXEL).div_ceil(256) * 256;
+            // Every 16-bit pattern turns up, odd ones too (NaN, infinity, negatives).
+            let mapped = noise(padded * h as usize, w * 31 + h);
+            let (mut fast, mut slow) = (Frame::new(w, h), Frame::new(w, h));
+            narrow(&mapped, padded, &mut fast);
+            narrow_slowly(&mapped, padded, &mut slow);
+            assert_eq!(fast.data, slow.data, "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn every_half_float_bit_pattern_narrows_as_before() {
+        let table = narrow_table();
+        for bits in 0..=u16::MAX {
+            let v = half::f16::from_bits(bits).to_f32();
+            assert_eq!(table[bits as usize], (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+        }
+    }
+
+    /// `cargo test --release -p am-render timing -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn timing_of_a_full_frame() {
+        let mut frame = Frame::new(1080, 1920);
+        frame.data = noise(1080 * 1920 * 4, 7);
+        let t = std::time::Instant::now();
+        let wide = widen_slowly(&frame);
+        println!("widen, plain loop: {:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        let fast = widen(&frame);
+        println!("widen, now:        {:?}", t.elapsed());
+        assert_eq!(wide, fast);
+        let mut a = Frame::new(1080, 1920);
+        let t = std::time::Instant::now();
+        narrow_slowly(&wide, 1080 * 8, &mut a);
+        println!("narrow, plain loop: {:?}", t.elapsed());
+        let mut b = Frame::new(1080, 1920);
+        let t = std::time::Instant::now();
+        narrow(&wide, 1080 * 8, &mut b);
+        println!("narrow, now:        {:?}", t.elapsed());
+        assert_eq!(a.data, b.data);
     }
 }

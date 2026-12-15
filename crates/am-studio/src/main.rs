@@ -18,6 +18,7 @@ mod raster;
 mod history;
 mod library;
 mod project;
+mod prof;
 mod store;
 mod preview;
 mod slots;
@@ -128,7 +129,7 @@ fn export_to(source: &std::path::Path, options: &export::Options) -> Result<u32,
     if is_xml {
         eprintln!("note: an XML alone carries no media; layers will show placeholder tints");
     }
-    let result = export::run(&scene, &media, gpu.as_ref(), options, audio.as_ref());
+    let result = export::run(&scene, &media, gpu.as_ref(), options, audio.as_ref(), None);
     if let Some(audio) = &audio {
         let _ = std::fs::remove_file(&audio.path);
     }
@@ -220,6 +221,10 @@ struct Player {
     pub(crate) thumbs: std::collections::HashMap<String, Arc<RenderImage>>,
     /// Window shortcuts need the root to hold focus.
     root_focus: gpui::FocusHandle,
+    /// The export that is running (or just ended), shown as a card.
+    pub(crate) export: Option<Arc<export::Progress>>,
+    /// The frame count the card was last painted for, so it repaints on change.
+    export_seen: u32,
     /// Work finished by a worker thread, picked up by the poll loop.
     job: Arc<Mutex<Option<Result<Work, String>>>>,
     /// The import-from-link sheet, and what has been typed into it.
@@ -801,6 +806,8 @@ impl Player {
             track: Default::default(),
             thumbs: Default::default(),
             root_focus: cx.focus_handle(),
+            export: None,
+            export_seen: 0,
             job: Arc::new(Mutex::new(None)),
             // `MOTA_SHEET=1` opens the import sheet at launch: a way to see it
             // without a pointer, and to prove it paints.
@@ -837,7 +844,8 @@ impl Player {
                     let drawn = this.preview.revision();
                     let fresh = std::mem::replace(&mut this.seen_frames, drawn) != drawn;
                     let saved = this.autosave();
-                    if this.poll_job() || fresh || saved {
+                    let exporting = this.poll_export();
+                    if this.poll_job() || fresh || saved || exporting {
                         cx.notify();
                     }
                 })
@@ -847,6 +855,19 @@ impl Player {
             }
         })
         .detach();
+    }
+
+    /// True when the export card has something new to show.
+    fn poll_export(&mut self) -> bool {
+        let Some(progress) = &self.export else {
+            return false;
+        };
+        if progress.outcome() == Some(export::Outcome::Cancelled) {
+            self.export = None;
+            return true;
+        }
+        let done = progress.done.load(std::sync::atomic::Ordering::Relaxed);
+        std::mem::replace(&mut self.export_seen, done) != done
     }
 
     fn poll_job(&mut self) -> bool {
@@ -915,6 +936,14 @@ impl Player {
     /// The worker gets a copy of the scene and media as they are now, so what
     /// was replaced and retyped is what comes out.
     pub(crate) fn begin_export(&mut self) {
+        if self
+            .export
+            .as_ref()
+            .is_some_and(|p| p.outcome().is_none())
+        {
+            self.notice = Some("an export is already running".into());
+            return;
+        }
         let Some(loaded) = &self.loaded else {
             self.notice = Some("nothing to export".into());
             return;
@@ -935,15 +964,29 @@ impl Player {
         });
         let suggested = format!("{}.mp4", self.file_stem_for(&source));
         let job = self.job.clone();
-        self.notice = Some("choosing where to save...".into());
+        let progress = export::Progress::new();
+        self.export = Some(progress.clone());
+        self.export_seen = 0;
+        // The card in the corner says what is going on.
+        self.notice = None;
         std::thread::spawn(move || {
             // A save dialog on the UI thread freezes the window while Explorer
             // is open, so it runs here with the rest of the work.
-            let Some(out) = rfd::FileDialog::new()
-                .set_file_name(&suggested)
-                .add_filter("video", &["mp4"])
-                .save_file()
-            else {
+            // `MOTA_EXPORT_FILE` names the file up front: a way to run an
+            // export without a pointer, and to prove the progress card paints.
+            let picked = std::env::var_os("MOTA_EXPORT_FILE")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    rfd::FileDialog::new()
+                        .set_file_name(&suggested)
+                        .add_filter("video", &["mp4"])
+                        .save_file()
+                });
+            let Some(out) = picked else {
+                progress.finish(export::Outcome::Cancelled);
+                if let Some(audio) = &audio {
+                    let _ = std::fs::remove_file(&audio.path);
+                }
                 if let Ok(mut slot) = job.lock() {
                     *slot = Some(Err("export cancelled".into()));
                 }
@@ -957,15 +1000,35 @@ impl Player {
                 to_ms: None,
             };
             let gpu = Gpu::new();
-            let result = export::run(&scene, &media, gpu.as_ref(), &options, audio.as_ref());
+            let result = export::run(
+                &scene,
+                &media,
+                gpu.as_ref(),
+                &options,
+                audio.as_ref(),
+                Some(&progress),
+            );
             if let Some(audio) = &audio {
                 let _ = std::fs::remove_file(&audio.path);
             }
-            let outcome = result
-                .map(|frames| Work::Exported(frames, out.clone()))
-                .map_err(|error| format!("export failed: {error}"));
+            let name = out
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+            let outcome = match &result {
+                Ok(_) => export::Outcome::Saved(name),
+                Err(e) if e == "cancelled" => export::Outcome::Cancelled,
+                Err(e) => export::Outcome::Failed(e.clone()),
+            };
+            let job_result = match result {
+                Ok(frames) => Ok(Work::Exported(frames, out.clone())),
+                Err(e) if e == "cancelled" => Err("export cancelled".into()),
+                Err(error) => Err(format!("export failed: {error}")),
+            };
+            progress.finish(outcome);
             if let Ok(mut slot) = job.lock() {
-                *slot = Some(outcome);
+                *slot = Some(job_result);
             }
         });
     }

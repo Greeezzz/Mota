@@ -482,7 +482,10 @@ fn draw_layers(
         } else {
             Vec::new()
         };
-        let mut aside = (!grouped.is_empty()).then(|| Frame::new(ctx.canvas_w, ctx.canvas_h));
+        let mut aside = (!grouped.is_empty()).then(|| {
+            let _timed = crate::prof::span(crate::prof::Part::Buffers);
+            Frame::new(ctx.canvas_w, ctx.canvas_h)
+        });
         let below_group: &mut Frame = canvas;
         let target: &mut Frame = match aside.as_mut() {
             Some(frame) => frame,
@@ -607,18 +610,34 @@ fn draw_layers(
         }
 
         if let (Some(gpu), Some(frame)) = (gpu, aside) {
-            let comp = grouped
-                .iter()
-                .any(am_render::needs_backdrop)
-                .then(|| gpu.upload(canvas));
-            let out = am_render::apply_chain(
-                gpu,
-                gpu.upload(&frame),
-                &grouped,
-                LayerBox::default(),
-                comp.as_ref(),
-            );
-            composite(canvas, &gpu.read(&out), layer.blend, ctx.bg);
+            let comp = {
+                let _timed = crate::prof::span(crate::prof::Part::Upload);
+                grouped
+                    .iter()
+                    .any(am_render::needs_backdrop)
+                    .then(|| gpu.upload(canvas))
+            };
+            let uploaded = {
+                let _timed = crate::prof::span(crate::prof::Part::Upload);
+                gpu.upload(&frame)
+            };
+            let out = {
+                let _timed = crate::prof::span(crate::prof::Part::Passes);
+                crate::prof::count_passes(grouped.len());
+                am_render::apply_chain(
+                    gpu,
+                    uploaded,
+                    &grouped,
+                    LayerBox::default(),
+                    comp.as_ref(),
+                )
+            };
+            let read = {
+                let _timed = crate::prof::span(crate::prof::Part::Readback);
+                gpu.read(&out)
+            };
+            let _timed = crate::prof::span(crate::prof::Part::Stacking);
+            composite(canvas, &read, layer.blend, ctx.bg);
         }
     }
 }
@@ -705,6 +724,7 @@ const TEXT_UNIT: f32 = 3.0;
 /// Cached by everything that changes the result, since re-rasterising every
 /// frame would cost more than the compositing it feeds.
 fn text_picture(text: &TextContent, t: f32, style: TextStyle) -> Option<std::sync::Arc<Image>> {
+    let _timed = crate::prof::span(crate::prof::Part::Text);
     let size = text.size.sample(t) * TEXT_UNIT;
     let source = style.content.as_deref().unwrap_or(&text.content);
     if size.is_nan() || size <= 0.5 || source.trim().is_empty() {
@@ -1506,19 +1526,26 @@ fn draw_one(
         Some(gpu) if !chain.is_empty() => {
             // Effects run on the layer's own pixels before it is stacked: a
             // blur must not smear what is underneath.
-            let mut layer_frame = Frame::new(ctx.canvas_w, ctx.canvas_h);
+            let mut layer_frame = {
+                let _timed = crate::prof::span(crate::prof::Part::Buffers);
+                Frame::new(ctx.canvas_w, ctx.canvas_h)
+            };
             draw(&mut layer_frame);
             let bounds = layer_box(&poly, to_canvas, ctx.canvas_w, ctx.canvas_h);
             // The backdrop is the canvas as it stands, which is exactly what
             // sits below this layer — nothing has been stacked on top yet.
-            let comp = chain
-                .iter()
-                .any(am_render::needs_backdrop)
-                .then(|| gpu.upload(canvas));
+            let comp = {
+                let _timed = crate::prof::span(crate::prof::Part::Upload);
+                chain
+                    .iter()
+                    .any(am_render::needs_backdrop)
+                    .then(|| gpu.upload(canvas))
+            };
             // A turned card brings into view parts of the layer that were off
             // the canvas, so that pass gets a buffer with room around it.
             let turns = matches!(chain.first(), Some(PixelEffect::Flip { .. }));
             let (input, rest) = if turns {
+                let _timed = crate::prof::span(crate::prof::Part::Passes);
                 let (mx, my) = (ctx.canvas_w / 4, ctx.canvas_h / 4);
                 let (w, h) = (ctx.canvas_w + 2 * mx, ctx.canvas_h + 2 * my);
                 let at = [mx as f32, my as f32];
@@ -1532,10 +1559,19 @@ fn draw_one(
                     &chain[1..],
                 )
             } else {
+                let _timed = crate::prof::span(crate::prof::Part::Upload);
                 (gpu.upload(&layer_frame), &chain[..])
             };
-            let effected = am_render::apply_chain(gpu, input, rest, bounds, comp.as_ref());
-            let mut done = gpu.read(&effected);
+            let effected = {
+                let _timed = crate::prof::span(crate::prof::Part::Passes);
+                crate::prof::count_passes(rest.len());
+                am_render::apply_chain(gpu, input, rest, bounds, comp.as_ref())
+            };
+            let mut done = {
+                let _timed = crate::prof::span(crate::prof::Part::Readback);
+                gpu.read(&effected)
+            };
+            let _timed = crate::prof::span(crate::prof::Part::Stacking);
             crate::edges::apply(&mut done, &edges);
             composite(canvas, &done, layer.blend, ctx.bg);
         }
@@ -1543,8 +1579,12 @@ fn draw_one(
         // meet the backdrop through its curve, so it is drawn aside first even
         // when it has no effects.
         _ if layer.blend != am_core::Blend::Normal || !edges.is_empty() => {
-            let mut layer_frame = Frame::new(ctx.canvas_w, ctx.canvas_h);
+            let mut layer_frame = {
+                let _timed = crate::prof::span(crate::prof::Part::Buffers);
+                Frame::new(ctx.canvas_w, ctx.canvas_h)
+            };
             draw(&mut layer_frame);
+            let _timed = crate::prof::span(crate::prof::Part::Stacking);
             crate::edges::apply(&mut layer_frame, &edges);
             composite(canvas, &layer_frame, layer.blend, ctx.bg);
         }
@@ -1621,6 +1661,7 @@ fn draw_image(
     } else {
         [1.0, 1.0]
     };
+    let _timed = crate::prof::span(crate::prof::Part::Photos);
     fill_polygon_with(frame, points, |sx, sy| {
         let local = inverse.apply([sx, sy]);
         let mut at = [(local[0] - x0) / w, (local[1] - y0) / h];
@@ -3781,10 +3822,10 @@ fn blend_row(row: &mut [u8], x: usize, src: &[f32; 4], coverage: f32) {
         (1, src[1] * coverage),
         (2, src[2] * coverage),
     ] {
-        let dst = d[k] as f32 / 255.0;
+        let dst = am_media::INV255[d[k] as usize];
         d[k] = to_u8(s + dst * inv);
     }
-    let dst_a = d[3] as f32 / 255.0;
+    let dst_a = am_media::INV255[d[3] as usize];
     d[3] = to_u8(a + dst_a * inv);
 }
 
@@ -3815,21 +3856,26 @@ fn composite(dst: &mut Frame, src: &Frame, mode: am_core::Blend, bg: [f32; 4]) {
         composite_blended(dst, src, mode, bg);
         return;
     }
-    let n = dst.data.len().min(src.data.len());
-    for i in (0..n).step_by(4) {
-        let a = src.data[i + 3] as f32 / 255.0;
-        if a <= 0.0 {
-            continue;
-        }
-        let inv = 1.0 - a;
-        for k in 0..3 {
-            let s = src.data[i + k] as f32 / 255.0;
-            let d = dst.data[i + k] as f32 / 255.0;
-            dst.data[i + k] = to_u8(s + d * inv);
-        }
-        let d = dst.data[i + 3] as f32 / 255.0;
-        dst.data[i + 3] = to_u8(a + d * inv);
-    }
+    use am_media::INV255;
+    let n = dst.data.len().min(src.data.len()) / 4 * 4;
+    // A whole frame of pixels each time a layer is stacked, and every pixel is
+    // independent: spread over the cores, with the byte-to-float step a lookup.
+    dst.data[..n]
+        .par_chunks_mut(4096)
+        .zip(src.data[..n].par_chunks(4096))
+        .for_each(|(d, s)| {
+            for (d, s) in d.chunks_exact_mut(4).zip(s.chunks_exact(4)) {
+                let a = INV255[s[3] as usize];
+                if a <= 0.0 {
+                    continue;
+                }
+                let inv = 1.0 - a;
+                for k in 0..3 {
+                    d[k] = to_u8(INV255[s[k] as usize] + INV255[d[k] as usize] * inv);
+                }
+                d[3] = to_u8(a + INV255[d[3] as usize] * inv);
+            }
+        });
 }
 
 /// Blend modes need straight colour on both sides, so a blended layer takes the
@@ -3885,18 +3931,21 @@ fn composite_blended(dst: &mut Frame, src: &Frame, mode: am_core::Blend, bg: [f3
 
 /// Back to straight alpha for display and for any encoder downstream.
 fn unpremultiply(frame: &mut Frame) {
-    for px in frame.data.chunks_exact_mut(4) {
-        let a = px[3] as f32 / 255.0;
-        if a <= 0.0 {
-            px[0] = 0;
-            px[1] = 0;
-            px[2] = 0;
-            continue;
+    use am_media::INV255;
+    frame.data.par_chunks_mut(4096).for_each(|chunk| {
+        for px in chunk.chunks_exact_mut(4) {
+            let a = INV255[px[3] as usize];
+            if a <= 0.0 {
+                px[0] = 0;
+                px[1] = 0;
+                px[2] = 0;
+                continue;
+            }
+            for k in 0..3 {
+                px[k] = to_u8(INV255[px[k] as usize] / a);
+            }
         }
-        for k in 0..3 {
-            px[k] = to_u8(px[k] as f32 / 255.0 / a);
-        }
-    }
+    });
 }
 
 fn to_u8(v: f32) -> u8 {

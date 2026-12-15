@@ -8,6 +8,8 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use am_core::scene::Scene;
@@ -27,6 +29,224 @@ pub struct Options {
     pub to_ms: Option<f64>,
 }
 
+/// Frames that are not counted in the time breakdown.
+const WARM_UP: u32 = 4;
+
+/// How an export ended, for the card that shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outcome {
+    /// The file's name.
+    Saved(String),
+    Failed(String),
+    /// Nobody picked a place to save, or the cancel button was pressed.
+    Cancelled,
+}
+
+/// What a running export tells the window: how far it is, and whether it
+/// should stop. The worker thread writes, the window reads a few times a second.
+pub struct Progress {
+    pub done: AtomicU32,
+    pub total: AtomicU32,
+    pub cancel: AtomicBool,
+    /// When the first frame started, for the time that is left.
+    started: Mutex<Option<Instant>>,
+    /// The last few frame counts with their times: the time left goes by
+    /// the recent pace, not the average since the start, which the first
+    /// frames (a card warming up) make look slower than the rest.
+    laps: Mutex<std::collections::VecDeque<(u32, Instant)>>,
+    outcome: Mutex<Option<Outcome>>,
+    /// Which encoder is doing the work, in words: "NVIDIA GPU", "CPU".
+    encoder: Mutex<String>,
+    /// Seconds per part of a frame so far (see `prof`), for the card.
+    pub parts: Mutex<crate::prof::Profile>,
+}
+
+impl Progress {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            done: AtomicU32::new(0),
+            total: AtomicU32::new(0),
+            cancel: AtomicBool::new(false),
+            started: Mutex::new(None),
+            laps: Mutex::new(Default::default()),
+            outcome: Mutex::new(None),
+            encoder: Mutex::new(String::new()),
+            parts: Mutex::new(crate::prof::Profile::default()),
+        })
+    }
+
+    pub fn encoder(&self) -> String {
+        self.encoder.lock().map(|e| e.clone()).unwrap_or_default()
+    }
+
+    pub fn lap(&self, done: u32) {
+        if let Ok(mut laps) = self.laps.lock() {
+            laps.push_back((done, Instant::now()));
+            while laps.len() > 24 {
+                laps.pop_front();
+            }
+        }
+    }
+
+    pub fn finish(&self, outcome: Outcome) {
+        if let Ok(mut slot) = self.outcome.lock() {
+            *slot = Some(outcome);
+        }
+    }
+
+    pub fn outcome(&self) -> Option<Outcome> {
+        self.outcome.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// Seconds left at the recent pace, once there is one to go by.
+    pub fn seconds_left(&self) -> Option<f64> {
+        let done = self.done.load(Ordering::Relaxed);
+        let total = self.total.load(Ordering::Relaxed);
+        if total <= done {
+            return None;
+        }
+        let laps = self.laps.lock().ok()?;
+        let (first_done, first_at) = *laps.front()?;
+        let (last_done, last_at) = *laps.back()?;
+        if last_done < first_done + 3 {
+            return None;
+        }
+        let per_frame = (last_at - first_at).as_secs_f64() / (last_done - first_done) as f64;
+        Some(per_frame * (total - done) as f64)
+    }
+}
+
+/// `3m05s`, or `42s` under a minute.
+pub fn short_clock(seconds: f64) -> String {
+    let s = seconds.max(0.0).round() as u64;
+    if s >= 60 {
+        format!("{}m{:02}s", s / 60, s % 60)
+    } else {
+        format!("{s}s")
+    }
+}
+
+/// The H.264 encoders ffmpeg may offer, fastest first.
+///
+/// A graphics card encodes several times faster than `libx264` and leaves the
+/// processor free to draw the frames, so it goes first when it works. Being
+/// listed is not enough (a build lists `h264_nvenc` on a machine with no Nvidia
+/// card), so each one is tried on a few blank frames before it is trusted.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Encoder {
+    Nvenc,
+    Amf,
+    Qsv,
+    VideoToolbox,
+    X264,
+}
+
+impl Encoder {
+    fn name(self) -> &'static str {
+        match self {
+            Encoder::Nvenc => "h264_nvenc",
+            Encoder::Amf => "h264_amf",
+            Encoder::Qsv => "h264_qsv",
+            Encoder::VideoToolbox => "h264_videotoolbox",
+            Encoder::X264 => "libx264",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Encoder::Nvenc => "NVIDIA GPU",
+            Encoder::Amf => "AMD GPU",
+            Encoder::Qsv => "Intel GPU",
+            Encoder::VideoToolbox => "Apple GPU",
+            Encoder::X264 => "CPU",
+        }
+    }
+
+    fn hardware(self) -> bool {
+        self != Encoder::X264
+    }
+
+    /// Codec, quality and pixel format. Each aims at the same look as
+    /// `crf 18`: visually lossless for flat colour work.
+    fn args(self) -> &'static [&'static str] {
+        match self {
+            Encoder::Nvenc => &[
+                "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19", "-b:v", "0",
+                "-pix_fmt", "yuv420p",
+            ],
+            Encoder::Amf => &[
+                "-c:v", "h264_amf", "-quality", "quality", "-rc", "cqp", "-qp_i", "19", "-qp_p",
+                "20", "-qp_b", "22", "-pix_fmt", "yuv420p",
+            ],
+            Encoder::Qsv => &[
+                "-c:v", "h264_qsv", "-preset", "medium", "-global_quality", "20", "-pix_fmt",
+                "nv12",
+            ],
+            Encoder::VideoToolbox => &[
+                "-c:v", "h264_videotoolbox", "-b:v", "16M", "-pix_fmt", "yuv420p",
+            ],
+            // `yuv420p` is the one colour space every player accepts.
+            Encoder::X264 => &[
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+            ],
+        }
+    }
+
+    /// Whether ffmpeg can really encode with it on this machine.
+    fn works(self) -> bool {
+        let listed = am_media::quiet("ffmpeg")
+            .args(["-hide_banner", "-encoders"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains(self.name()))
+            .unwrap_or(false);
+        if !listed {
+            return false;
+        }
+        am_media::quiet("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error"])
+            .args(["-f", "lavfi", "-i", "color=c=black:s=256x256:r=30:d=0.2"])
+            .args(self.args())
+            .args(["-f", "null", "-"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+}
+
+/// The encoders to try, in order: the first graphics card that answers, then
+/// the processor. `MOTA_ENCODER=cpu` skips the cards, for a driver that
+/// misbehaves; `MOTA_ENCODER=nvenc` (or `amf`, `qsv`) asks for one by name.
+fn encoders() -> &'static [Encoder] {
+    static CHOICE: OnceLock<Vec<Encoder>> = OnceLock::new();
+    CHOICE.get_or_init(|| {
+        let asked = std::env::var("MOTA_ENCODER").unwrap_or_default().to_lowercase();
+        let hardware = [
+            Encoder::Nvenc,
+            Encoder::Amf,
+            Encoder::Qsv,
+            Encoder::VideoToolbox,
+        ];
+        let first = match asked.as_str() {
+            "cpu" | "x264" | "software" => None,
+            "" | "auto" => hardware.into_iter().find(|e| e.works()),
+            name => hardware
+                .into_iter()
+                .find(|e| e.name().contains(name) && e.works()),
+        };
+        first
+            .into_iter()
+            .chain(std::iter::once(Encoder::X264))
+            .collect()
+    })
+}
+
 /// The preset's own soundtrack, unpacked to a file because ffmpeg wants a path.
 pub struct Audio {
     pub path: PathBuf,
@@ -36,12 +256,37 @@ pub struct Audio {
 }
 
 /// Renders `scene` into `opts.out`, returning how many frames were written.
+///
+/// A graphics-card encoder that stops partway (a driver that cannot take this
+/// size, say) is not the end: the same export starts again on the processor.
 pub fn run(
     scene: &Scene,
     media: &MediaStore,
     gpu: Option<&Gpu>,
     opts: &Options,
     audio: Option<&Audio>,
+    progress: Option<&Progress>,
+) -> Result<u32, String> {
+    let list = encoders();
+    for (n, encoder) in list.iter().enumerate() {
+        match run_with(*encoder, scene, media, gpu, opts, audio, progress) {
+            Err(why) if why != "cancelled" && encoder.hardware() && n + 1 < list.len() => {
+                eprintln!("{} failed ({why}); trying {}", encoder.name(), list[n + 1].name());
+            }
+            other => return other,
+        }
+    }
+    Err("no encoder".into())
+}
+
+fn run_with(
+    encoder: Encoder,
+    scene: &Scene,
+    media: &MediaStore,
+    gpu: Option<&Gpu>,
+    opts: &Options,
+    audio: Option<&Audio>,
+    progress: Option<&Progress>,
 ) -> Result<u32, String> {
     let fps = opts.fps.unwrap_or(scene.fps as f64).max(1.0);
     let (w, h) = export_size(scene, opts.long_side);
@@ -73,11 +318,7 @@ pub fn run(
         // soundtrack from being dropped when two files are muxed.
         cmd.args(audio_input(audio));
     }
-    cmd
-        // `yuv420p` is the one colour space every player accepts; `crf 18` is
-        // visually lossless for this kind of flat colour work.
-        .args(["-c:v", "libx264", "-preset", "medium", "-crf", "18"])
-        .args(["-pix_fmt", "yuv420p"]);
+    cmd.args(encoder.args());
     if audio.is_some() {
         // Input 0 is the raw frames, input 1 the soundtrack; without the maps
         // ffmpeg picks one stream per file and drops the audio.
@@ -96,25 +337,93 @@ pub fn run(
     let mut stdin = child.stdin.take().ok_or("ffmpeg gave no stdin")?;
     let started = Instant::now();
     let mut written = 0u32;
+    if let Some(progress) = progress {
+        progress.total.store(count, Ordering::Relaxed);
+        progress.done.store(0, Ordering::Relaxed);
+        if let Ok(mut slot) = progress.started.lock() {
+            *slot = Some(started);
+        }
+        if let Ok(mut slot) = progress.encoder.lock() {
+            *slot = encoder.label().to_string();
+        }
+    }
 
+    // The pipe takes a frame only as fast as ffmpeg eats one, so a thread
+    // does the writing and the next frames are drawn meanwhile.
+    let (to_pipe, frames) = std::sync::mpsc::sync_channel::<Vec<u8>>(3);
+    let writer = std::thread::spawn(move || -> Result<(), String> {
+        for data in frames {
+            stdin.write_all(&data).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    });
+
+    crate::prof::counting(true);
+    let mut drawing = std::time::Duration::ZERO;
+    let mut waiting = std::time::Duration::ZERO;
+    let mut stopped = false;
     for i in 0..count {
+        if progress.is_some_and(|p| p.cancelled()) {
+            stopped = true;
+            break;
+        }
         let ms = from + (i as f64) * 1000.0 / fps;
+        let drew = Instant::now();
         let frame: Frame = raster::render_sized(scene, ms, gpu, Some(media), w, h);
-        stdin
-            .write_all(&frame.data)
-            .map_err(|e| format!("writing frame {i}: {e}"))?;
+        drawing += drew.elapsed();
+        let sent = Instant::now();
+        if to_pipe.send(frame.data).is_err() {
+            break; // the writer gave up: its error is read below
+        }
+        waiting += sent.elapsed();
         written += 1;
+        if let Some(progress) = progress {
+            progress.done.store(written, Ordering::Relaxed);
+            // The first frames pay for the card warming up; judge the rest.
+            if written == WARM_UP {
+                crate::prof::clear();
+            }
+            if let Ok(mut parts) = progress.parts.lock() {
+                *parts = crate::prof::profile();
+            }
+            progress.lap(written);
+        }
 
         if i % 10 == 0 || i + 1 == count {
             report(i + 1, count, started);
         }
     }
 
-    drop(stdin);
+    drop(to_pipe);
+    let shares = crate::prof::profile();
+    crate::prof::counting(false);
+    let wrote = writer.join().map_err(|_| "the writer thread stopped".to_string())?;
+    if stopped {
+        let _ = child.kill();
+        let _ = child.wait();
+        // A half-written mp4 will not play: better no file than that one.
+        let _ = std::fs::remove_file(&opts.out);
+        return Err("cancelled".into());
+    }
     let status = child.wait().map_err(|e| format!("ffmpeg: {e}"))?;
     if !status.success() {
-        return Err(format!("ffmpeg exited with {status}"));
+        return Err(format!("ffmpeg ({}) exited with {status}", encoder.name()));
     }
+    wrote.map_err(|e| format!("writing frames: {e}"))?;
+    if written < count {
+        return Err(format!("only {written} of {count} frames were written"));
+    }
+    eprintln!(
+        "encoder {}: drawing {:.1}s, waiting for the encoder {:.1}s",
+        encoder.name(),
+        drawing.as_secs_f64(),
+        waiting.as_secs_f64()
+    );
+    eprintln!(
+        "{}  ({:.1} effect passes a frame)",
+        crate::prof::describe(&shares),
+        shares.passes as f64 / written.saturating_sub(WARM_UP).max(1) as f64
+    );
     Ok(written)
 }
 
@@ -216,7 +525,7 @@ mod tests {
             from_ms: None,
             to_ms: None,
         };
-        let frames = run(&scene, &store, gpu.as_ref(), &opts, None).expect("exports");
+        let frames = run(&scene, &store, gpu.as_ref(), &opts, None, None).expect("exports");
         assert_eq!(frames, 25, "500 ms at 50 fps is 25 frames");
         let size = std::fs::metadata(&out).expect("file exists").len();
         assert!(size > 1000, "a real mp4, got {size} bytes");
@@ -253,7 +562,7 @@ mod tests {
             path: tone.clone(),
             delay_ms: 0,
         };
-        run(&scene, &store, gpu.as_ref(), &opts, Some(&audio)).expect("exports");
+        run(&scene, &store, gpu.as_ref(), &opts, Some(&audio), None).expect("exports");
 
         let probe = am_media::quiet("ffprobe")
             .args(["-v", "error", "-select_streams", "a"])
