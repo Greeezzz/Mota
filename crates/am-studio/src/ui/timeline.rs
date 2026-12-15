@@ -23,8 +23,8 @@ const LABELS: f32 = 112.0;
 pub(crate) const ROW: f32 = 34.0;
 const BAR: f32 = 28.0;
 const RULER: f32 = 28.0;
-/// A bar narrower than this carries its name beside it.
-const NAMED: f32 = 96.0;
+/// A bar narrower than this has no room for its name: hovering it says it.
+const NAMED: f32 = 44.0;
 
 /// A thin line under the ruler over the stretches the preview has ready.
 fn cached_bars(player: &Player) -> Vec<gpui::Div> {
@@ -173,6 +173,10 @@ pub fn render(player: &mut Player, cx: &mut Context<Player>) -> gpui::Div {
         let selected = player.is_selected(layer.id);
         let id = layer.id;
         let (icon, tone) = kind_of(layer);
+        let picture = match &layer.fill {
+            Fill::Media { uri, .. } => player.thumbs.get(uri).cloned(),
+            _ => None,
+        };
         let ink = if selected { t::on_pick() } else { t::muted() };
         let land = landing.filter(|(over, _)| *over == id).map(|(_, a)| a);
 
@@ -222,7 +226,18 @@ pub fn render(player: &mut Player, cx: &mut Context<Player>) -> gpui::Div {
                     ink,
                 )),
             )
-            .child(icons::glyph(icon, ink));
+            .child(match picture {
+                // What the layer shows, as Alight Motion does, in place of the
+                // word-for-a-picture for its kind.
+                Some(thumb) => div()
+                    .size(px(22.0))
+                    .flex_shrink_0()
+                    .rounded_sm()
+                    .overflow_hidden()
+                    .child(gpui::img(thumb).size_full())
+                    .into_any_element(),
+                None => icons::glyph(icon, ink).into_any_element(),
+            });
         if font_missing(missing, layer)
             || layer.effects.iter().any(|e| !crate::support::handled(&e.id))
         {
@@ -266,14 +281,16 @@ pub fn render(player: &mut Player, cx: &mut Context<Player>) -> gpui::Div {
             .bg(fill)
             .border_2()
             .border_color(if selected { t::pick() } else { fill })
-            .cursor(CursorStyle::OpenHand);
+            .cursor(CursorStyle::OpenHand)
+            .tooltip(icons::tip_text(label.clone()));
         if inside {
             bar = bar.child(
                 div()
-                    .px_3()
+                    .px_2()
                     .min_w_0()
                     .overflow_hidden()
                     .whitespace_nowrap()
+                    .text_ellipsis()
                     .text_xs()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(if layer.hidden { t::muted() } else { t::text() })
@@ -320,21 +337,6 @@ pub fn render(player: &mut Player, cx: &mut Context<Player>) -> gpui::Div {
             );
         }
         lane = lane.child(holds(bar, Grip::Bar, id, cx));
-        if !inside {
-            // Beside the bar: after it, or before it near the right edge.
-            let tag = div()
-                .absolute()
-                .top(px(9.0))
-                .whitespace_nowrap()
-                .text_xs()
-                .text_color(t::faint())
-                .child(super::shorten(&label, 22));
-            lane = lane.child(if start + width < 0.82 {
-                tag.left(relative(start + width)).ml_2()
-            } else {
-                tag.right(relative(1.0 - start)).mr_2()
-            });
-        }
         // One square per keyframe inside the layer's own stretch. A piece of a
         // longer animation keeps the whole of it, out to both sides: those keys
         // are in the file and still shape what plays, they just have no place

@@ -100,7 +100,7 @@ pub fn glyph(name: &'static str, colour: impl Into<Hsla>) -> Svg {
         .text_color(colour.into())
 }
 
-struct Tip(&'static str);
+struct Tip(gpui::SharedString);
 
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -115,12 +115,22 @@ impl Render for Tip {
                 .bg(t::elevated())
                 .text_xs()
                 .text_color(t::text())
-                .child(self.0),
+                .child(self.0.clone()),
         )
     }
 }
 
 /// For `.tooltip()`: the name of an icon, on hover.
 pub fn tip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView {
-    move |_, cx| cx.new(|_| Tip(text)).into()
+    move |_, cx| cx.new(|_| Tip(text.into())).into()
+}
+
+/// The same, for words that are not known until the screen is drawn: a layer's
+/// name.
+pub fn tip_text(text: String) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    let text: gpui::SharedString = text.into();
+    move |_, cx| {
+        let text = text.clone();
+        cx.new(|_| Tip(text)).into()
+    }
 }
