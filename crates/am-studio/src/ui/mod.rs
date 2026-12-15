@@ -856,15 +856,21 @@ fn export_card(player: &Player, cx: &mut Context<Player>) -> gpui::Stateful<gpui
             .hover(|st| st.bg(t::border()))
             .child(icons::glyph("close", t::muted()))
             .tooltip(icons::tip(if finished { "Close" } else { "Stop exporting" }))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if progress.outcome().is_some() {
-                    this.export = None;
-                } else {
-                    progress.cancel.store(true, Ordering::Relaxed);
-                    this.notice = Some("stopping the export...".into());
-                }
-                cx.notify();
-            }))
+            // On the press, not on the click: while the preview plays the
+            // window redraws every frame and a click would never complete.
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if progress.outcome().is_some() {
+                        this.export = None;
+                    } else {
+                        progress.cancel.store(true, Ordering::Relaxed);
+                        this.notice = Some("stopping the export...".into());
+                    }
+                    cx.notify();
+                }),
+            )
     };
 
     div()

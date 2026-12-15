@@ -359,40 +359,92 @@ fn run_with(
     });
 
     crate::prof::counting(true);
-    let mut drawing = std::time::Duration::ZERO;
+    let drawing_nanos = std::sync::atomic::AtomicU64::new(0);
     let mut waiting = std::time::Duration::ZERO;
     let mut stopped = false;
-    for i in 0..count {
-        if progress.is_some_and(|p| p.cancelled()) {
-            stopped = true;
-            break;
+    let workers = frame_workers(media);
+    // Frames are drawn by several threads at once, each waiting on the
+    // graphics card at different moments, and put back in order here. How far
+    // ahead of the one being written they may get is bounded: a frame is
+    // several megabytes.
+    let next = std::sync::atomic::AtomicU32::new(0);
+    let emitted = std::sync::atomic::AtomicU32::new(0);
+    let halt = std::sync::atomic::AtomicBool::new(false);
+    let ahead = workers * 2;
+    std::thread::scope(|scope| {
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<(u32, Vec<u8>)>();
+        for _ in 0..workers {
+            let done_tx = done_tx.clone();
+            let (next, emitted, halt, drawing_nanos) = (&next, &emitted, &halt, &drawing_nanos);
+            scope.spawn(move || {
+                crate::prof::join();
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= count || halt.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    crate::prof::pause();
+                    while i >= emitted.load(Ordering::Relaxed) + ahead {
+                        if halt.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    crate::prof::resume();
+                    let ms = from + (i as f64) * 1000.0 / fps;
+                    let drew = Instant::now();
+                    let frame: Frame = raster::render_sized(scene, ms, gpu, Some(media), w, h);
+                    drawing_nanos.fetch_add(drew.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    if done_tx.send((i, frame.data)).is_err() {
+                        break;
+                    }
+                }
+                crate::prof::counting(false);
+            });
         }
-        let ms = from + (i as f64) * 1000.0 / fps;
-        let drew = Instant::now();
-        let frame: Frame = raster::render_sized(scene, ms, gpu, Some(media), w, h);
-        drawing += drew.elapsed();
-        let sent = Instant::now();
-        if to_pipe.send(frame.data).is_err() {
-            break; // the writer gave up: its error is read below
-        }
-        waiting += sent.elapsed();
-        written += 1;
-        if let Some(progress) = progress {
-            progress.done.store(written, Ordering::Relaxed);
-            // The first frames pay for the card warming up; judge the rest.
-            if written == WARM_UP {
-                crate::prof::clear();
-            }
-            if let Ok(mut parts) = progress.parts.lock() {
-                *parts = crate::prof::profile();
-            }
-            progress.lap(written);
-        }
+        drop(done_tx);
 
-        if i % 10 == 0 || i + 1 == count {
-            report(i + 1, count, started);
+        let mut pending: std::collections::BTreeMap<u32, Vec<u8>> = Default::default();
+        while written < count {
+            if let Some(data) = pending.remove(&written) {
+                let sent = Instant::now();
+                if to_pipe.send(data).is_err() {
+                    break; // the writer gave up: its error is read below
+                }
+                waiting += sent.elapsed();
+                written += 1;
+                emitted.store(written, Ordering::Relaxed);
+                if let Some(progress) = progress {
+                    progress.done.store(written, Ordering::Relaxed);
+                    // The first frames pay for the card warming up; judge the rest.
+                    if written == WARM_UP {
+                        crate::prof::clear();
+                    }
+                    if let Ok(mut parts) = progress.parts.lock() {
+                        *parts = crate::prof::profile();
+                    }
+                    progress.lap(written);
+                }
+                if written % 10 == 1 || written == count {
+                    report(written, count, started);
+                }
+                continue;
+            }
+            if progress.is_some_and(|p| p.cancelled()) {
+                stopped = true;
+                break;
+            }
+            match done_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok((i, data)) => {
+                    pending.insert(i, data);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
         }
-    }
+        halt.store(true, Ordering::Relaxed);
+    });
+    let drawing = std::time::Duration::from_nanos(drawing_nanos.load(Ordering::Relaxed));
 
     drop(to_pipe);
     let shares = crate::prof::profile();
@@ -425,6 +477,24 @@ fn run_with(
         shares.passes as f64 / written.saturating_sub(WARM_UP).max(1) as f64
     );
     Ok(written)
+}
+
+/// How many frames are drawn at once: a graphics card is waited on a good part
+/// of every frame, and another frame's drawing fits in that wait. Video is read
+/// forward by decoders that are costly to restart, so it stays one at a time.
+/// `MOTA_FRAME_THREADS` overrides.
+fn frame_workers(media: &MediaStore) -> u32 {
+    if let Some(n) = std::env::var("MOTA_FRAME_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+    {
+        return n.clamp(1, 8);
+    }
+    if media.has_video() {
+        return 1;
+    }
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+    (cores / 2).clamp(1, 4)
 }
 
 /// The arguments that put a soundtrack in front of the video input.

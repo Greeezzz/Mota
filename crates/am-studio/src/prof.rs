@@ -66,6 +66,31 @@ pub fn counting(on: bool) {
     }
 }
 
+/// Counts on this thread too, for a worker that draws frames alongside the
+/// one that started counting; the totals are shared and are not cleared.
+pub fn join() {
+    ON.with(|c| c.set(true));
+    STATE.with(|s| *s.borrow_mut() = (Vec::new(), Some(Instant::now())));
+}
+
+/// Stops the clock on this thread while it waits for work: waiting is nobody's
+/// cost.
+pub fn pause() {
+    if ON.with(|c| c.get()) {
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            charge(&mut s, Instant::now());
+            s.1 = None;
+        });
+    }
+}
+
+pub fn resume() {
+    if ON.with(|c| c.get()) {
+        STATE.with(|s| s.borrow_mut().1 = Some(Instant::now()));
+    }
+}
+
 /// Forgets what was counted: the first frames pay for the graphics card's
 /// warm-up, and would say nothing about the frames that follow.
 pub fn clear() {

@@ -277,6 +277,13 @@ impl MediaStore {
         }
     }
 
+    /// Whether any media is a video. Video is read forward by decoders that
+    /// are cheap to follow and costly to restart, so it wants its frames asked
+    /// for in order.
+    pub fn has_video(&self) -> bool {
+        self.kinds.values().any(|k| *k == Kind::Video)
+    }
+
     /// Decodes a still picture. Returns `None` for video, for a hash that is not
     /// in the package, and for bytes that no decoder accepted — the last one
     /// also caches the failure, so a broken file costs one attempt, not one per
