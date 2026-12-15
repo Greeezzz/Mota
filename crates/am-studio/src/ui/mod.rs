@@ -4,6 +4,7 @@
 //! free function so it stays readable. All of them read the same `Player`, and
 //! the only state they write is the playhead and the selection.
 
+pub mod icons;
 mod library;
 mod projects;
 mod style_sheet;
@@ -228,7 +229,7 @@ fn header(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
         )
         .child(div().w(px(1.0)).h(px(16.0)).bg(t::border()))
         .child(
-            button("to-projects", "‹ Projects").on_click(cx.listener(|this, _, _, cx| {
+            icon_button("to-projects", "back", "Back to projects").on_click(cx.listener(|this, _, _, cx| {
                 this.close_project();
                 cx.notify();
             })),
@@ -316,19 +317,7 @@ fn header(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
                         .child(meta),
                 )
                 .child(
-                    div()
-                        .id("import-open")
-                        .h(px(28.0))
-                        .px_3()
-                        .flex()
-                        .items_center()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(t::border())
-                        .text_color(t::text())
-                        .text_xs()
-                        .hover(|st| st.bg(t::elevated()))
-                        .child("Import")
+                    icon_button("import-open", "import", "Import from a link or file")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.url_open = true;
                             this.url_error = None;
@@ -337,7 +326,7 @@ fn header(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
                 )
                 .child(history_button(
                     "undo",
-                    "Undo",
+                    "Undo  (Ctrl+Z)",
                     player.history.as_ref().is_some_and(|h| h.can_undo()),
                     Player::undo,
                     cx,
@@ -350,19 +339,7 @@ fn header(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
                     cx,
                 ))
                 .child(
-                    div()
-                        .id("save")
-                        .h(px(28.0))
-                        .px_3()
-                        .flex()
-                        .items_center()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(t::border())
-                        .text_color(t::text())
-                        .text_xs()
-                        .hover(|st| st.bg(t::elevated()))
-                        .child("Save")
+                    icon_button("save", "save", "Save")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.begin_save();
                             cx.notify();
@@ -381,7 +358,8 @@ fn header(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
                         .text_xs()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .hover(|st| st.bg(t::accent()))
-                        .child("Export")
+                        .child(icons::glyph("export", t::on_accent()))
+                        .tooltip(icons::tip("Export video"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.begin_export();
                             cx.notify();
@@ -391,6 +369,27 @@ fn header(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
 }
 
 // ---------------------------------------------------------------- shared bits
+
+/// A bordered button that is only a picture; hovering names it.
+fn icon_button(
+    id: &'static str,
+    mark: &'static str,
+    name: &'static str,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .h(px(28.0))
+        .w(px(32.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_sm()
+        .border_1()
+        .border_color(t::border())
+        .hover(|st| st.bg(t::elevated()))
+        .child(icons::glyph(mark, t::text()))
+        .tooltip(icons::tip(name))
+}
 
 /// A plain bordered button.
 fn button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
@@ -619,9 +618,9 @@ fn left_panel(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
         .border_b_1()
         .border_color(t::border())
         .text_xs();
-    for (name, label, count, media) in [
-        ("tab-layers", "LAYERS", layers, false),
-        ("tab-media", "MEDIA", slots, true),
+    for (name, mark, said, count, media) in [
+        ("tab-layers", "layers", "Layers", layers, false),
+        ("tab-media", "media", "Media and text to swap", slots, true),
     ] {
         let on = player.media_tab == media;
         let mut tab = div()
@@ -635,8 +634,9 @@ fn left_panel(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(if on { t::text() } else { t::faint() })
             .hover(|st| st.bg(t::elevated()))
-            .child(label)
+            .child(icons::glyph(mark, if on { t::text() } else { t::faint() }))
             .child(div().text_color(t::faint()).child(format!("{count}")))
+            .tooltip(icons::tip(said))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.media_tab = media;
                 cx.notify();
@@ -751,10 +751,12 @@ fn media_panel(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
                         .rounded_sm()
                         .border_1()
                         .border_color(t::accent())
-                        .text_size(px(10.0))
-                        .text_color(t::accent())
                         .hover(|st| st.bg(t::row_selected()))
-                        .child(if slot.filled { "REPLACE" } else { "ADD" })
+                        .child(icons::glyph(
+                            if slot.filled { "swap" } else { "plus" },
+                            t::accent(),
+                        ))
+                        .tooltip(icons::tip(if slot.filled { "Replace" } else { "Add" }))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.begin_replace(uri.clone(), kind);
@@ -812,7 +814,7 @@ fn kind_mark(layer: &Layer) -> &'static str {
 /// Undo or redo, dimmed when there is nowhere to go.
 fn history_button(
     id: &'static str,
-    label: &'static str,
+    name: &'static str,
     live: bool,
     act: fn(&mut Player),
     cx: &mut Context<Player>,
@@ -820,14 +822,14 @@ fn history_button(
     div()
         .id(id)
         .h(px(28.0))
-        .px_2()
+        .w(px(32.0))
         .flex()
         .items_center()
+        .justify_center()
         .rounded_sm()
-        .text_xs()
-        .text_color(if live { t::text() } else { t::faint() })
         .hover(|st| st.bg(t::elevated()))
-        .child(label)
+        .child(icons::glyph(id, if live { t::text() } else { t::faint() }))
+        .tooltip(icons::tip(name))
         .on_click(cx.listener(move |this, _, _, cx| {
             act(this);
             cx.notify();
@@ -914,7 +916,11 @@ fn canvas(
 }
 
 /// One square transport button.
-fn transport_button(id: &'static str, mark: &'static str) -> gpui::Stateful<gpui::Div> {
+fn transport_button(
+    id: &'static str,
+    mark: &'static str,
+    name: &'static str,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .h(px(28.0))
@@ -923,10 +929,9 @@ fn transport_button(id: &'static str, mark: &'static str) -> gpui::Stateful<gpui
         .items_center()
         .justify_center()
         .rounded_sm()
-        .text_xs()
-        .text_color(t::muted())
         .hover(|st| st.bg(t::elevated()))
-        .child(mark)
+        .child(icons::glyph(mark, t::text()))
+        .tooltip(icons::tip(name))
 }
 
 fn transport(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
@@ -966,14 +971,14 @@ fn transport(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
                 .flex()
                 .items_center()
                 .gap_1()
-                .child(transport_button("to-start", "|\u{25c0}").on_click(cx.listener(
+                .child(transport_button("to-start", "start", "Go to start").on_click(cx.listener(
                     |this, _, _, cx| {
                         this.playing = false;
                         this.playhead_ms = 0.0;
                         cx.notify();
                     },
                 )))
-                .child(transport_button("back", "\u{2039}").on_click(cx.listener(
+                .child(transport_button("back", "previous", "Back one frame").on_click(cx.listener(
                     |this, _, _, cx| {
                         this.playing = false;
                         this.step_frames(-1.0);
@@ -981,26 +986,29 @@ fn transport(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
                     },
                 )))
                 .child(
-                    transport_button("play", if player.playing { "\u{275a}\u{275a}" } else { "\u{25b6}" })
+                    transport_button(
+                        "play",
+                        if player.playing { "pause" } else { "play" },
+                        "Play or pause  (Space)",
+                    )
                         .w(px(40.0))
                         .border_1()
                         .border_color(t::border())
                         .bg(t::elevated())
-                        .text_color(t::text())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.playing = !this.playing;
                             this.last_tick = None;
                             cx.notify();
                         })),
                 )
-                .child(transport_button("forward", "\u{203a}").on_click(cx.listener(
+                .child(transport_button("forward", "next", "Forward one frame").on_click(cx.listener(
                     |this, _, _, cx| {
                         this.playing = false;
                         this.step_frames(1.0);
                         cx.notify();
                     },
                 )))
-                .child(transport_button("to-end", "\u{25b6}|").on_click(cx.listener(
+                .child(transport_button("to-end", "end", "Go to end").on_click(cx.listener(
                     |this, _, _, cx| {
                         this.playing = false;
                         this.playhead_ms = this.duration_ms();
@@ -1114,7 +1122,8 @@ fn inspector(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
                     .border_color(t::accent())
                     .text_xs()
                     .text_color(t::accent())
-                    .child("REPLACE MEDIA")
+                    .child(icons::glyph("swap", t::accent()))
+                    .tooltip(icons::tip("Replace media"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.begin_relink(id);
                         cx.notify();
@@ -1227,7 +1236,7 @@ fn pair_row(label: &str, a: (&str, String), b: (&str, String)) -> gpui::Div {
 
 /// Position Z, with the two buttons that change it: up is further away.
 fn depth_row(z: f32, cx: &mut Context<Player>) -> gpui::Div {
-    let button = |id: &'static str, mark: &'static str| {
+    let button = |id: &'static str, mark: &'static str, name: &'static str| {
         div()
             .id(id)
             .w(px(24.0))
@@ -1238,20 +1247,24 @@ fn depth_row(z: f32, cx: &mut Context<Player>) -> gpui::Div {
             .justify_center()
             .rounded_sm()
             .bg(t::field_colour())
-            .text_color(t::text())
             .hover(|st| st.bg(t::elevated()))
-            .child(mark)
+            .child(icons::glyph(mark, t::text()))
+            .tooltip(icons::tip(name))
     };
     labelled("Depth")
         .child(value_box("Z", format!("{z:.1}")))
-        .child(button("depth-less", "\u{2212}").on_click(cx.listener(|this, _, _, cx| {
-            this.push_selected(-DEPTH_STEP);
-            cx.notify();
-        })))
-        .child(button("depth-more", "+").on_click(cx.listener(|this, _, _, cx| {
-            this.push_selected(DEPTH_STEP);
-            cx.notify();
-        })))
+        .child(button("depth-less", "minus", "Bring nearer").on_click(cx.listener(
+            |this, _, _, cx| {
+                this.push_selected(-DEPTH_STEP);
+                cx.notify();
+            },
+        )))
+        .child(button("depth-more", "plus", "Push further back").on_click(cx.listener(
+            |this, _, _, cx| {
+                this.push_selected(DEPTH_STEP);
+                cx.notify();
+            },
+        )))
 }
 
 /// How far one press of a depth button moves a layer, in project pixels.
@@ -1474,10 +1487,10 @@ fn import_sheet(
 
 /// Copy, paste, hide and delete, for whatever is selected.
 fn layer_block(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
-    let hide = if player.selection_hidden() {
-        "SHOW  (H)"
+    let (eye, hide) = if player.selection_hidden() {
+        ("eye-off", "Show  (H)")
     } else {
-        "HIDE  (H)"
+        ("eye", "Hide  (H)")
     };
     let mut block = div()
         .flex()
@@ -1485,13 +1498,13 @@ fn layer_block(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
         .child(section("LAYER"))
         .child(
             button_row()
-                .child(action("copy-layer", "COPY  (Ctrl+C)").on_click(cx.listener(
+                .child(action("copy-layer", "copy", "Copy layer  (Ctrl+C)").on_click(cx.listener(
                     |this, _, _, cx| {
                         this.copy_selected();
                         cx.notify();
                     },
                 )))
-                .child(action("paste-layer", "PASTE  (Ctrl+V)").on_click(cx.listener(
+                .child(action("paste-layer", "paste", "Paste layer  (Ctrl+V)").on_click(cx.listener(
                     |this, _, _, cx| {
                         this.paste_layers();
                         cx.notify();
@@ -1500,7 +1513,7 @@ fn layer_block(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
         )
         .child(
             button_row().child(
-                action("paste-style", "PASTE STYLE  (Ctrl+Shift+V)").on_click(cx.listener(
+                action("paste-style", "paste-style", "Paste style  (Ctrl+Shift+V)").on_click(cx.listener(
                     |this, _, _, cx| {
                         this.open_style_sheet();
                         cx.notify();
@@ -1511,12 +1524,12 @@ fn layer_block(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
         .child(
             button_row()
                 .child(
-                    action("hide-layer", hide).on_click(cx.listener(|this, _, _, cx| {
+                    action("hide-layer", eye, hide).on_click(cx.listener(|this, _, _, cx| {
                         this.toggle_hidden();
                         cx.notify();
                     })),
                 )
-                .child(action("delete-layer", "DELETE  (Del)").on_click(cx.listener(
+                .child(action("delete-layer", "trash", "Delete  (Del)").on_click(cx.listener(
                     |this, _, _, cx| {
                         this.delete_selected();
                         cx.notify();
@@ -1551,7 +1564,11 @@ fn button_row() -> gpui::Div {
     div().flex().gap_2().mx_3().mt_2()
 }
 
-fn action(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+fn action(
+    id: &'static str,
+    mark: &'static str,
+    name: &'static str,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .flex_1()
@@ -1561,23 +1578,22 @@ fn action(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
         .justify_center()
         .border_1()
         .border_color(t::accent())
-        .text_xs()
-        .text_color(t::accent())
         .hover(|st| st.bg(t::elevated()))
-        .child(label)
+        .child(icons::glyph(mark, t::accent()))
+        .tooltip(icons::tip(name))
 }
 
 /// A layer's effects and movement as a file, to use again in any project.
 fn style_block(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
     let mut block = div().flex().flex_col().child(section("PRESET")).child(
         button_row()
-            .child(action("save-style", "SAVE AS PRESET").on_click(cx.listener(
+            .child(action("save-style", "preset-save", "Save as preset").on_click(cx.listener(
                 |this, _, _, cx| {
                     this.begin_save_preset();
                     cx.notify();
                 },
             )))
-            .child(action("load-style", "LOAD PRESET").on_click(cx.listener(
+            .child(action("load-style", "preset-load", "Load preset").on_click(cx.listener(
                 |this, _, _, cx| {
                     this.begin_load_clip();
                     cx.notify();
@@ -1605,13 +1621,13 @@ fn style_block(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
     );
     let mut apply = button_row();
     let (motion, effects) = (clip.has_motion(), effects > 0);
-    for (id, label, with_motion, with_effects, offered) in [
-        ("paste-all", "APPLY ALL", true, true, motion && effects),
-        ("paste-motion", "MOVEMENT", true, false, motion),
-        ("paste-effects", "EFFECTS", false, true, effects),
+    for (id, mark, name, with_motion, with_effects, offered) in [
+        ("paste-all", "all", "Apply movement and effects", true, true, motion && effects),
+        ("paste-motion", "motion", "Apply movement", true, false, motion),
+        ("paste-effects", "effects", "Apply effects", false, true, effects),
     ] {
         if offered {
-            apply = apply.child(action(id, label).on_click(cx.listener(move |this, _, _, cx| {
+            apply = apply.child(action(id, mark, name).on_click(cx.listener(move |this, _, _, cx| {
                 this.paste_style(with_motion, with_effects);
                 cx.notify();
             })));
@@ -1737,36 +1753,20 @@ fn fonts_block(player: &Player, cx: &mut Context<Player>) -> gpui::Stateful<gpui
                 .flex()
                 .gap_2()
                 .child(
-                    font_button("refresh-fonts", "REFRESH").on_click(cx.listener(
+                    action("refresh-fonts", "refresh", "Look for fonts again").on_click(cx.listener(
                         |this, _, _, cx| {
                             this.refresh_fonts();
                             cx.notify();
                         },
                     )),
                 )
-                .child(font_button("add-font", "ADD FONT FILE").on_click(cx.listener(
+                .child(action("add-font", "plus", "Add a font file").on_click(cx.listener(
                     |this, _, _, cx| {
                         this.begin_add_font();
                         cx.notify();
                     },
                 ))),
         )
-}
-
-fn font_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .flex_1()
-        .h(px(26.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .border_1()
-        .border_color(t::accent())
-        .text_xs()
-        .text_color(t::accent())
-        .hover(|s| s.bg(t::elevated()))
-        .child(label)
 }
 
 /// One inspector row you can click into and type.

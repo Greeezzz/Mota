@@ -1,0 +1,111 @@
+//! The toolbar's pictures, and the name each shows when the mouse rests on it.
+//!
+//! The SVGs are compiled in, so the app stays one file.
+
+use std::borrow::Cow;
+
+use gpui::{
+    div, prelude::*, px, svg, AnyView, App, AssetSource, Context, Hsla, Render, SharedString, Svg,
+    Window,
+};
+
+use super::theme as t;
+
+macro_rules! icons {
+    ($($name:literal => $body:literal),+ $(,)?) => {
+        const ICONS: &[(&str, &str)] = &[$((
+            $name,
+            concat!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">"##,
+                $body,
+                "</svg>"
+            ),
+        )),+];
+    };
+}
+
+icons! {
+    "back" => r#"<path d="M15 5l-7 7 7 7"/>"#,
+    "import" => r#"<path d="M12 3v12M7 10l5 5 5-5M4 15v4a2 2 0 002 2h12a2 2 0 002-2v-4"/>"#,
+    "export" => r#"<path d="M12 15V3M7 8l5-5 5 5M4 15v4a2 2 0 002 2h12a2 2 0 002-2v-4"/>"#,
+    "undo" => r#"<path d="M9 7L4 12l5 5"/><path d="M4 12h10a6 6 0 016 6"/>"#,
+    "redo" => r#"<path d="M15 7l5 5-5 5"/><path d="M20 12H10a6 6 0 00-6 6"/>"#,
+    "save" => r#"<path d="M5 4h11l4 4v11a1 1 0 01-1 1H5a1 1 0 01-1-1V5a1 1 0 011-1z"/><path d="M8 4v5h7V4M8 20v-6h8v6"/>"#,
+    "start" => r#"<path d="M6 5v14"/><path d="M19 6l-9 6 9 6z"/>"#,
+    "end" => r#"<path d="M18 5v14"/><path d="M5 6l9 6-9 6z"/>"#,
+    "previous" => r#"<path d="M14 6l-6 6 6 6"/>"#,
+    "next" => r#"<path d="M10 6l6 6-6 6"/>"#,
+    "play" => r##"<path d="M8 5l11 7-11 7z" fill="#000"/>"##,
+    "pause" => r#"<path d="M9 5v14M15 5v14" stroke-width="3"/>"#,
+    "copy" => r#"<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 4H6a2 2 0 00-2 2v10"/>"#,
+    "paste" => r#"<rect x="5" y="5" width="14" height="16" rx="2"/><path d="M9 5V3h6v2M9 13h6M12 10v6"/>"#,
+    "paste-style" => r#"<path d="M14 4l6 6-8 8-6-6z"/><path d="M6 12l-3 6 6-3M4 21h16"/>"#,
+    "eye" => r#"<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>"#,
+    "eye-off" => r#"<path d="M3 3l18 18M10 5.2A10 10 0 0112 5c6 0 10 7 10 7a17 17 0 01-3 3.700M6.600 6.600A17 17 0 002 12s4 7 10 7a10 10 0 005.400-1.600"/>"#,
+    "trash" => r#"<path d="M4 7h16M10 3h4M6 7l1 14h10l1-14M10 11v6M14 11v6"/>"#,
+    "minus" => r#"<path d="M5 12h14"/>"#,
+    "plus" => r#"<path d="M12 5v14M5 12h14"/>"#,
+    "layers" => r#"<path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/>"#,
+    "media" => r#"<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="M4 18l6-5 4 3 3-3 4 4"/>"#,
+    "preset-save" => r#"<path d="M6 3h12v18l-6-4-6 4z"/><path d="M12 7v6M9 10h6"/>"#,
+    "preset-load" => r#"<path d="M3 7a2 2 0 012-2h4l2 3h8a2 2 0 012 2v7a2 2 0 01-2 2H5a2 2 0 01-2-2z"/>"#,
+    "all" => r#"<path d="M3 13l4 4 8-9M11 16l2 1 8-9"/>"#,
+    "motion" => r#"<path d="M12 3v18M3 12h18M9 6l3-3 3 3M9 18l3 3 3-3M6 9l-3 3 3 3M18 9l3 3-3 3"/>"#,
+    "effects" => r#"<path d="M12 3l2 6 6 3-6 3-2 6-2-6-6-3 6-3z"/>"#,
+    "swap" => r#"<path d="M4 8h14M15 4l4 4-4 4M20 16H6M9 12l-4 4 4 4"/>"#,
+    "refresh" => r#"<path d="M20 12a8 8 0 11-3-6M17 2v5h-5"/>"#,
+}
+
+/// Serves the icons above to `svg()`.
+pub struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        Ok(ICONS
+            .iter()
+            .find(|(name, _)| *name == path)
+            .map(|(_, body)| Cow::Borrowed(body.as_bytes())))
+    }
+
+    fn list(&self, _path: &str) -> gpui::Result<Vec<SharedString>> {
+        Ok(ICONS.iter().map(|(name, _)| (*name).into()).collect())
+    }
+}
+
+/// An icon in the given colour.
+pub fn glyph(name: &'static str, colour: impl Into<Hsla>) -> Svg {
+    debug_assert!(
+        ICONS.iter().any(|(known, _)| *known == name),
+        "no icon called {name}"
+    );
+    svg()
+        .path(name)
+        .size(px(16.0))
+        .flex_shrink_0()
+        .text_color(colour.into())
+}
+
+struct Tip(&'static str);
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // Held off the pointer, which would otherwise sit on the first letter.
+        div().pl(px(8.0)).pt(px(8.0)).child(
+            div()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .border_1()
+                .border_color(t::border())
+                .bg(t::elevated())
+                .text_xs()
+                .text_color(t::text())
+                .child(self.0),
+        )
+    }
+}
+
+/// For `.tooltip()`: the name of an icon, on hover.
+pub fn tip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    move |_, cx| cx.new(|_| Tip(text)).into()
+}

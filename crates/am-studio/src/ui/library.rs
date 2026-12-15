@@ -2,7 +2,7 @@
 
 use gpui::{div, prelude::*, px, Context, ExternalPaths, Window};
 
-use super::{shorten, theme as t};
+use super::{icons, shorten, theme as t};
 use crate::library::{Dragged, Onto};
 use crate::store::Kind;
 use crate::Player;
@@ -93,10 +93,9 @@ pub(super) fn section(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
                 .rounded_sm()
                 .border_1()
                 .border_color(t::accent())
-                .text_size(px(10.0))
-                .text_color(t::accent())
                 .hover(|st| st.bg(t::row_selected()))
-                .child("+ ADD")
+                .child(icons::glyph("plus", t::accent()))
+                .tooltip(icons::tip("Add photos, videos or sounds"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.begin_add_to_library();
                     cx.notify();

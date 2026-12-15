@@ -1939,7 +1939,7 @@ fn main() {
         println!("opening {}", p.display());
     }
 
-    Application::new().run(move |cx: &mut App| {
+    Application::new().with_assets(ui::icons::Assets).run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1200.), px(780.)), cx);
         cx.open_window(
             WindowOptions {
