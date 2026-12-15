@@ -317,6 +317,99 @@ impl Player {
         self.commit(false);
     }
 
+    /// Cuts the selected layers in two where the playhead is. A layer the
+    /// playhead is not inside is left alone.
+    pub(crate) fn split_selected(&mut self) {
+        let ids = self.selection();
+        let at = self.playhead_ms.round() as i64;
+        let Some(loaded) = &self.loaded else { return };
+        let inside: Vec<u32> = ids
+            .into_iter()
+            .filter(|id| {
+                loaded
+                    .scene
+                    .all_layers()
+                    .iter()
+                    .any(|l| l.id == *id && l.start_time < at && at < l.end_time)
+            })
+            .collect();
+        if inside.is_empty() {
+            self.notice = Some("put the playhead inside a selected layer to split it".into());
+            return;
+        }
+        self.commit(false);
+        let Some(second) = self.restructure(|xml| {
+            let mut xml = xml.to_string();
+            let mut second = Vec::new();
+            for &id in &inside {
+                let (next, new) = edit::split_layer(&xml, id, at)?;
+                xml = next;
+                second.push(new);
+            }
+            Ok((xml, second))
+        }) else {
+            return;
+        };
+        // What follows the cut is what is picked now, as in most editors.
+        self.select_all_of(&second);
+        self.notice = Some(format!("split {}", count(second.len())));
+        self.commit(false);
+    }
+
+    /// Louder or quieter, by `by` of the recorded level.
+    pub(crate) fn volume_selected(&mut self, by: f32) {
+        let Some(loaded) = &self.loaded else { return };
+        let ids: Vec<u32> = loaded
+            .scene
+            .all_layers()
+            .iter()
+            .filter(|l| self.selection().contains(&l.id) && crate::mix::is_video_layer(&loaded.scene, l))
+            .map(|l| l.id)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let was = loaded
+            .scene
+            .all_layers()
+            .iter()
+            .find(|l| l.id == ids[0])
+            .map_or(1.0, |l| l.volume);
+        let to = ((was + by) * 100.0).round() / 100.0;
+        if self
+            .restructure(|xml| edit::set_sound(xml, &ids, Some(to), None).map(|x| (x, ())))
+            .is_some()
+        {
+            self.notice = Some(format!("volume {:.0}%", to.clamp(0.0, 2.0) * 100.0));
+            self.commit(true);
+        }
+    }
+
+    /// Leaves the sound of the selected video layers out, or puts it back.
+    pub(crate) fn toggle_mute(&mut self) {
+        let Some(loaded) = &self.loaded else { return };
+        let picked = self.selection();
+        let layers: Vec<&am_core::scene::Layer> = loaded
+            .scene
+            .all_layers()
+            .into_iter()
+            .filter(|l| picked.contains(&l.id) && crate::mix::is_video_layer(&loaded.scene, l))
+            .collect();
+        if layers.is_empty() {
+            return;
+        }
+        let mute = !layers.iter().all(|l| l.muted);
+        let ids: Vec<u32> = layers.iter().map(|l| l.id).collect();
+        self.commit(false);
+        if self
+            .restructure(|xml| edit::set_sound(xml, &ids, None, Some(mute)).map(|x| (x, ())))
+            .is_some()
+        {
+            self.notice = Some(if mute { "muted" } else { "sound on" }.into());
+            self.commit(false);
+        }
+    }
+
     /// Rewrites the selected layers, leaving those another of them carries.
     fn change_selected(
         &mut self,

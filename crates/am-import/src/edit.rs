@@ -223,6 +223,61 @@ pub fn set_hidden(xml: &str, ids: &[u32], hidden: bool) -> Result<String, Import
     write(&events)
 }
 
+/// Sets how loud the sound of video layers is (`volume`, 1.0 as recorded) and
+/// whether it is left out (`muted`). Either may be left as it is.
+pub fn set_sound(
+    xml: &str,
+    ids: &[u32],
+    volume: Option<f32>,
+    muted: Option<bool>,
+) -> Result<String, ImportError> {
+    let mut events = read(xml)?;
+    for &id in ids {
+        let Some(at) = find_layer(&events, id) else {
+            continue;
+        };
+        let mut drop: Vec<&str> = Vec::new();
+        let mut add: Vec<(&str, String)> = Vec::new();
+        if let Some(v) = volume {
+            let v = v.clamp(0.0, 2.0);
+            if (v - 1.0).abs() < 0.005 {
+                drop.push("volume");
+            } else {
+                add.push(("volume", format!("{v:.2}")));
+            }
+        }
+        match muted {
+            Some(true) => add.push(("muted", "true".into())),
+            Some(false) => drop.push("muted"),
+            None => {}
+        }
+        set_attributes(&mut events, at, &drop, &add)?;
+    }
+    write(&events)
+}
+
+/// Cuts a layer in two at `at` ms: the layer keeps the part before, a copy just
+/// above it takes the part after. Both keep every keyframe at the second it
+/// was at, and a video's second half carries on from where the first stops.
+/// Returns the new XML and the id of the second half.
+pub fn split_layer(xml: &str, id: u32, at: i64) -> Result<(String, u32), ImportError> {
+    let events = read(xml)?;
+    let found = find_layer(&events, id).ok_or_else(|| fail("that layer is gone"))?;
+    let (start, end) = (
+        time_of(&events, found, "startTime"),
+        time_of(&events, found, "endTime"),
+    );
+    if at <= start || at >= end {
+        return Err(fail("the playhead is not inside that layer"));
+    }
+    let clip = copy_layers(xml, &[id])?;
+    let (with_copy, put) = insert_layers(xml, &clip, Some(id), true)?;
+    let second = *put.first().ok_or_else(|| fail("the copy was not made"))?;
+    let first_half = trim_layer(&with_copy, id, start, at)?;
+    let both = trim_layer(&first_half, second, at, end)?;
+    Ok((both, second))
+}
+
 /// Layers picked up to be put down again, here or in another project.
 #[derive(Clone, Debug)]
 pub struct LayerClip {
@@ -1480,6 +1535,45 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn a_split_layer_is_two_that_meet_at_the_cut_and_keep_their_keys() {
+        let before = parse_scene(TIMED).unwrap();
+        let (xml, second) = split_layer(TIMED, 1, 2000).unwrap();
+        let after = parse_scene(&xml).unwrap();
+        let find = |id: u32| after.all_layers().into_iter().find(|l| l.id == id).unwrap().clone();
+        let (a, b) = (find(1), find(second));
+        assert_ne!(second, 1);
+        assert_eq!((a.start_time, a.end_time), (1000, 2000));
+        assert_eq!((b.start_time, b.end_time), (2000, 3000));
+        // Each half still has every key at the second it was at.
+        assert_eq!(key_times(&a), key_times(&before.layers[0]));
+        assert_eq!(key_times(&b), key_times(&before.layers[0]));
+
+        // A precomposition's second half carries on from where the first stops.
+        let (xml, second) = split_layer(TIMED, 4, 1500).unwrap();
+        let after = parse_scene(&xml).unwrap();
+        let nested = after.all_layers().into_iter().find(|l| l.id == second).unwrap().clone();
+        assert_eq!((nested.start_time, nested.end_time, nested.in_time), (1500, 2000, 600));
+
+        // A cut outside the layer, or on its edge, is refused.
+        assert!(split_layer(TIMED, 1, 1000).is_err());
+        assert!(split_layer(TIMED, 1, 3500).is_err());
+    }
+
+    #[test]
+    fn a_layers_volume_and_mute_are_set_and_cleared() {
+        let xml = set_sound(TIMED, &[1], Some(0.5), Some(true)).unwrap();
+        let layer = parse_scene(&xml).unwrap().layers[0].clone();
+        assert_eq!((layer.volume, layer.muted), (0.5, true));
+        let xml = set_sound(&xml, &[1], Some(1.0), Some(false)).unwrap();
+        assert!(!xml.contains("volume=") && !xml.contains("muted="), "{xml}");
+        let layer = parse_scene(&xml).unwrap().layers[0].clone();
+        assert_eq!((layer.volume, layer.muted), (1.0, false));
+        // Never louder than twice as recorded, nor below silence.
+        let xml = set_sound(TIMED, &[1], Some(5.0), None).unwrap();
+        assert_eq!(parse_scene(&xml).unwrap().layers[0].volume, 2.0);
     }
 
     #[test]

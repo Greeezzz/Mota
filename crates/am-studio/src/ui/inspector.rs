@@ -41,7 +41,7 @@ pub(super) fn layer_actions(
     } else {
         ("eye", "Hide  (H)")
     };
-    let actions: [(&str, &str, &str, fn(&mut Player)); 6] = [
+    let actions: [(&str, &str, &str, fn(&mut Player)); 7] = [
         ("copy-layer", "copy", "Copy layer  (Ctrl+C)", Player::copy_selected),
         ("paste-layer", "paste", "Paste layer  (Ctrl+V)", Player::paste_layers),
         (
@@ -56,6 +56,7 @@ pub(super) fn layer_actions(
             "Duplicate  (Ctrl+D)",
             Player::duplicate_selected,
         ),
+        ("split-layer", "split", "Split at the playhead  (S)", Player::split_selected),
         ("hide-layer", eye, hide, Player::toggle_hidden),
         ("delete-layer", "trash", "Delete  (Del)", Player::delete_selected),
     ];
@@ -363,15 +364,50 @@ fn blend_tool(
     let xf = layer
         .transform
         .sample(layer.local_time(player.playhead_ms).unwrap_or(0.0));
-    body.child(stepper(
+    let video = player
+        .loaded
+        .as_ref()
+        .is_some_and(|l| crate::mix::is_video_layer(&l.scene, layer));
+    let body = body.child(stepper(
         "blend-opacity",
         picture("opacity"),
         format!("{:.0}%", xf.opacity * 100.0),
         "Opacity  (Shift: fine)",
         cx,
         |p, way, fine| p.fade_selected(way * if fine { 0.01 } else { 0.1 }),
-    ))
-    .child(prop_row("Blend", &format!("{:?}", layer.blend)))
+    ));
+    // A video has a sound of its own: how loud, and whether it plays at all.
+    let body = if video {
+        let (mark, said, level) = if layer.muted {
+            ("volume-off", "Sound is off  (click to turn it on)", "off".to_string())
+        } else {
+            (
+                "volume",
+                "Volume  (Shift: fine). Click the speaker to mute",
+                format!("{:.0}%", layer.volume * 100.0),
+            )
+        };
+        body.child(stepper(
+            "video-volume",
+            div()
+                .id("video-mute")
+                .cursor_pointer()
+                .child(icons::glyph(mark, t::muted()))
+                .tooltip(icons::tip(said))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_mute();
+                    cx.notify();
+                }))
+                .into_any_element(),
+            level,
+            said,
+            cx,
+            |p, way, fine| p.volume_selected(way * if fine { 0.01 } else { 0.1 }),
+        ))
+    } else {
+        body
+    };
+    body.child(prop_row("Blend", &format!("{:?}", layer.blend)))
     .child(prop_row(
         "In",
         &format!("{:.2}s", layer.start_time as f64 / 1000.0),

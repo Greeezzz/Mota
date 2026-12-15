@@ -658,6 +658,10 @@ fn layer_from_attrs(e: &BytesStart<'_>, tag: &str) -> Layer {
         effects: Vec::new(),
         children: Vec::new(),
         hidden: attr(e, "hidden").map(|v| v == "true").unwrap_or(false),
+        volume: attr(e, "volume")
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .map_or(1.0, |v| v.clamp(0.0, 2.0)),
+        muted: attr(e, "muted").map(|v| v == "true").unwrap_or(false),
         edges: Vec::new(),
         clipping_mask: attr(e, "clippingMask")
             .map(|v| v == "true")

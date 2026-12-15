@@ -169,6 +169,8 @@ mod tests {
             effects: Vec::new(),
             children: Vec::new(),
             hidden: false,
+            volume: 1.0,
+            muted: false,
             clipping_mask: false,
             edges: Vec::new(),
         };

@@ -11,6 +11,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod audio;
+mod mix;
 mod edges;
 mod export;
 mod path;
@@ -191,6 +192,8 @@ struct Player {
     /// The soundtrack under the preview, if the project has one and the machine
     /// has an audio device.
     audio: Option<audio::Preview>,
+    /// The sound of the video layers, mixed with the song.
+    mix: mix::State,
     /// The image painted last frame. GPUI keys its sprite atlas by image id and
     /// assigns a fresh id to every `RenderImage`, so without dropping the old
     /// one the atlas keeps one full-size texture per frame ever drawn.
@@ -796,6 +799,7 @@ impl Player {
             old_sounds: Vec::new(),
             gpu_note,
             audio: None,
+            mix: Default::default(),
             last_image: None,
             selected: None,
             also: Vec::new(),
@@ -867,7 +871,8 @@ impl Player {
                     let fresh = std::mem::replace(&mut this.seen_frames, drawn) != drawn;
                     let saved = this.autosave();
                     let exporting = this.poll_export();
-                    if this.poll_job() || fresh || saved || exporting {
+                    let mixed = this.tick_mix();
+                    if this.poll_job() || fresh || saved || exporting || mixed {
                         cx.notify();
                     }
                 })
@@ -972,8 +977,12 @@ impl Player {
             self.notice = Some("an export is already running".into());
             return;
         }
-        let Some(loaded) = &self.loaded else {
+        if self.loaded.is_none() {
             self.notice = Some("nothing to export".into());
+            return;
+        }
+        let sound = self.export_sound();
+        let Some(loaded) = &self.loaded else {
             return;
         };
         let source = loaded.source.clone();
@@ -981,13 +990,13 @@ impl Player {
         let mut media = loaded.media.snapshot();
         media.set_video_side(None);
         // A copy, so opening another project cannot delete it mid-export.
-        let audio = loaded.soundtrack.as_ref().and_then(|path| {
+        let audio = sound.and_then(|(path, delay_ms)| {
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("m4a");
             let copy = temp_file("mota-export", ext);
-            std::fs::copy(path, &copy).ok()?;
+            std::fs::copy(&path, &copy).ok()?;
             Some(export::Audio {
                 path: copy,
-                delay_ms: loaded.soundtrack_delay_ms,
+                delay_ms,
             })
         });
         let suggested = format!("{}.mp4", self.file_stem_for(&source));
@@ -1757,6 +1766,7 @@ impl Player {
                     marks_in(&loaded.scene.layers).len()
                 );
                 self.audio = None;
+                self.mix.forget();
                 if let Some(old) = self.loaded.take() {
                     for path in old.soundtrack.into_iter().chain(self.old_sounds.drain(..)) {
                         let _ = std::fs::remove_file(path);

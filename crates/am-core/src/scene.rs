@@ -365,6 +365,10 @@ pub struct Layer {
     pub effects: Vec<Effect>,
     pub children: Vec<Layer>,
     pub hidden: bool,
+    /// `volume`: how loud a video layer's own sound is, 1.0 as recorded.
+    pub volume: f32,
+    /// `muted="true"`: the layer's own sound is left out.
+    pub muted: bool,
     /// `clippingMask="true"`: this layer only shows where the layer below it
     /// shows. The original applies it to the element underneath, i.e. the
     /// previous sibling in z-order, not to the whole composite.
@@ -642,6 +646,8 @@ mod tests {
             effects: Vec::new(),
             children: Vec::new(),
             hidden: false,
+            volume: 1.0,
+            muted: false,
             clipping_mask: false,
             edges: Vec::new(),
         }

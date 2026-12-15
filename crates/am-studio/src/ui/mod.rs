@@ -112,6 +112,8 @@ pub fn render(player: &mut Player, window: &mut Window, cx: &mut Context<Player>
                 "v" if held.control && !typing => this.paste_layers(),
                 "d" if held.control && !typing => this.duplicate_selected(),
                 "h" if !held.control && !typing => this.toggle_hidden(),
+                "s" if !held.control && !held.alt && !typing => this.split_selected(),
+                "m" if !held.control && !held.alt && !typing => this.toggle_mute(),
                 "space" => {
                     this.playing = !this.playing;
                     this.last_tick = None;
