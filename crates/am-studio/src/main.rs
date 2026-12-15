@@ -206,6 +206,8 @@ struct Player {
     pub(crate) want: am_import::edit::Style,
     /// A drag on the preview, while the button is held.
     pub(crate) drag: Option<arrange::Drag>,
+    /// The lines a move in progress has lined up with.
+    pub(crate) guides: Vec<arrange::Guide>,
     /// Where the preview's picture area was last painted.
     pub(crate) stage: std::rc::Rc<std::cell::RefCell<Option<gpui::Bounds<gpui::Pixels>>>>,
     /// Projects opened so far.
@@ -802,6 +804,7 @@ impl Player {
                 ..Default::default()
             },
             drag: None,
+            guides: Vec::new(),
             stage: Default::default(),
             opened: 0,
             clip: None,

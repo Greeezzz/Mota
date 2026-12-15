@@ -643,7 +643,7 @@ fn canvas(
             gpui::MouseButton::Left,
             cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
                 this.root_focus.focus(window);
-                this.begin_drag(ev.position);
+                this.begin_drag(ev.position, ev.modifiers.shift);
                 cx.notify();
             }),
         )
@@ -700,14 +700,37 @@ fn canvas(
         )),
     });
     // The selection's box, with the handles that scale and turn it.
-    match player.handles() {
-        Some(handles) => stage.child(selection_box(handles)),
-        None => stage,
+    // Lines the move has lined up with, as long as the canvas.
+    let guides: Vec<[[f32; 2]; 2]> = match (player.preview_map(), player.loaded.as_ref()) {
+        (Some((origin, s)), Some(loaded)) => player
+            .guides
+            .iter()
+            .map(|g| {
+                let (w, h) = (loaded.scene.width, loaded.scene.height);
+                if g.vertical {
+                    let x = origin[0] + g.at * s;
+                    [[x, origin[1]], [x, origin[1] + h * s]]
+                } else {
+                    let y = origin[1] + g.at * s;
+                    [[origin[0], y], [origin[0] + w * s, y]]
+                }
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let handles = player.handles();
+    if handles.is_none() && guides.is_empty() {
+        stage
+    } else {
+        stage.child(selection_box(handles, guides))
     }
 }
 
 /// Draws the box in window pixels; it takes no clicks, the stage does.
-fn selection_box(handles: crate::arrange::Handles) -> gpui::Canvas<()> {
+fn selection_box(
+    handles: Option<crate::arrange::Handles>,
+    guides: Vec<[[f32; 2]; 2]>,
+) -> gpui::Canvas<()> {
     gpui::canvas(
         |_, _, _| (),
         move |_, _, window, _| {
@@ -722,11 +745,16 @@ fn selection_box(handles: crate::arrange::Handles) -> gpui::Canvas<()> {
             };
             let accent: gpui::Hsla = gpui::rgb(0x3B82F6).into();
             let white: gpui::Hsla = gpui::rgb(0xFFFFFF).into();
+            let red: gpui::Hsla = gpui::rgb(0xFF3B30).into();
+            for [from, to] in &guides {
+                line(window, *from, *to, 1.0, red);
+            }
+            let Some(handles) = &handles else { return };
             let c = handles.corners;
             for i in 0..4 {
-                line(window, c[i], c[(i + 1) % 4], 1.5, accent);
+                line(window, c[i], c[(i + 1) % 4], 1.0, accent);
             }
-            line(window, handles.stem, handles.turn, 1.5, accent);
+            line(window, handles.stem, handles.turn, 1.0, accent);
             let dot = |window: &mut gpui::Window, p: [f32; 2], r: f32| {
                 let bounds = gpui::Bounds::new(
                     gpui::point(px(p[0] - r), px(p[1] - r)),
@@ -736,15 +764,15 @@ fn selection_box(handles: crate::arrange::Handles) -> gpui::Canvas<()> {
                     bounds,
                     px(r),
                     white,
-                    px(1.5),
+                    px(1.0),
                     accent,
                     gpui::BorderStyle::default(),
                 ));
             };
             for corner in c {
-                dot(window, corner, 5.0);
+                dot(window, corner, 4.0);
             }
-            dot(window, handles.turn, 6.0);
+            dot(window, handles.turn, 4.5);
         },
     )
     .absolute()

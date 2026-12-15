@@ -239,19 +239,53 @@ pub(crate) fn local_delta(scene: &Scene, id: u32, ms: f64, delta: [f32; 2]) -> O
     Some([to[0] - from[0], to[1] - from[1]])
 }
 
-/// The four corners of a layer's box on the canvas at `ms`, in project pixels
-/// and in the order top left, top right, bottom right, bottom left of the
-/// layer's own frame, so a turned layer gives a turned box. `None` for a layer
-/// that is not on screen then or has no box (a group, a null).
-pub(crate) fn selection_quad(scene: &Scene, id: u32, ms: f64) -> Option<[[f32; 2]; 4]> {
-    let ctx = Ctx {
+/// What the box tools need to know about the scene at one moment.
+fn box_ctx(scene: &Scene) -> Ctx {
+    Ctx {
         canvas_w: scene.width.round().max(1.0) as u32,
         canvas_h: scene.height.round().max(1.0) as u32,
         scale: 1.0,
         bg: [0.0; 4],
         scene_center: [scene.width / 2.0, scene.height / 2.0],
         fps: scene.fps as f64,
-    };
+    }
+}
+
+/// A layer's box on the canvas, given its whole matrix: the corners top left,
+/// top right, bottom right, bottom left of its own frame, so a turned layer
+/// gives a turned box. `None` for a layer that is not on screen at `ms` or has
+/// no box (a group, a null).
+fn quad_of(layer: &Layer, ctx: &Ctx, matrix: Mat, ms: f64) -> Option<[[f32; 2]; 4]> {
+    let t = layer.local_time(ms)?;
+    if layer.hidden {
+        return None;
+    }
+    let poly = match &layer.kind {
+        LayerKind::Text(text) => text_picture(text, t, text_style(layer, t, ms))
+            .map(|image| text_polygon(&image, ctx))
+            .or_else(|| layer_polygon(layer, ctx)),
+        // A precomposition is as big as the scene inside it.
+        LayerKind::Nested(inner) => {
+            let half = [inner.width * 0.5, inner.height * 0.5];
+            Some(vec![
+                [-half[0], -half[1]],
+                [half[0], -half[1]],
+                [half[0], half[1]],
+                [-half[0], half[1]],
+            ])
+        }
+        _ => layer_polygon(layer, ctx),
+    }?;
+    let [x0, y0, x1, y1] = bbox(&poly);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some([[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|p| matrix.apply(p)))
+}
+
+/// Where a layer's box is on the canvas at `ms`, in project pixels.
+pub(crate) fn selection_quad(scene: &Scene, id: u32, ms: f64) -> Option<[[f32; 2]; 4]> {
+    let ctx = box_ctx(scene);
     // The layer's whole matrix, built the way `draw_layers` builds it.
     fn find<'a>(
         layers: &'a [Layer],
@@ -277,21 +311,55 @@ pub(crate) fn selection_quad(scene: &Scene, id: u32, ms: f64) -> Option<[[f32; 2
         None
     }
     let (matrix, layer) = find(&scene.layers, id, &ctx, ms, Mat::IDENTITY)?;
-    let t = layer.local_time(ms)?;
-    if layer.hidden {
-        return None;
+    quad_of(layer, &ctx, matrix, ms)
+}
+
+/// Every layer's box on the canvas at `ms`, lowest first, so the last one a
+/// point falls in is the one on top.
+pub(crate) fn selection_quads(scene: &Scene, ms: f64) -> Vec<(u32, [[f32; 2]; 4])> {
+    let ctx = box_ctx(scene);
+    fn walk(
+        layers: &[Layer],
+        ctx: &Ctx,
+        ms: f64,
+        above: Mat,
+        out: &mut Vec<(u32, [[f32; 2]; 4])>,
+    ) {
+        for index in paint_order(layers, ctx, ms) {
+            let layer = &layers[index];
+            let (chain, depth) = parent_pose(layers, layer, ctx, ms);
+            let own = layer_pose(layer, ctx, ms);
+            let Some(lens) = perspective(ctx.scene_center, depth + own.z) else {
+                continue;
+            };
+            let matrix = lens.mul(above.mul(chain).mul(Mat::from_transform(&own)));
+            if let Some(quad) = quad_of(layer, ctx, matrix, ms) {
+                out.push((layer.id, quad));
+            }
+            walk(&layer.children, ctx, ms, matrix, out);
+        }
     }
-    let poly = match &layer.kind {
-        LayerKind::Text(text) => text_picture(text, t, text_style(layer, t, ms))
-            .map(|image| text_polygon(&image, &ctx))
-            .or_else(|| layer_polygon(layer, &ctx)),
-        _ => layer_polygon(layer, &ctx),
-    }?;
-    let [x0, y0, x1, y1] = bbox(&poly);
-    if x1 <= x0 || y1 <= y0 {
-        return None;
+    let mut out = Vec::new();
+    walk(&scene.layers, &ctx, ms, Mat::IDENTITY, &mut out);
+    out
+}
+
+/// Whether `point` is inside the four-sided `quad`, turned or not.
+pub(crate) fn quad_holds(quad: &[[f32; 2]; 4], point: [f32; 2]) -> bool {
+    let mut sign = 0.0f32;
+    for i in 0..4 {
+        let (a, b) = (quad[i], quad[(i + 1) % 4]);
+        let cross = (b[0] - a[0]) * (point[1] - a[1]) - (b[1] - a[1]) * (point[0] - a[0]);
+        if cross.abs() < 1e-6 {
+            continue;
+        }
+        if sign == 0.0 {
+            sign = cross.signum();
+        } else if sign != cross.signum() {
+            return false;
+        }
     }
-    Some([[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|p| matrix.apply(p)))
+    true
 }
 
 fn is_motion_blur(id: &str) -> bool {
@@ -4127,6 +4195,34 @@ fn fill_color(layer: &Layer, t: f32) -> Option<Color> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_point_finds_the_layer_on_top_of_it() {
+        let scene = am_import::parse_scene(
+            r##"<scene width="200" height="100" totalTime="1000" fps="30">
+  <shape id="1" startTime="0" endTime="1000" fillType="color">
+    <transform><location value="100,50"/><anchor value="0,0"/></transform>
+    <fillColor value="#FFFFFFFF"/>
+    <path d="M -50 -50L 50 -50L 50 50L -50 50Z"/>
+  </shape>
+  <shape id="2" startTime="0" endTime="1000" fillType="color">
+    <transform><location value="120,50"/><rotation value="45"/><anchor value="0,0"/></transform>
+    <fillColor value="#FFFFFFFF"/>
+    <path d="M -10 -10L 10 -10L 10 10L -10 10Z"/>
+  </shape>
+</scene>"##,
+        )
+        .expect("parses");
+        let quads = selection_quads(&scene, 500.0);
+        let hit = |p: [f32; 2]| quads.iter().rev().find(|(_, q)| quad_holds(q, p)).map(|(id, _)| *id);
+        // The later layer is on top where they overlap; the turned one is a
+        // diamond, so its corner of the old square is not its own.
+        assert_eq!(hit([120.0, 50.0]), Some(2));
+        assert_eq!(hit([120.0, 38.0]), Some(2));
+        assert_eq!(hit([112.0, 40.0]), Some(1));
+        assert_eq!(hit([60.0, 20.0]), Some(1));
+        assert_eq!(hit([5.0, 5.0]), None);
+    }
+
     #[test]
     fn a_layers_box_follows_its_place_size_and_turn() {
         let scene = am_import::parse_scene(

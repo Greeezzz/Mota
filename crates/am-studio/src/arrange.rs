@@ -52,6 +52,82 @@ pub(crate) struct Drag {
     ids: Vec<u32>,
     moved: bool,
     mode: Mode,
+    /// What a move can line up with: the box being moved, as left, top, right,
+    /// bottom, and the boxes of what stays put, in project pixels. The canvas's
+    /// own edges and middle are added when it snaps.
+    base: Option<[f32; 4]>,
+    others: Vec<[f32; 4]>,
+}
+
+/// A line the move has lined up with, in project pixels: a vertical one at
+/// `at` when `vertical`, else a horizontal one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Guide {
+    pub vertical: bool,
+    pub at: f32,
+}
+
+/// How near, in window pixels, a box has to come to a line before it holds on.
+const SNAP: f32 = 6.0;
+
+fn extent(quads: &[[[f32; 2]; 4]]) -> Option<[f32; 4]> {
+    let mut it = quads.iter().flatten();
+    let first = it.next()?;
+    let mut b = [first[0], first[1], first[0], first[1]];
+    for p in it {
+        b = [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])];
+    }
+    Some(b)
+}
+
+/// The shift that brings one of `edges` onto one of `lines`, if one is within
+/// `reach`, and the line it landed on.
+fn nearest(edges: [f32; 3], lines: &[f32], reach: f32) -> Option<(f32, f32)> {
+    let mut best: Option<(f32, f32)> = None;
+    for &edge in &edges {
+        for &line in lines {
+            let by = line - edge;
+            if by.abs() <= reach && best.map_or(true, |(b, _)| by.abs() < b.abs()) {
+                best = Some((by, line));
+            }
+        }
+    }
+    best
+}
+
+/// Lines a box `base` moved by `delta` snaps to, among the canvas's edges and
+/// middle and the boxes in `others`. Returns the delta that lands on them and
+/// the lines it landed on.
+fn snapped(
+    base: [f32; 4],
+    others: &[[f32; 4]],
+    canvas: [f32; 2],
+    delta: [f32; 2],
+    reach: f32,
+) -> ([f32; 2], Vec<Guide>) {
+    let moved = [
+        base[0] + delta[0],
+        base[1] + delta[1],
+        base[2] + delta[0],
+        base[3] + delta[1],
+    ];
+    let mut xs = vec![0.0, canvas[0] / 2.0, canvas[0]];
+    let mut ys = vec![0.0, canvas[1] / 2.0, canvas[1]];
+    for o in others {
+        xs.extend([o[0], (o[0] + o[2]) / 2.0, o[2]]);
+        ys.extend([o[1], (o[1] + o[3]) / 2.0, o[3]]);
+    }
+    let mut out = delta;
+    let mut guides = Vec::new();
+    if let Some((by, at)) = nearest([moved[0], (moved[0] + moved[2]) / 2.0, moved[2]], &xs, reach) {
+        out[0] += by;
+        guides.push(Guide { vertical: true, at });
+    }
+    if let Some((by, at)) = nearest([moved[1], (moved[1] + moved[3]) / 2.0, moved[3]], &ys, reach) {
+        out[1] += by;
+        guides.push(Guide { vertical: false, at });
+    }
+    (out, guides)
 }
 
 /// What a drag on the preview does to the selection.
@@ -610,9 +686,51 @@ impl Player {
         }
     }
 
-    pub(crate) fn begin_drag(&mut self, at: Point<Pixels>) {
-        let ids = self.selection();
+    /// A press on the preview that is not on a handle: keeps the selection if it
+    /// lands inside the selected layer's box, else takes the layer on top there
+    /// (with Shift, adds it to the selection or takes it away), and on bare
+    /// canvas lets go of the selection.
+    fn pick_at(&mut self, at: Point<Pixels>, shift: bool) {
+        let (Some(loaded), Some((origin, s))) = (self.loaded.as_ref(), self.preview_map()) else {
+            return;
+        };
+        let point = [
+            (f32::from(at.x) - origin[0]) / s,
+            (f32::from(at.y) - origin[1]) / s,
+        ];
+        let quads = crate::raster::selection_quads(&loaded.scene, self.playhead_ms);
+        let top = quads
+            .iter()
+            .rev()
+            .find(|(_, q)| crate::raster::quad_holds(q, point))
+            .map(|(id, _)| *id);
+        let chosen = self.selection();
+        let inside_chosen = quads
+            .iter()
+            .any(|(id, q)| chosen.contains(id) && crate::raster::quad_holds(q, point));
+        match top {
+            Some(id) if shift => self.click_layer(id, true),
+            _ if inside_chosen && !shift => {}
+            Some(id) => self.click_layer(id, false),
+            None if shift => {}
+            None => {
+                self.mark = None;
+                self.selected = None;
+                self.also.clear();
+            }
+        }
+    }
+
+    pub(crate) fn begin_drag(&mut self, at: Point<Pixels>, shift: bool) {
         let mode = self.mode_at(at);
+        if mode == Mode::Move {
+            self.pick_at(at, shift);
+            // Shift only changes who is selected.
+            if shift {
+                return;
+            }
+        }
+        let ids = self.selection();
         self.commit(false);
         let Some(loaded) = &self.loaded else { return };
         let ids = movers(&loaded.scene, &ids);
@@ -623,7 +741,26 @@ impl Player {
             return;
         };
         let Ok(scene) = parse_scene(&xml) else { return };
+        // The lines a move can line up with.
+        let carried = carriers(&scene);
+        let quads = crate::raster::selection_quads(&scene, self.playhead_ms);
+        let moving: Vec<[[f32; 2]; 4]> = quads
+            .iter()
+            .filter(|(id, _)| ids.contains(id))
+            .map(|(_, q)| *q)
+            .collect();
+        let others: Vec<[f32; 4]> = quads
+            .iter()
+            .filter(|(id, _)| {
+                !ids.contains(id)
+                    && !carried
+                        .get(id)
+                        .is_some_and(|above| above.iter().any(|a| ids.contains(a)))
+            })
+            .filter_map(|(_, q)| extent(&[*q]))
+            .collect();
         self.mark = None;
+        self.guides.clear();
         self.drag = Some(Drag {
             from: at,
             xml,
@@ -631,6 +768,8 @@ impl Player {
             ids,
             moved: false,
             mode,
+            base: extent(&moving),
+            others,
         });
     }
 
@@ -731,7 +870,14 @@ impl Player {
         self.playing = false;
         let next = match drag.mode {
             Mode::Move => {
-                let delta = [by[0] * ratio, by[1] * ratio];
+                let mut delta = [by[0] * ratio, by[1] * ratio];
+                self.guides.clear();
+                if let Some(base) = drag.base {
+                    let canvas = [drag.scene.width, drag.scene.height];
+                    let (to, lines) = snapped(base, &drag.others, canvas, delta, SNAP * ratio);
+                    delta = to;
+                    self.guides = lines;
+                }
                 let moves: Vec<(u32, [f32; 2])> = drag
                     .ids
                     .iter()
@@ -778,6 +924,7 @@ impl Player {
     }
 
     pub(crate) fn end_drag(&mut self) {
+        self.guides.clear();
         if let Some(drag) = self.drag.take() {
             if drag.moved {
                 self.notice = Some(match drag.mode {
@@ -809,6 +956,30 @@ mod tests {
         .expect("parses");
         assert_eq!(movers(&scene, &[2, 1, 4, 3]), [1, 3]);
         assert_eq!(movers(&scene, &[2, 4]), [2, 4]);
+    }
+
+    #[test]
+    fn a_move_holds_on_to_the_middle_and_edges_it_comes_near() {
+        // A 20x20 box at 30..50 on a 100x200 canvas, beside another at 72..92.
+        let base = [30.0, 80.0, 50.0, 100.0];
+        let others = [[72.0, 10.0, 92.0, 30.0]];
+        // Its middle is 4 left of the canvas middle (50): 4 pixels of move put
+        // it on, and the line is shown.
+        let (by, lines) = snapped(base, &others, [100.0, 200.0], [14.0, 0.5], 6.0);
+        assert!((by[0] - 10.0).abs() < 1e-4, "{by:?}");
+        assert_eq!(lines[0], Guide { vertical: true, at: 50.0 });
+        // 0.5 down is nowhere near a line on this axis except the middle at 100:
+        // the bottom edge is at 100.5, half a pixel off.
+        assert!((by[1] - 0.0).abs() < 1e-4, "{by:?}");
+        assert!(lines.contains(&Guide { vertical: false, at: 100.0 }));
+        // Far from every line, nothing holds.
+        let (by, lines) = snapped(base, &others, [100.0, 200.0], [5.0, 40.0], 3.0);
+        assert_eq!(by, [5.0, 40.0]);
+        assert!(lines.is_empty());
+        // Another layer's edge is a line too.
+        let (by, lines) = snapped(base, &others, [100.0, 200.0], [21.5, 40.0], 3.0);
+        assert!((by[0] - 22.0).abs() < 1e-4, "{by:?}");
+        assert_eq!(lines[0], Guide { vertical: true, at: 72.0 });
     }
 
     #[test]
