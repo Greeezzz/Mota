@@ -10,7 +10,7 @@ use am_core::scene::{layer_id, Layer, Scene};
 use quick_xml::events::{BytesEnd, BytesStart, Event};
 
 use crate::save::{
-    children, end_of, fail, find_layer, get, read, replace_children, tag, with_attributes, write,
+    children, end_of, fail, find_layer, get, name_of, read, replace_children, tag, with_attributes, write,
     LAYER_TAGS,
 };
 use crate::{parse_scene, ImportError};
@@ -707,6 +707,240 @@ pub fn paste_style(
     write(&events)
 }
 
+/// A file from outside, to be shown by a layer or played as the song.
+pub struct NewMedia {
+    /// The file's name, as the person knows it.
+    pub name: String,
+    pub mime: String,
+    /// Upper-case SHA-1 of the bytes.
+    pub hash: String,
+    pub size: usize,
+    pub dimensions: Option<(u32, u32)>,
+    pub duration_us: Option<u64>,
+}
+
+impl NewMedia {
+    fn is_video(&self) -> bool {
+        self.mime.starts_with("video")
+    }
+}
+
+/// The URI the project knows this file by, declaring it first if need be. The
+/// same bytes are declared once, and a name already taken by another file gets
+/// a new one.
+fn declare(events: &mut Events, media: &NewMedia) -> Result<String, ImportError> {
+    let declared: Vec<(String, String)> = root_media(events)
+        .into_iter()
+        .filter_map(|(a, _)| element(&events[a]))
+        .map(|e| {
+            (
+                get(e, "uri").unwrap_or_default(),
+                get(e, "sig").unwrap_or_default(),
+            )
+        })
+        .collect();
+    if let Some((uri, _)) = declared
+        .iter()
+        .find(|(_, sig)| sig.eq_ignore_ascii_case(&media.hash))
+    {
+        return Ok(uri.clone());
+    }
+    let mut name: String = media
+        .name
+        .chars()
+        .map(|c| if ":/\\".contains(c) { '_' } else { c })
+        .collect();
+    let taken = |name: &str| {
+        declared
+            .iter()
+            .any(|(uri, _)| name_of(uri).eq_ignore_ascii_case(name))
+    };
+    if taken(&name) {
+        name = format!("{}-{name}", &media.hash[..media.hash.len().min(8)]);
+    }
+    let uri = format!("amproj:{name}");
+    let mut entry = BytesStart::new("media");
+    let mut add = vec![
+        ("uri", uri.clone()),
+        ("filename", name.clone()),
+        ("title", name),
+        ("type", media.mime.clone()),
+        ("size", media.size.to_string()),
+        ("sig", media.hash.clone()),
+    ];
+    if let Some((w, h)) = media.dimensions {
+        add.push(("width", w.to_string()));
+        add.push(("height", h.to_string()));
+    }
+    if let Some(us) = media.duration_us {
+        add.push(("duration", us.to_string()));
+    }
+    for (key, value) in &add {
+        entry.push_attribute((*key, value.as_str()));
+    }
+    let at = match root_media(events).last() {
+        Some(&(_, b)) => b,
+        None => root(events)? + 1,
+    };
+    events.insert(at, Event::Empty(entry));
+    Ok(uri)
+}
+
+/// Makes the layers in `ids` show this photo or video in place of what they
+/// showed. Their shape, movement and effects stay. Layers that cannot show a
+/// picture are left alone; the URI and how many took it are returned.
+pub fn set_media(
+    xml: &str,
+    ids: &[u32],
+    media: &NewMedia,
+) -> Result<(String, (String, usize)), ImportError> {
+    let mut events = read(xml)?;
+    let can = |events: &Events, at: usize| {
+        element(&events[at]).is_some_and(|e| matches!(tag(e).as_str(), "shape" | "image"))
+    };
+    if !ids
+        .iter()
+        .any(|&id| find_layer(&events, id).is_some_and(|at| can(&events, at)))
+    {
+        return Err(ImportError::Io(
+            "that layer cannot show a photo or video".into(),
+        ));
+    }
+    let uri = declare(&mut events, media)?;
+    let key = if media.is_video() {
+        "fillVideo"
+    } else {
+        "fillImage"
+    };
+    let mut done = 0;
+    for &id in ids {
+        let Some(at) = find_layer(&events, id).filter(|&at| can(&events, at)) else {
+            continue;
+        };
+        // A layer named after its file is renamed with it.
+        let renamed = element(&events[at]).is_some_and(|e| {
+            let label = get(e, "label").unwrap_or_default();
+            ["fillImage", "fillVideo"]
+                .iter()
+                .filter_map(|key| get(e, key))
+                .any(|old| name_of(&old) == label)
+        });
+        let mut add = vec![("fillType", "media".to_string()), (key, uri.clone())];
+        let mut drop = vec!["fillType", "fillImage", "fillVideo", "inTime", "outTime"];
+        if renamed {
+            drop.push("label");
+            add.push(("label", media.name.clone()));
+        }
+        set_attributes(&mut events, at, &drop, &add)?;
+        done += 1;
+    }
+    Ok((write(&events)?, (uri, done)))
+}
+
+/// An id no layer or sound of the project uses.
+fn unused_id(events: &[Event<'static>]) -> u32 {
+    let used: HashSet<u32> = events.iter().filter_map(id_of).collect();
+    let mut last = used.iter().copied().max().unwrap_or(0);
+    free_id(&used, &mut last)
+}
+
+/// Puts an element in as the last thing in the scene: on top of the layers.
+fn append_to_scene(events: &mut Events, element: Events) -> Result<(), ImportError> {
+    let scene = root(events)?;
+    let at = end_of(events, scene) - 1;
+    events.splice(at..at, element);
+    Ok(())
+}
+
+/// A new layer on top showing this photo or video, centred and as large as
+/// fits, from `start` to `end`. Returns its id and URI.
+pub fn add_media_layer(
+    xml: &str,
+    media: &NewMedia,
+    (start, end): (i64, i64),
+) -> Result<(String, (u32, String)), ImportError> {
+    let mut events = read(xml)?;
+    let scene = parse_scene(xml)?;
+    let uri = declare(&mut events, media)?;
+    let id = unused_id(&events);
+
+    let (w, h) = media
+        .dimensions
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .map_or((scene.width, scene.height), |(w, h)| (w as f32, h as f32));
+    let fit = (scene.width / w).min(scene.height / h);
+    // A rectangle's size is written as half its width and height.
+    let size = format!("{},{}", w * fit / 2.0, h * fit / 2.0);
+    let place = format!("{},{},0", scene.width / 2.0, scene.height / 2.0);
+
+    let mut shape = BytesStart::new("shape");
+    let key = if media.is_video() {
+        "fillVideo"
+    } else {
+        "fillImage"
+    };
+    for (name, value) in [
+        ("id", id.to_string()),
+        ("label", media.name.clone()),
+        ("startTime", start.to_string()),
+        ("endTime", end.to_string()),
+        ("fillType", "media".to_string()),
+        (key, uri.clone()),
+        ("mediaFillMode", "fill".to_string()),
+        ("s", ".rect".to_string()),
+    ] {
+        shape.push_attribute((name, value.as_str()));
+    }
+    let mut location = BytesStart::new("location");
+    location.push_attribute(("value", place.as_str()));
+    let mut property = BytesStart::new("property");
+    for (name, value) in [("name", "size"), ("type", "vec2"), ("value", size.as_str())] {
+        property.push_attribute((name, value));
+    }
+    append_to_scene(
+        &mut events,
+        vec![
+            Event::Start(shape),
+            Event::Start(BytesStart::new("transform")),
+            Event::Empty(location),
+            Event::End(BytesEnd::new("transform")),
+            Event::Empty(property),
+            Event::End(BytesEnd::new("shape")),
+        ],
+    )?;
+    Ok((write(&events)?, (id, uri)))
+}
+
+/// Makes this file the project's song: in place of the one it has, keeping
+/// where that one starts, or as a new one for the whole project.
+pub fn set_song(xml: &str, media: &NewMedia) -> Result<(String, String), ImportError> {
+    let mut events = read(xml)?;
+    let scene = parse_scene(xml)?;
+    let uri = declare(&mut events, media)?;
+    let at = root(&events)?;
+    match children(&events, at, "audio").first() {
+        Some(&(a, _)) => set_attributes(
+            &mut events,
+            a,
+            &["src", "inTime", "outTime"],
+            &[("src", uri.clone())],
+        )?,
+        None => {
+            let mut audio = BytesStart::new("audio");
+            for (name, value) in [
+                ("id", unused_id(&events).to_string()),
+                ("startTime", "0".to_string()),
+                ("endTime", scene.total_time_ms.to_string()),
+                ("src", uri.clone()),
+            ] {
+                audio.push_attribute((name, value.as_str()));
+            }
+            append_to_scene(&mut events, vec![Event::Empty(audio)])?;
+        }
+    }
+    Ok((write(&events)?, uri))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -887,5 +1121,67 @@ mod tests {
         };
         let xml = paste_style(XML, &clip, &[1], want).unwrap();
         assert_eq!(effects(&parse_scene(&xml).unwrap().layers[1]), ["fx.one"]);
+    }
+}
+
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+
+    const XML: &str = r#"<scene width="1000" height="2000" totalTime="4000" fps="30"><media uri="amproj:a.png" sig="AAAA1111" type="image/png"/><shape id="1" startTime="0" endTime="4000" fillType="media" fillImage="amproj:a.png" s=".rect"/><text id="2" startTime="0" endTime="4000" fillType="color"><content>x</content></text></scene>"#;
+
+    fn file(name: &str, mime: &str, hash: &str) -> NewMedia {
+        NewMedia {
+            name: name.into(),
+            mime: mime.into(),
+            hash: hash.into(),
+            size: 3,
+            dimensions: Some((500, 500)),
+            duration_us: None,
+        }
+    }
+
+    #[test]
+    fn a_layer_takes_another_file_and_a_taken_name_gets_a_new_one() {
+        let video = file("a.png", "video/mp4", "BBBB2222CCCC");
+        let (xml, (uri, done)) = set_media(XML, &[1, 2], &video).unwrap();
+        assert_eq!((uri.as_str(), done), ("amproj:BBBB2222-a.png", 1));
+        assert!(xml.contains(r#"fillVideo="amproj:BBBB2222-a.png""#));
+        assert!(!xml.contains("fillImage"));
+        assert_eq!(parse_scene(&xml).unwrap().media.len(), 2);
+        assert!(set_media(XML, &[2], &video).is_err());
+    }
+
+    #[test]
+    fn a_layer_named_after_its_file_follows_the_new_one() {
+        let named = XML.replace(r#"<shape id="1""#, r#"<shape id="1" label="a.png""#);
+        let other = file("c.png", "image/png", "FFFF6666");
+        let (xml, _) = set_media(&named, &[1], &other).unwrap();
+        assert_eq!(parse_scene(&xml).unwrap().layers[0].label, "c.png");
+    }
+
+    #[test]
+    fn a_new_layer_goes_on_top_fitted_to_the_canvas() {
+        let photo = file("b.png", "image/png", "CCCC3333");
+        let (xml, (id, _)) = add_media_layer(XML, &photo, (1000, 4000)).unwrap();
+        let scene = parse_scene(&xml).unwrap();
+        let top = scene.layers.last().unwrap();
+        assert_eq!((top.id, top.start_time, top.end_time), (id, 1000, 4000));
+        assert_eq!(id, 3);
+        assert!(xml.contains(r#"value="500,500""#), "{xml}");
+        // The same file again is not declared twice.
+        let (xml, _) = add_media_layer(&xml, &photo, (0, 1000)).unwrap();
+        assert_eq!(parse_scene(&xml).unwrap().media.len(), 2);
+    }
+
+    #[test]
+    fn a_song_is_added_and_then_replaced() {
+        let song = file("s.mp3", "audio/mpeg", "DDDD4444");
+        let (xml, uri) = set_song(XML, &song).unwrap();
+        assert_eq!(parse_scene(&xml).unwrap().audio[0].src, uri);
+        let other = file("t.mp3", "audio/mpeg", "EEEE5555");
+        let (xml, uri) = set_song(&xml, &other).unwrap();
+        let audio = parse_scene(&xml).unwrap().audio;
+        assert_eq!((audio.len(), audio[0].src.clone()), (1, uri));
     }
 }

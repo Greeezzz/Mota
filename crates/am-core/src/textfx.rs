@@ -169,6 +169,7 @@ mod tests {
             children: Vec::new(),
             hidden: false,
             clipping_mask: false,
+            edges: Vec::new(),
         };
         layer.effects.push(Effect {
             id: id.to_string(),

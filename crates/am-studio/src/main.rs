@@ -7,11 +7,18 @@
 //!
 //! Keys: Space play/pause · ←/→ one frame · Home/End · R restart.
 
+// The released app is a window of its own, with no console behind it.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod audio;
+mod edges;
 mod export;
 mod path;
 mod raster;
 mod history;
+mod library;
+mod project;
+mod store;
 mod preview;
 mod slots;
 mod support;
@@ -37,6 +44,8 @@ use gpui::{
 pub(crate) enum Work {
     /// Open this project.
     Load(PathBuf),
+    /// Put these files in the library.
+    Add(Vec<PathBuf>),
     /// Write the project, edits and all, here.
     Save(PathBuf),
     /// Write the copied effects and movement here, to reuse later.
@@ -219,6 +228,20 @@ struct Player {
     /// The keyframe picked on the timeline: its layer, property, and the
     /// normalised time the scene stores it at.
     pub(crate) mark: Option<(u32, Prop, f32)>,
+    /// The projects on the first screen.
+    pub(crate) projects: Vec<store::Entry>,
+    /// The one that is open.
+    pub(crate) current: Option<store::Entry>,
+    pub(crate) card_thumbs: std::collections::HashMap<PathBuf, Option<Arc<RenderImage>>>,
+    /// The project whose remove button was pressed once.
+    pub(crate) confirm_remove: Option<PathBuf>,
+    /// The open project's library.
+    pub(crate) library: Vec<store::Item>,
+    pub(crate) library_thumbs: std::collections::HashMap<PathBuf, Option<Arc<RenderImage>>>,
+    /// When the last edit that is not on disk yet was made.
+    dirty: Option<Instant>,
+    saving: Option<std::thread::JoinHandle<Result<(), String>>>,
+    gpu: Option<Arc<Gpu>>,
 }
 
 /// Hands the package's media bytes to a store, keyed by content hash, so the
@@ -285,7 +308,7 @@ pub(crate) fn fetch_project(url: &str) -> Result<PathBuf, String> {
         "alight"
     };
     let out = std::env::temp_dir().join(format!("mota-import.{ext}"));
-    let output = std::process::Command::new("curl")
+    let output = am_media::quiet("curl")
         .args(["-L", "--fail", "-sS", "-o"])
         .arg(&out)
         .arg(trimmed)
@@ -513,11 +536,17 @@ fn state_of(loaded: &Loaded) -> history::State {
 
 /// The files the person has put in, described for saving.
 fn swaps_of(loaded: &Loaded) -> Vec<Swap> {
-    loaded
-        .replaced
+    swaps_of_parts(&loaded.replaced, &loaded.media)
+}
+
+fn swaps_of_parts(
+    replaced: &std::collections::BTreeMap<String, PathBuf>,
+    media: &MediaStore,
+) -> Vec<Swap> {
+    replaced
         .iter()
         .filter_map(|(uri, file)| {
-            let bytes = loaded.media.bytes(uri)?.to_vec();
+            let bytes = media.bytes(uri)?.to_vec();
             // The copy in memory is what is saved; the person's file is only
             // read for its size and length, if it is still there.
             let (dimensions, duration_us) = am_media::describe(file);
@@ -722,6 +751,7 @@ impl Player {
             None => (None, "no GPU adapter - effects disabled".to_string()),
         };
         println!("renderer: {gpu_note}");
+        let gpu = gpu.map(Arc::new);
 
         let mut player = Self {
             loaded: None,
@@ -729,7 +759,16 @@ impl Player {
             playing: true,
             last_tick: None,
             error: None,
-            preview: preview::Preview::new(gpu.map(Arc::new)),
+            preview: preview::Preview::new(gpu.clone()),
+            projects: Vec::new(),
+            current: None,
+            card_thumbs: Default::default(),
+            confirm_remove: None,
+            library: Vec::new(),
+            library_thumbs: Default::default(),
+            dirty: None,
+            saving: None,
+            gpu,
             history: None,
             seen_frames: 0,
             old_sounds: Vec::new(),
@@ -765,8 +804,10 @@ impl Player {
             mark: None,
         };
         player.start_polling(cx);
+        player.adopt_last_download();
+        player.refresh_projects();
         if let Some(p) = source {
-            player.load(&p);
+            player.import(&p);
         }
         player
     }
@@ -784,7 +825,8 @@ impl Player {
                 .update(cx, |this, cx| {
                     let drawn = this.preview.revision();
                     let fresh = std::mem::replace(&mut this.seen_frames, drawn) != drawn;
-                    if this.poll_job() || fresh {
+                    let saved = this.autosave();
+                    if this.poll_job() || fresh || saved {
                         cx.notify();
                     }
                 })
@@ -800,13 +842,8 @@ impl Player {
         let job = self.job.lock().ok().and_then(|mut slot| slot.take());
         let Some(job) = job else { return false };
         match job {
-            Ok(Work::Load(path)) => {
-                self.load(&path);
-                self.notice = Some(format!(
-                    "opened {}",
-                    path.file_name().unwrap_or_default().to_string_lossy()
-                ));
-            }
+            Ok(Work::Load(path)) => self.import(&path),
+            Ok(Work::Add(paths)) => self.drop_files(&paths, None),
             Ok(Work::Replace(uri, path)) => self.replace_media(&uri, &path),
             Ok(Work::SaveClip(path)) => {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -881,10 +918,7 @@ impl Player {
                 delay_ms: loaded.soundtrack_delay_ms,
             })
         });
-        let suggested = source
-            .file_stem()
-            .map(|stem| format!("{}.mp4", stem.to_string_lossy()))
-            .unwrap_or_else(|| "export.mp4".to_string());
+        let suggested = format!("{}.mp4", self.file_stem_for(&source));
         let job = self.job.clone();
         self.notice = Some("choosing where to save...".into());
         std::thread::spawn(move || {
@@ -1026,6 +1060,7 @@ impl Player {
             return;
         }
         history.record(state_of(loaded), typing);
+        self.dirty = Some(Instant::now());
         let now = history.now();
         self.preview.show(now.scene.clone(), now.media.clone());
     }
@@ -1056,6 +1091,7 @@ impl Player {
         let Some(loaded) = self.loaded.as_mut() else {
             return;
         };
+        self.dirty = Some(Instant::now());
         let sound_changed = loaded.soundtrack != state.soundtrack;
         self.preview.show(state.scene.clone(), state.media.clone());
         loaded.scene = (*state.scene).clone();
@@ -1214,17 +1250,31 @@ impl Player {
     }
 
     /// Asks where to save the project, on a worker thread.
+    /// What to call a file made from this project.
+    fn file_stem_for(&self, source: &std::path::Path) -> String {
+        let name = match &self.current {
+            Some(entry) => entry.meta.name.clone(),
+            None => source
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        };
+        let clean: String = name
+            .chars()
+            .filter(|c| !"<>:\"/\\|?*".contains(*c) && !c.is_control())
+            .collect();
+        match clean.trim().trim_end_matches("-mota") {
+            "" => "project".into(),
+            stem => stem.to_string(),
+        }
+    }
+
     pub(crate) fn begin_save(&mut self) {
         let Some(loaded) = &self.loaded else {
             self.notice = Some("nothing to save".into());
             return;
         };
-        let stem = loaded
-            .source
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "project".into());
-        let stem = stem.trim_end_matches("-mota").to_string();
+        let stem = self.file_stem_for(&loaded.source);
         let job = self.job.clone();
         self.notice = Some("choosing where to save...".into());
         std::thread::spawn(move || {
@@ -1320,7 +1370,8 @@ impl Player {
         std::mem::replace(&mut loaded.media, Arc::new(next)).trim();
         loaded.replaced.insert(uri.to_string(), path.to_path_buf());
         self.thumbs.remove(uri);
-        self.notice = Some(format!("put in {name}"));
+        self.add_to_library(&[path.to_path_buf()]);
+        self.notice = Some(format!("put in {}", ui::shorten(&name, 22)));
         if is_sound {
             self.reload_soundtrack(uri, path);
         }
@@ -1781,7 +1832,38 @@ impl Player {
     }
 }
 
+/// A windowed program has no console. When it was started from one (`cargo
+/// run`, or `Mota.exe --export` typed in a terminal) its messages go there.
+fn attach_to_parent_console() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn AttachConsole(process: u32) -> i32;
+        }
+        const PARENT: u32 = u32::MAX;
+        // SAFETY: takes no pointers; failing just means there is no console.
+        unsafe {
+            AttachConsole(PARENT);
+        }
+    }
+}
+
+/// Started by double-click there is nowhere to see a crash, so it is also
+/// written beside the projects.
+fn log_crashes() {
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let dir = store::data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("crash.log"), format!("{info}\n"));
+        before(info);
+    }));
+}
+
 fn main() {
+    attach_to_parent_console();
+    log_crashes();
     // Flags anywhere, one positional project path. Reading the source with
     // `args.next()` before parsing made `--import-url <link>` open a file called
     // "--import-url".
@@ -1869,10 +1951,21 @@ fn main() {
                 let player = cx.new(|cx| Player::new(source.clone(), cx));
                 let handle = player.read(cx).root_focus.clone();
                 window.focus(&handle);
+                let closing = player.clone();
+                window.on_window_should_close(cx, move |_, cx| {
+                    closing.update(cx, |player, _| player.flush());
+                    true
+                });
                 player
             },
         )
         .unwrap();
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
         cx.activate(true);
     });
 }

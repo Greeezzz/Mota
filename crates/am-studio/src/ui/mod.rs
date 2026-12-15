@@ -4,6 +4,8 @@
 //! free function so it stays readable. All of them read the same `Player`, and
 //! the only state they write is the playhead and the selection.
 
+mod library;
+mod projects;
 mod style_sheet;
 pub mod theme;
 pub mod timeline;
@@ -16,6 +18,9 @@ use theme as t;
 
 /// Builds the whole window.
 pub fn render(player: &mut Player, window: &mut Window, cx: &mut Context<Player>) -> gpui::Div {
+    if player.loaded.is_none() {
+        return projects::render(player, window, cx);
+    }
     player.tick();
     let typing = [&player.text_focus, &player.size_focus, &player.color_focus]
         .iter()
@@ -42,6 +47,7 @@ pub fn render(player: &mut Player, window: &mut Window, cx: &mut Context<Player>
     player.last_image = picture.clone();
     if player.media_tab {
         player.make_thumbnails();
+        player.make_library_thumbs();
     }
 
     div()
@@ -149,7 +155,17 @@ pub fn render(player: &mut Player, window: &mut Window, cx: &mut Context<Player>
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .child(div().flex_1().min_h_0().child(canvas(player, picture, cx)))
+                        .child(library::droppable(
+                            div()
+                                .id("canvas-drop")
+                                .flex_1()
+                                .min_h_0()
+                                .flex()
+                                .flex_col()
+                                .child(canvas(player, picture, cx)),
+                            library::Target::New,
+                            cx,
+                        ))
                         .child(transport(player, cx)),
                 )
                 .child(inspector(player, cx)),
@@ -163,10 +179,9 @@ pub fn render(player: &mut Player, window: &mut Window, cx: &mut Context<Player>
 
 fn header(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
     let name = player
-        .loaded
+        .current
         .as_ref()
-        .and_then(|l| l.source.file_name())
-        .map(|f| f.to_string_lossy().to_string())
+        .map(|entry| entry.meta.name.clone())
         .unwrap_or_else(|| "no project".to_string());
     let meta = player
         .loaded
@@ -212,6 +227,12 @@ fn header(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
                 .child("Mota"),
         )
         .child(div().w(px(1.0)).h(px(16.0)).bg(t::border()))
+        .child(
+            button("to-projects", "‹ Projects").on_click(cx.listener(|this, _, _, cx| {
+                this.close_project();
+                cx.notify();
+            })),
+        )
         .child(
             div()
                 .text_xs()
@@ -370,6 +391,23 @@ fn header(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
 }
 
 // ---------------------------------------------------------------- shared bits
+
+/// A plain bordered button.
+fn button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .h(px(28.0))
+        .px_3()
+        .flex()
+        .items_center()
+        .rounded_sm()
+        .border_1()
+        .border_color(t::border())
+        .text_color(t::text())
+        .text_xs()
+        .hover(|st| st.bg(t::elevated()))
+        .child(label)
+}
 
 /// The layer's own name, or something a person can recognise when it has none:
 /// a text layer's first line beats its id.
@@ -558,7 +596,7 @@ fn layers_panel(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
         {
             row = row.child(warn_mark());
         }
-        list = list.child(row);
+        list = list.child(library::droppable(row, library::Target::Layer(id), cx));
     }
 
     div().flex_1().min_h_0().flex().flex_col().child(list)
@@ -635,8 +673,9 @@ fn media_panel(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
         return div().flex_1().min_h_0().flex().flex_col().child(list);
     };
 
+    list = list.child(library::section(player, cx));
     let media = crate::slots::media_slots(&loaded.scene, &loaded.media);
-    list = list.child(section(&format!("MEDIA  {}", media.len())));
+    list = list.child(section(&format!("IN THIS PROJECT  {}", media.len())));
     for (i, slot) in media.into_iter().enumerate() {
         let what = match slot.kind {
             SlotKind::Photo => "Photo",
@@ -669,8 +708,8 @@ fn media_panel(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
             }),
         };
         let (layer, at, uri, kind) = (slot.layer, slot.at_ms, slot.uri.clone(), slot.kind);
-        list = list.child(
-            div()
+        let drop_on = library::Target::Slot(uri.clone());
+        let row = div()
                 .id(("slot", i))
                 .h(px(56.0))
                 .px_2()
@@ -720,8 +759,8 @@ fn media_panel(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
                             this.begin_replace(uri.clone(), kind);
                             cx.notify();
                         })),
-                ),
-        );
+                );
+        list = list.child(library::droppable(row, drop_on, cx));
     }
 
     let texts = crate::slots::text_slots(&loaded.scene);
@@ -867,7 +906,7 @@ fn canvas(
         Some(picture) => frame.child(img(picture).object_fit(ObjectFit::Contain).size_full()),
         None => frame.child(div().text_xs().text_color(t::muted()).child(
             player.error.clone().unwrap_or_else(|| {
-                "pass a preset .xml or a project .alight on the command line".to_string()
+                "Drawing the preview…".to_string()
             }),
         )),
     })

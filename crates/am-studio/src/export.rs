@@ -7,7 +7,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Instant;
 
 use am_core::scene::Scene;
@@ -61,7 +61,7 @@ pub fn run(
         }
     }
 
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = am_media::quiet("ffmpeg");
     cmd.args(["-y", "-loglevel", "error"]);
     cmd.args(["-f", "rawvideo"])
         .args(["-pixel_format", "rgba"])
@@ -229,7 +229,7 @@ mod tests {
     #[ignore = "needs ffmpeg on PATH"]
     fn the_soundtrack_reaches_the_file() {
         let tone = std::env::temp_dir().join("am-export-tone.m4a");
-        let made = Command::new("ffmpeg")
+        let made = am_media::quiet("ffmpeg")
             .args(["-y", "-loglevel", "error", "-f", "lavfi"])
             .args(["-i", "sine=frequency=440:duration=2"])
             .args(["-c:a", "aac"])
@@ -255,7 +255,7 @@ mod tests {
         };
         run(&scene, &store, gpu.as_ref(), &opts, Some(&audio)).expect("exports");
 
-        let probe = Command::new("ffprobe")
+        let probe = am_media::quiet("ffprobe")
             .args(["-v", "error", "-select_streams", "a"])
             .args(["-show_entries", "stream=codec_name"])
             .args(["-of", "csv=p=0"])

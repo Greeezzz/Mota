@@ -128,7 +128,8 @@ impl Easing {
                 warp,
                 tilt,
             } => random(*frequency, *magnitude, *seed, *attenuation, *warp, *tilt, t),
-            Easing::Reversed(inner) => 1.0 - inner.interpolate(t),
+            // The same curve run from the other end, so it still goes 0 to 1.
+            Easing::Reversed(inner) => 1.0 - inner.interpolate(1.0 - t),
         }
     }
 
@@ -743,17 +744,14 @@ mod tests {
     }
 
     #[test]
-    fn reversed_is_complement() {
-        let inner = Easing::CubicBezier {
-            p1x: 0.42,
-            p1y: 0.0,
-            p2x: 1.0,
-            p2y: 1.0,
-        };
-        let rev = Easing::Reversed(Box::new(inner.clone()));
-        for i in 0..=10 {
-            let t = i as f32 / 10.0;
-            assert!((rev.interpolate(t) - (1.0 - inner.interpolate(t))).abs() < 1e-6);
+    fn reversed_is_the_curve_from_the_other_end() {
+        let inner = Easing::from_serialized("elastic 0.5 1.0 0.0 1.0");
+        let rev = Easing::from_serialized("reverse elastic 0.5 1.0 0.0 1.0");
+        assert!(rev.interpolate(0.0).abs() < 1e-2, "{}", rev.interpolate(0.0));
+        assert!((rev.interpolate(1.0) - 1.0).abs() < 1e-2);
+        for i in 0..=20 {
+            let t = i as f32 / 20.0;
+            assert!((rev.interpolate(t) - (1.0 - inner.interpolate(1.0 - t))).abs() < 1e-6);
         }
     }
 

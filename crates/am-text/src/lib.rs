@@ -15,7 +15,7 @@
 pub mod shape;
 
 pub use shape::{
-    layout, layout_styled, rasterize, rasterize_block, rasterize_block_styled, shape as shape_text,
+    at_weight, layout, layout_styled, rasterize, rasterize_block, rasterize_block_styled, shape as shape_text,
     CharStyle, LaidOut, PlacedGlyph, Shaped, TextLine, TextMask,
 };
 
@@ -1047,7 +1047,6 @@ mod tests {
     #[ignore = "needs network"]
     fn a_google_font_can_be_fetched_and_then_resolved() {
         use std::process::Command;
-
         let spec = FontSpec::parse("googlefonts?name=Shippori+Mincho&weight=400");
         let css = Command::new("curl")
             .args(["-sL", "-A", "Mozilla/4.0", &spec.css_url()])

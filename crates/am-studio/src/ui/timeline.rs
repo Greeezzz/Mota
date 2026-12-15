@@ -8,6 +8,7 @@ use std::rc::Rc;
 
 use gpui::{div, prelude::*, px, relative, Bounds, Context, MouseButton, Pixels};
 
+use super::library::{droppable, Target};
 use super::{
     display_name, flatten, font_missing, kind_badge, shorten, theme as t, timecode, warn_mark,
 };
@@ -111,7 +112,7 @@ pub fn render(player: &mut Player, cx: &mut Context<Player>) -> gpui::Div {
         if font_missing(missing, layer) {
             name = name.child(warn_mark());
         }
-        names = names.child(name);
+        names = names.child(droppable(name, Target::Layer(id), cx));
 
         let start = (layer.start_time as f64 / total).clamp(0.0, 1.0) as f32;
         let end = (layer.end_time as f64 / total).clamp(0.0, 1.0) as f32;
@@ -191,7 +192,7 @@ pub fn render(player: &mut Player, cx: &mut Context<Player>) -> gpui::Div {
                     })),
             );
         }
-        lanes = lanes.child(lane);
+        lanes = lanes.child(droppable(lane, Target::Layer(id), cx));
     }
 
     // Scrub: the ruler records its own bounds, because a click's position is
@@ -297,6 +298,22 @@ pub fn render(player: &mut Player, cx: &mut Context<Player>) -> gpui::Div {
                 .flex_col()
                 .child(ruler_row)
                 .child(scroll)
+                .child(droppable(
+                    div()
+                        .id("tl-new-layer")
+                        .h(px(22.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .border_t_1()
+                        .border_color(t::border())
+                        .text_size(px(10.0))
+                        .text_color(t::faint())
+                        .child("drop a photo or video here to add a layer at the playhead"),
+                    Target::New,
+                    cx,
+                ))
                 // Drawn over ruler and lanes; it has no handlers, so clicks
                 // pass through to them.
                 .child(

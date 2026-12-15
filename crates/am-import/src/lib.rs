@@ -14,8 +14,7 @@
 use am_core::keyframe::{Animated, Color, Keyframe};
 use am_core::scene::{
     BrushContent, BrushStroke, Effect, Fill, Gradient, GradientKind, Layer, LayerKind, MediaRef,
-    PropValue, Scene, TextAlign, TextContent, Transform,
-};
+    PropValue, Scene, TextAlign, TextContent, Transform, Edge, EdgeDirection, EdgeKind};
 use am_core::Easing;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
@@ -49,7 +48,79 @@ impl std::error::Error for ImportError {}
 enum KfSink {
     EffectProp,
     Transform(&'static str),
+    /// A channel of the layer's last `<border>` or `<shadow>`.
+    Edge(&'static str),
     None,
+}
+
+/// The `<border>` or `<shadow>` element, if this is one Mota draws.
+fn edge_from(name: &str, e: &quick_xml::events::BytesStart) -> Option<Edge> {
+    if attr(e, "enabled").is_some_and(|v| v == "false") {
+        return None;
+    }
+    let kind = match name {
+        "border" => EdgeKind::Border,
+        "shadow" => EdgeKind::Shadow,
+        _ => return None,
+    };
+    let direction = match attr(e, "direction").as_deref() {
+        Some("centered") => EdgeDirection::Centered,
+        Some("outside") => EdgeDirection::Outside,
+        Some("inside") => EdgeDirection::Inside,
+        _ if kind == EdgeKind::Shadow => EdgeDirection::Outside,
+        _ => EdgeDirection::Inside,
+    };
+    Some(Edge::new(kind, direction))
+}
+
+/// One channel element of a border or shadow. Its value may be on it, or come
+/// after it as keyframes, which `sink` then collects.
+fn edge_channel(stack: &mut [Layer], name: &str, e: &quick_xml::events::BytesStart) -> KfSink {
+    let channel = match name {
+        "color" => "color",
+        "size" => "size",
+        "alpha" | "opacity" => "alpha",
+        "offset" => "offset",
+        _ => return KfSink::None,
+    };
+    if let (Some(edge), Some(value)) = (
+        stack.last_mut().and_then(|l| l.edges.last_mut()),
+        attr(e, "value"),
+    ) {
+        match channel {
+            "color" => {
+                if let Some(c) = Color::from_hex(&value) {
+                    edge.color = Animated::Static(c);
+                }
+            }
+            "size" => edge.size = Animated::Static(value.trim().parse().unwrap_or(0.0)),
+            "alpha" => edge.alpha = Animated::Static(value.trim().parse().unwrap_or(1.0)),
+            _ => edge.offset = Animated::Static(point2(&value, [0.0, 0.0])),
+        }
+    }
+    KfSink::Edge(channel)
+}
+
+fn push_edge_kf(edge: &mut Edge, channel: &str, k: RawKf) {
+    match channel {
+        "color" => {
+            let v = Color::from_hex(&k.value).unwrap_or_default();
+            keyframed(&mut edge.color).push(Keyframe::new(k.time, v).with_easing(k.easing));
+        }
+        "offset" => {
+            let v = point2(&k.value, [0.0, 0.0]);
+            keyframed(&mut edge.offset).push(Keyframe::new(k.time, v).with_easing(k.easing));
+        }
+        _ => {
+            let v = k.value.trim().parse().unwrap_or(0.0);
+            let into = if channel == "size" {
+                &mut edge.size
+            } else {
+                &mut edge.alpha
+            };
+            keyframed(into).push(Keyframe::new(k.time, v).with_easing(k.easing));
+        }
+    }
 }
 
 /// Transform channel name to the field it fills.
@@ -108,6 +179,8 @@ pub fn parse_scene(xml: &str) -> Result<Scene, ImportError> {
     // original writes it on the stroke's parent as often as on the path.
     let mut brush_width = 1.0f32;
     let mut sink = KfSink::None;
+    // Inside `<border>` or `<shadow>`, `color` and `size` mean the edge's.
+    let mut in_edge = false;
 
     loop {
         let ev = match reader.read_event() {
@@ -119,7 +192,17 @@ pub fn parse_scene(xml: &str) -> Result<Scene, ImportError> {
 
             Event::Start(e) => {
                 let name = tag_name(e.name().as_ref());
+                if in_edge && name != "kf" {
+                    sink = edge_channel(&mut stack, &name, &e);
+                    continue;
+                }
                 match name.as_str() {
+                    "border" | "shadow" => {
+                        if let (Some(l), Some(edge)) = (stack.last_mut(), edge_from(&name, &e)) {
+                            l.edges.push(edge);
+                            in_edge = true;
+                        }
+                    }
                     "scene" => match scene.as_mut() {
                         Some(_) => nesting.push((scene_from_attrs(&e), stack.len())),
                         None => scene = Some(scene_from_attrs(&e)),
@@ -243,7 +326,17 @@ pub fn parse_scene(xml: &str) -> Result<Scene, ImportError> {
 
             Event::Empty(e) => {
                 let name = tag_name(e.name().as_ref());
+                if in_edge && name != "kf" {
+                    edge_channel(&mut stack, &name, &e);
+                    continue;
+                }
                 match name.as_str() {
+                    // With nothing inside, it is the app's starting one.
+                    "border" | "shadow" => {
+                        if let (Some(l), Some(edge)) = (stack.last_mut(), edge_from(&name, &e)) {
+                            l.edges.push(edge);
+                        }
+                    }
                     "effect" => {
                         in_effect = true;
                         push_effect(&mut stack, &e);
@@ -351,6 +444,14 @@ pub fn parse_scene(xml: &str) -> Result<Scene, ImportError> {
 
             Event::End(e) => {
                 let name = tag_name(e.name().as_ref());
+                if in_edge {
+                    match name.as_str() {
+                        "border" | "shadow" => in_edge = false,
+                        _ => {}
+                    }
+                    sink = KfSink::None;
+                    continue;
+                }
                 match name.as_str() {
                     "content" => {
                         if let Some(l) = stack.last_mut() {
@@ -423,7 +524,12 @@ fn attach_layer(
 fn attr(e: &BytesStart<'_>, key: &str) -> Option<String> {
     for a in e.attributes().flatten() {
         if a.key.as_ref() == key.as_bytes() {
-            return Some(String::from_utf8_lossy(&a.value).to_string());
+            // `&amp;` in the file is `&` in the value: a font is named
+            // `googlefonts?name=Roboto&weight=700`.
+            return Some(match a.unescape_value() {
+                Ok(value) => value.into_owned(),
+                Err(_) => String::from_utf8_lossy(&a.value).into_owned(),
+            });
         }
     }
     None
@@ -551,6 +657,7 @@ fn layer_from_attrs(e: &BytesStart<'_>, tag: &str) -> Layer {
         effects: Vec::new(),
         children: Vec::new(),
         hidden: attr(e, "hidden").map(|v| v == "true").unwrap_or(false),
+        edges: Vec::new(),
         clipping_mask: attr(e, "clippingMask")
             .map(|v| v == "true")
             .unwrap_or(false),
@@ -703,6 +810,11 @@ fn apply_keyframe(stack: &mut [Layer], sink: KfSink, k: RawKf) {
             }
         }
         KfSink::Transform(channel) => push_transform_kf(&mut layer.transform, channel, k),
+        KfSink::Edge(channel) => {
+            if let Some(edge) = layer.edges.last_mut() {
+                push_edge_kf(edge, channel, k);
+            }
+        }
         KfSink::None => {}
     }
 }
@@ -811,6 +923,12 @@ fn sort_all_keyframes(scene: &mut Scene) {
     }
     fn visit(l: &mut Layer) {
         sort_transform(&mut l.transform);
+        for e in &mut l.edges {
+            sort(&mut e.color);
+            sort(&mut e.size);
+            sort(&mut e.alpha);
+            sort(&mut e.offset);
+        }
         for e in &mut l.effects {
             for (_, p) in &mut e.properties {
                 sort_prop(p);
@@ -1351,5 +1469,49 @@ mod tests {
         assert_eq!(scene.layers[0].transform.sample(0.0).z, 30.0);
         assert_eq!(scene.layers[1].transform.sample(1.0).z, -50.0);
         assert!(scene.layers[2].transform.z.keyframes().is_empty());
+    }
+
+    #[test]
+    fn a_border_and_a_shadow_are_read_apart_from_the_text() {
+        let xml = r##"<scene width="100" height="100" totalTime="1000">
+  <text id="1" startTime="0" endTime="1000" size="18.0" fillType="color">
+    <shadow direction="outside"><size value="15.000000" /></shadow>
+    <border direction="outside"><color value="#ffff0000" /><size><kf t="0" v="2" /><kf t="1" v="8" /></size></border>
+    <content>halo</content>
+  </text>
+  <shape id="2" startTime="0" endTime="1000" fillType="color" s=".rect"><shadow /><fillColor value="#ff00ff00" /></shape>
+</scene>"##;
+        let scene = parse_scene(xml).expect("parses");
+        let text = &scene.layers[0];
+        assert_eq!(text.edges.len(), 2);
+        assert_eq!(text.edges[0].size, Animated::Static(15.0));
+        assert_eq!(text.edges[0].offset, Animated::Static([3.0, 3.0]));
+        assert_eq!(text.edges[1].kind, EdgeKind::Border);
+        assert_eq!(text.edges[1].size.keyframes().len(), 2);
+        match &text.kind {
+            LayerKind::Text(t) => {
+                assert_eq!(t.content, "halo");
+                assert_eq!(t.size, Animated::Static(18.0));
+            }
+            other => panic!("{other:?}"),
+        }
+        let shape = &scene.layers[1];
+        assert_eq!(shape.edges.len(), 1);
+        assert!(matches!(shape.fill, Fill::Color(_)));
+    }
+}
+
+#[cfg(test)]
+mod attribute_tests {
+    #[test]
+    fn an_escaped_ampersand_in_an_attribute_is_read_back() {
+        let element = quick_xml::events::BytesStart::from_content(
+            r#"text font="googlefonts?name=Roboto&amp;weight=700""#,
+            4,
+        );
+        assert_eq!(
+            super::attr(&element, "font").as_deref(),
+            Some("googlefonts?name=Roboto&weight=700")
+        );
     }
 }

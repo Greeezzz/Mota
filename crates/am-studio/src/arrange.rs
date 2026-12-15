@@ -168,7 +168,7 @@ impl Player {
 
     /// Runs a change to the project's XML. A failure is said and changes
     /// nothing.
-    fn restructure<T>(
+    pub(crate) fn restructure<T>(
         &mut self,
         change: impl FnOnce(&str) -> Result<(String, T), ImportError>,
     ) -> Option<T> {

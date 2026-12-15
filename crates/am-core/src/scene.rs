@@ -366,6 +366,61 @@ pub struct Layer {
     /// shows. The original applies it to the element underneath, i.e. the
     /// previous sibling in z-order, not to the whole composite.
     pub clipping_mask: bool,
+    /// `<border>` and `<shadow>`: what is drawn around the layer's own shape.
+    pub edges: Vec<Edge>,
+}
+
+/// Where a border sits against the outline it follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EdgeDirection {
+    #[default]
+    Inside,
+    Centered,
+    Outside,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdgeKind {
+    Border,
+    Shadow,
+}
+
+/// One `<border>` or `<shadow>`. Sizes and offsets are in project pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Edge {
+    pub kind: EdgeKind,
+    pub direction: EdgeDirection,
+    pub color: Animated<Color>,
+    /// Border width, or how soft a shadow is.
+    pub size: Animated<f32>,
+    pub alpha: Animated<f32>,
+    pub offset: Animated<[f32; 2]>,
+}
+
+impl Edge {
+    /// What the app starts one with; the file only writes what differs.
+    pub fn new(kind: EdgeKind, direction: EdgeDirection) -> Self {
+        let (color, size, offset) = match kind {
+            EdgeKind::Shadow => (Color::rgba(0.0, 0.0, 0.0, 1.0), 4.0, [3.0, 3.0]),
+            EdgeKind::Border => (
+                Color::rgba(1.0, 1.0, 1.0, 1.0),
+                if direction == EdgeDirection::Centered {
+                    4.0
+                } else {
+                    6.0
+                },
+                [0.0, 0.0],
+            ),
+        };
+        Self {
+            kind,
+            direction,
+            color: Animated::Static(color),
+            size: Animated::Static(size),
+            alpha: Animated::Static(1.0),
+            offset: Animated::Static(offset),
+        }
+    }
 }
 
 impl Layer {
@@ -579,6 +634,7 @@ mod tests {
             children: Vec::new(),
             hidden: false,
             clipping_mask: false,
+            edges: Vec::new(),
         }
     }
 

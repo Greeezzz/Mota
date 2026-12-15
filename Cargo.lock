@@ -146,6 +146,7 @@ dependencies = [
  "rayon",
  "rfd",
  "rodio",
+ "sha1_smol",
  "zip",
 ]
 

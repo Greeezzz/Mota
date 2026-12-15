@@ -833,11 +833,15 @@ pub enum PixelEffect {
         invert: bool,
         key: [f32; 3],
     },
-    /// `a`: threshold, feather, invert switch.
+    /// `lumakey` (version 1: one threshold, in `low`), `lumakey2` and
+    /// `lumakey3` (a band from `low` to `high`).
     LumaKey {
-        threshold: f32,
+        version: u8,
+        low: f32,
+        high: f32,
         feather: f32,
         invert: bool,
+        weighted: bool,
     },
     /// `a`: angle degrees, radius fraction, centre x, centre y.
     SpinBlur {
@@ -1022,10 +1026,14 @@ pub enum PixelEffect {
         alpha: f32,
         tint: [f32; 3],
     },
-    /// `a`: angle degrees, axis (0 vertical, 1 horizontal), crop, 0.
+    /// `a`: angle degrees, axis degrees (0 turns about the upright axis, 90
+    /// about the level one), crop, distance. `b`: pivot, percent of the box.
     Flip {
         angle: f32,
         axis: f32,
+        crop: f32,
+        distance: f32,
+        pivot: [f32; 2],
     },
     /// `a`: strength, radius, centre x, centre y.
     Squeeze {
@@ -2041,14 +2049,22 @@ pub fn apply_one(
             comp,
         ),
         PixelEffect::LumaKey {
-            threshold,
+            version,
+            low,
+            high,
             feather,
             invert,
+            weighted,
         } => apply_color(
             gpu,
             input,
             ColorKind::LumaKey,
-            ColorParams::new([threshold, feather, flag(invert), 0.0]),
+            ColorParams::new([low, high, feather, flag(invert)]).with_b([
+                flag(weighted),
+                f32::from(version),
+                0.0,
+                0.0,
+            ]),
             comp,
         ),
         PixelEffect::HalftoneDots {
@@ -3160,11 +3176,19 @@ pub fn apply_one(
                 .with_color([tint[0], tint[1], tint[2], 0.0]),
             comp,
         ),
-        PixelEffect::Flip { angle, axis } => apply_color(
+        PixelEffect::Flip {
+            angle,
+            axis,
+            crop,
+            distance,
+            pivot,
+        } => apply_color(
             gpu,
             input,
             ColorKind::Flip,
-            ColorParams::new([angle, axis, 0.0, 0.0]),
+            ColorParams::new([angle, axis, crop, distance])
+                .with_b([pivot[0], pivot[1], 0.0, 0.0])
+                .with_layer(layer),
             comp,
         ),
         PixelEffect::Squeeze {

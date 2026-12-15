@@ -116,7 +116,64 @@ struct Ctx {
 
 /// Where a layer's own keyframes and transform effects put it at `ms`.
 fn layer_pose(layer: &Layer, ctx: &Ctx, ms: f64) -> am_core::TransformSample {
-    let t = layer.held_time(ms);
+    pose_at(
+        layer,
+        ctx,
+        layer.held_time(ms),
+        layer.local_seconds(ms),
+    )
+}
+
+/// Whether the layer's movement began before the layer does. That is what
+/// cutting an animated layer into pieces leaves behind: each piece keeps the
+/// whole animation, with keyframes outside its own window.
+fn moving_before_it_starts(layer: &Layer) -> bool {
+    fn earlier<T>(a: &am_core::Animated<T>) -> bool {
+        matches!(a, am_core::Animated::Keyframed(k) if k.first().is_some_and(|k| k.time < 0.0))
+    }
+    let t = &layer.transform;
+    earlier(&t.location)
+        || earlier(&t.scale)
+        || earlier(&t.rotation)
+        || earlier(&t.anchor)
+        || earlier(&t.z)
+}
+
+/// Whether there is a real frame before the layer's first one to compare with.
+/// Alight Motion reads a parented layer's previous frame through its parent,
+/// which was already there, and a cut piece has keyframes before its start.
+fn has_a_past(layer: &Layer) -> bool {
+    layer.parent.is_some() || moving_before_it_starts(layer)
+}
+
+/// The other moment motion blur compares with: the frame before. A piece cut
+/// out of a longer animation was already moving then, even on its first frame.
+/// A layer with no such past looks one frame ahead there instead.
+fn blur_reference_ms(layer: &Layer, ms: f64, frame_ms: f64) -> f64 {
+    if has_a_past(layer) || ms - frame_ms >= layer.start_time as f64 {
+        ms - frame_ms
+    } else {
+        ms + frame_ms
+    }
+}
+
+/// Where the layer is at `other_ms`. Before its start, a layer with a past is
+/// read from its keyframes there rather than held at its first moment.
+fn pose_one_frame_away(
+    layer: &Layer,
+    ctx: &Ctx,
+    ms: f64,
+    other_ms: f64,
+) -> am_core::TransformSample {
+    if other_ms < layer.start_time as f64 && other_ms < ms && has_a_past(layer) {
+        let seconds = (other_ms - layer.start_time as f64) / 1000.0;
+        pose_at(layer, ctx, layer.keyframe_t(other_ms), seconds)
+    } else {
+        layer_pose(layer, ctx, other_ms)
+    }
+}
+
+fn pose_at(layer: &Layer, ctx: &Ctx, t: f32, seconds: f64) -> am_core::TransformSample {
     let mut xf = layer.transform.sample(t);
     // Transform effects move the layer before it is drawn, so they need the
     // same debug switch the pixel chain has.
@@ -126,7 +183,7 @@ fn layer_pose(layer: &Layer, ctx: &Ctx, ms: f64) -> am_core::TransformSample {
         .filter(|effect| !skipped_for_debug(&effect.id))
         .cloned()
         .collect();
-    let env = am_core::Env::new(layer.local_seconds(ms), layer_duration_secs(layer), ctx.fps);
+    let env = am_core::Env::new(seconds, layer_duration_secs(layer), ctx.fps);
     am_core::apply_transform_effects(&effects, &mut xf, &env, t);
     // The path effects are the same kind of thing, but they need the layer's
     // own geometry, which the scripts do not get handed.
@@ -366,17 +423,14 @@ fn draw_layers(
 
         // Motion blur is the one effect whose parameters are not in the file: it
         // blurs by how far the layer moved in one frame, so the same placement
-        // is worked out again a frame away. The blur is centred, so which side
-        // that frame is on does not matter.
+        // is worked out again a frame away: the frame before. A piece cut out
+        // of a longer animation was already moving then, even on its first
+        // frame. A layer with no such past looks one frame ahead instead.
         let frame_ms = 1000.0 / if ctx.fps > 0.0 { ctx.fps } else { 30.0 };
-        let other_ms = if playhead_ms - frame_ms >= layer.start_time as f64 {
-            playhead_ms - frame_ms
-        } else {
-            playhead_ms + frame_ms
-        };
+        let other_ms = blur_reference_ms(layer, playhead_ms, frame_ms);
         let before = if layer.effects.iter().any(|e| is_motion_blur(&e.id)) {
             let (chain, depth_before) = parent_pose(layers, layer, ctx, other_ms);
-            let mut xf_before = layer_pose(layer, ctx, other_ms);
+            let mut xf_before = pose_one_frame_away(layer, ctx, playhead_ms, other_ms);
             if let Some(parts) = &parts {
                 apply_parts(parts, index, layers.len(), &mut xf_before);
             }
@@ -674,9 +728,17 @@ fn text_picture(text: &TextContent, t: f32, style: TextStyle) -> Option<std::syn
                 "Liberation Sans",
             ]
             .iter()
-            .find_map(|name| store.resolve(&am_text::FontSpec::parse(name)))
+            // The stand-in is as heavy and as slanted as the one wanted.
+            .find_map(|name| {
+                store.resolve(&am_text::FontSpec {
+                    weight: spec.weight,
+                    italic: spec.italic,
+                    ..am_text::FontSpec::parse(name)
+                })
+            })
         })
     }?;
+    let _weight = am_text::at_weight(spec.weight);
     let align = text.align;
     // The original leaves `wrapWidth` at 0 when the preset does not wrap.
     let wrap = text.wrap_width.filter(|w| *w > 0.5);
@@ -1363,7 +1425,8 @@ fn draw_one(
         Vec::new()
     };
     let bounds = bbox(&poly);
-    let draw = |frame: &mut Frame| match (&picture, color) {
+    // `at` shifts the drawing, for a buffer with room around the canvas.
+    let draw_at = |frame: &mut Frame, at: [f32; 2]| match (&picture, color) {
         (Some(image), _) => {
             // The picture is mapped through the layer's own inverse transform,
             // so rotation and scale carry the texture with them. A text mask
@@ -1371,23 +1434,44 @@ fn draw_one(
             // one cached mask serves every colour.
             // A tiled layer repeats for as far as the frame goes, wherever
             // the layer itself has been moved to.
-            let (w, h) = (ctx.canvas_w as f32, ctx.canvas_h as f32);
+            let (w, h) = (frame.width as f32, frame.height as f32);
             let everywhere = [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]];
+            let moved = shifted(&points, at);
             let points: &[[f32; 2]] = if tile.is_some() {
                 &everywhere
             } else {
-                &points
+                &moved
             };
             draw_image(
-                frame, points, bounds, canvas_mat, image, tint, opacity, cover, tile,
+                frame,
+                points,
+                bounds,
+                Mat::translate(at).mul(canvas_mat),
+                image,
+                tint,
+                opacity,
+                cover,
+                tile,
             );
         }
-        (None, Some(color)) => match gradient {
-            Some(grad) => draw_gradient(frame, &points, bounds, canvas_mat, grad, opacity),
-            None => fill_polygon(frame, &points, color, opacity),
-        },
+        (None, Some(color)) => {
+            let points = shifted(&points, at);
+            match gradient {
+                Some(grad) => {
+                    let mat = Mat::translate(at).mul(canvas_mat);
+                    draw_gradient(frame, &points, bounds, mat, grad, opacity)
+                }
+                None => fill_polygon(frame, &points, color, opacity),
+            }
+        }
         (None, None) => {}
     };
+
+    let draw = |frame: &mut Frame| draw_at(frame, [0.0, 0.0]);
+
+    // Sizes of borders and shadows are in project pixels, whatever the
+    // layer's own scale.
+    let edges = crate::edges::of(layer, t, ctx.scale);
 
     match gpu {
         Some(gpu) if !chain.is_empty() => {
@@ -1402,25 +1486,56 @@ fn draw_one(
                 .iter()
                 .any(am_render::needs_backdrop)
                 .then(|| gpu.upload(canvas));
-            let effected = am_render::apply_chain(
-                gpu,
-                gpu.upload(&layer_frame),
-                &chain,
-                bounds,
-                comp.as_ref(),
-            );
-            composite(canvas, &gpu.read(&effected), layer.blend, ctx.bg);
+            // A turned card brings into view parts of the layer that were off
+            // the canvas, so that pass gets a buffer with room around it.
+            let turns = matches!(chain.first(), Some(PixelEffect::Flip { .. }));
+            let (input, rest) = if turns {
+                let (mx, my) = (ctx.canvas_w / 4, ctx.canvas_h / 4);
+                let (w, h) = (ctx.canvas_w + 2 * mx, ctx.canvas_h + 2 * my);
+                let at = [mx as f32, my as f32];
+                let mut roomy = Frame::new(w, h);
+                draw_at(&mut roomy, at);
+                let box_ = layer_box(&poly, |p| Mat::translate(at).mul(canvas_mat).apply(p), w, h);
+                let turned =
+                    am_render::apply_chain(gpu, gpu.upload(&roomy), &chain[..1], box_, None);
+                (
+                    gpu.upload(&cropped(&gpu.read(&turned), mx, my, ctx)),
+                    &chain[1..],
+                )
+            } else {
+                (gpu.upload(&layer_frame), &chain[..])
+            };
+            let effected = am_render::apply_chain(gpu, input, rest, bounds, comp.as_ref());
+            let mut done = gpu.read(&effected);
+            crate::edges::apply(&mut done, &edges);
+            composite(canvas, &done, layer.blend, ctx.bg);
         }
         // A blended layer cannot be painted straight onto the canvas: it has to
         // meet the backdrop through its curve, so it is drawn aside first even
         // when it has no effects.
-        _ if layer.blend != am_core::Blend::Normal => {
+        _ if layer.blend != am_core::Blend::Normal || !edges.is_empty() => {
             let mut layer_frame = Frame::new(ctx.canvas_w, ctx.canvas_h);
             draw(&mut layer_frame);
+            crate::edges::apply(&mut layer_frame, &edges);
             composite(canvas, &layer_frame, layer.blend, ctx.bg);
         }
         _ => draw(canvas),
     }
+}
+
+fn shifted(points: &[[f32; 2]], by: [f32; 2]) -> Vec<[f32; 2]> {
+    points.iter().map(|p| [p[0] + by[0], p[1] + by[1]]).collect()
+}
+
+/// The canvas-sized middle of a buffer that has `mx`, `my` of room around it.
+fn cropped(frame: &Frame, mx: u32, my: u32, ctx: &Ctx) -> Frame {
+    let mut out = Frame::new(ctx.canvas_w, ctx.canvas_h);
+    let (row, stride) = (ctx.canvas_w as usize * 4, frame.width as usize * 4);
+    for y in 0..ctx.canvas_h as usize {
+        let from = (y + my as usize) * stride + mx as usize * 4;
+        out.data[y * row..(y + 1) * row].copy_from_slice(&frame.data[from..from + row]);
+    }
+    out
 }
 
 /// Axis-aligned bounds of a polygon in layer-local coordinates.
@@ -2932,6 +3047,12 @@ fn pixel_effects(
                 EffectKind::Flip => PixelEffect::Flip {
                     angle: float("angle", 0.0),
                     axis: float("axis", 0.0),
+                    crop: float("crop", 1.0),
+                    distance: float("zdist", 0.0),
+                    pivot: effect
+                        .prop("pivot")
+                        .map(|p| p.as_point_at(t))
+                        .unwrap_or([0.0, 0.0]),
                 },
                 EffectKind::Squeeze => {
                     let c = effect
@@ -3297,11 +3418,27 @@ fn pixel_effects(
                         key: [key.r, key.g, key.b],
                     }
                 }
-                EffectKind::LumaKey => PixelEffect::LumaKey {
-                    threshold: float("threshold", 0.5),
-                    feather: float("feather", 0.05),
-                    invert: float("invert", 0.0) > 0.5,
-                },
+                EffectKind::LumaKey => {
+                    let version = if effect.id.ends_with("lumakey3") {
+                        3
+                    } else if effect.id.ends_with("lumakey2") {
+                        2
+                    } else {
+                        1
+                    };
+                    PixelEffect::LumaKey {
+                        version,
+                        low: if version == 1 {
+                            float("threshold", 0.5)
+                        } else {
+                            float("lowThreshold", 0.0)
+                        },
+                        high: float("highThreshold", 1.0),
+                        feather: float("feather", 0.05),
+                        invert: float("invert", 0.0) > 0.5,
+                        weighted: float("weighted", 1.0) > 0.5,
+                    }
+                }
                 EffectKind::HalftoneDots => {
                     let ink = effect
                         .prop("color1")
@@ -4364,6 +4501,32 @@ mod tests {
   </shape>
 </scene>"##
         )
+    }
+
+    /// A piece cut from a longer animation keeps keyframes before its start.
+    /// Its first frame is blurred by the movement leading into it, not by the
+    /// jump that follows.
+    #[test]
+    fn the_first_frame_of_a_cut_piece_looks_back_past_its_start() {
+        let xml = mover(
+            r#"<location><kf t="-1.0" v="0,0"/><kf t="0.0" v="600,0"/><kf t="0.01" v="600,900"/></location>"#,
+            "",
+        );
+        let scene = am_import::parse_scene(&xml).unwrap();
+        let layer = &scene.layers[0];
+        let ctx = Ctx {
+            canvas_w: 100,
+            canvas_h: 100,
+            scale: 1.0,
+            bg: [0.0; 4],
+            scene_center: [50.0, 50.0],
+            fps: 60.0,
+        };
+        let frame_ms = 1000.0 / 60.0;
+        let other = blur_reference_ms(layer, 0.0, frame_ms);
+        assert!(other < 0.0, "got {other}");
+        let was = pose_one_frame_away(layer, &ctx, 0.0, other).location;
+        assert!((was[0] - 595.0).abs() < 0.1 && was[1].abs() < 0.1, "{was:?}");
     }
 
     /// The keyframes run 0 .. 600 over 2 s, so 5 units a frame at 60 fps.

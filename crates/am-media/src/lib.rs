@@ -10,7 +10,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout, Stdio};
 use std::sync::{Arc, Mutex};
 
 use image::imageops::FilterType;
@@ -397,12 +397,27 @@ fn ffmpeg() -> String {
     std::env::var("AM_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_string())
 }
 
+/// A child program that does not open a console window of its own. Without
+/// this, every `ffmpeg` started by the windowed app flashes a black box on
+/// Windows.
+pub fn quiet(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut command = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// Whether `ffmpeg` can be started at all. Without it every video layer stays a
 /// flat tint, so the window says so. Asked once: the header draws every frame.
 pub fn ffmpeg_available() -> bool {
     static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FOUND.get_or_init(|| {
-        std::process::Command::new(ffmpeg())
+        quiet(ffmpeg())
             .arg("-version")
             .output()
             .is_ok_and(|out| out.status.success())
@@ -415,7 +430,7 @@ pub fn describe(path: &Path) -> (Option<(u32, u32)>, Option<u64>) {
     if let Ok(size) = image::image_dimensions(path) {
         return (Some(size), None);
     }
-    let duration = std::process::Command::new(ffmpeg())
+    let duration = quiet(ffmpeg())
         .args(["-hide_banner", "-i"])
         .arg(path)
         .output()
@@ -456,7 +471,7 @@ fn probe_video(key: &str, bytes: &[u8]) -> Option<VideoInfo> {
 /// Reads the picture size and frame rate out of `ffmpeg -i`. There is no
 /// ffprobe-only dependency here on purpose: one tool to find, not two.
 fn probe_dimensions(path: &Path) -> Option<(u32, u32, f64)> {
-    let out = std::process::Command::new(ffmpeg())
+    let out = quiet(ffmpeg())
         .args(["-hide_banner", "-i"])
         .arg(path)
         .output()
@@ -562,7 +577,7 @@ impl Decoder {
         let width = ((info.width as f64 * scale).round() as u32).max(1);
         let height = ((info.height as f64 * scale).round() as u32).max(1);
         let time = (index as f64 / info.fps).max(0.0);
-        let mut child = Command::new(ffmpeg())
+        let mut child = quiet(ffmpeg())
             .args(["-v", "error", "-nostdin", "-ss", &format!("{time:.4}"), "-i"])
             .arg(&info.path)
             .args(["-an", "-vf", &format!("fps={},scale={width}:{height}", info.fps)])
@@ -626,7 +641,7 @@ mod tests {
             return;
         }
         let path = temp_path("decoder-test", "mp4");
-        let made = Command::new(ffmpeg())
+        let made = quiet(ffmpeg())
             .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
             .args(["testsrc=size=64x48:rate=10:duration=2", "-pix_fmt", "yuv420p"])
             .arg(&path)
@@ -842,7 +857,7 @@ mod tests {
     #[ignore = "needs ffmpeg on PATH"]
     fn video_frames_follow_the_time() {
         let source = temp_path("SELFTEST", "mp4");
-        let status = std::process::Command::new(ffmpeg())
+        let status = quiet(ffmpeg())
             .args([
                 "-v",
                 "error",

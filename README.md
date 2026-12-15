@@ -128,6 +128,18 @@ Two implementation notes worth knowing:
 
 The remaining ~310 effects, text shaping (text draws as a box), and export.
 
+## The desktop app
+
+On Windows, double-click `bikin-exe.bat`. It builds Mota, copies it to
+`%LOCALAPPDATA%\Programs\Mota\Mota.exe` and puts a shortcut on the Desktop and
+in the Start menu. Run it again after pulling new code. Video layers and export
+need `ffmpeg.exe` and `ffprobe.exe`, either next to `Mota.exe` or on `PATH`;
+importing a link uses the `curl` that ships with Windows.
+
+Mota opens on the project list. A preset is imported once and kept in
+`%APPDATA%\Mota\projects` with its media, and edits are saved as you go.
+Removing a project moves it to `%APPDATA%\Mota\trash`.
+
 ## Using the CLI
 
 ```bash

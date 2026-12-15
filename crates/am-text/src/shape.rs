@@ -46,6 +46,47 @@ impl Shaped {
     }
 }
 
+thread_local! {
+    static WEIGHT: std::cell::Cell<u16> = const { std::cell::Cell::new(400) };
+}
+
+/// Holds a weight in force on this thread until it is dropped.
+pub struct WeightGuard(u16);
+
+impl Drop for WeightGuard {
+    fn drop(&mut self) {
+        WEIGHT.set(self.0);
+    }
+}
+
+/// Text laid out and drawn while the guard lives uses this weight of a variable
+/// font. One file holds every weight of such a font, so the bytes alone do not
+/// say which is wanted. A font with a single weight is not affected.
+pub fn at_weight(weight: u16) -> WeightGuard {
+    WeightGuard(WEIGHT.replace(weight))
+}
+
+fn weight_axis() -> (rustybuzz::ttf_parser::Tag, f32) {
+    (
+        rustybuzz::ttf_parser::Tag::from_bytes(b"wght"),
+        f32::from(WEIGHT.get()),
+    )
+}
+
+fn buzz_face(bytes: &[u8]) -> Option<BuzzFace<'_>> {
+    let mut face = BuzzFace::from_slice(bytes, 0)?;
+    let (tag, value) = weight_axis();
+    face.set_variations(&[rustybuzz::Variation { tag, value }]);
+    Some(face)
+}
+
+fn outline_face(bytes: &[u8]) -> Option<OutlineFace<'_>> {
+    let mut face = OutlineFace::parse(bytes, 0).ok()?;
+    let (_, value) = weight_axis();
+    face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), value);
+    Some(face)
+}
+
 /// Shapes `text` at `size_px`.
 ///
 /// Returns `None` when the bytes are not a font this build can read, so a
@@ -60,7 +101,7 @@ pub fn shape_tracked(bytes: &[u8], text: &str, size_px: f32, tracking: f32) -> O
     if text.is_empty() || !size_px.is_finite() || size_px <= 0.0 {
         return None;
     }
-    let face = BuzzFace::from_slice(bytes, 0)?;
+    let face = buzz_face(bytes)?;
     let upem = face.units_per_em() as f32;
     if upem <= 0.0 {
         return None;
@@ -95,7 +136,7 @@ pub fn shape_tracked(bytes: &[u8], text: &str, size_px: f32, tracking: f32) -> O
 
     // Vertical metrics come from the outline face, since rustybuzz's are about
     // shaping rather than about where the ink lands.
-    let (ascent, descent) = OutlineFace::parse(bytes, 0)
+    let (ascent, descent) = outline_face(bytes)
         .map(|face| {
             let upem = face.units_per_em() as f32;
             let ascender = face.ascender() as f32;
@@ -387,7 +428,7 @@ fn draw_line_styled(
     baseline: f32,
     style: Option<&CharStyle>,
 ) {
-    let Some(face) = OutlineFace::parse(bytes, 0).ok() else {
+    let Some(face) = outline_face(bytes) else {
         return;
     };
     let upem = face.units_per_em() as f32;
@@ -500,7 +541,7 @@ fn draw_line(
     left: f32,
     baseline: f32,
 ) {
-    let Some(face) = OutlineFace::parse(bytes, 0).ok() else {
+    let Some(face) = outline_face(bytes) else {
         return;
     };
     let upem = face.units_per_em() as f32;
@@ -956,5 +997,34 @@ mod tests {
             (loose.width - plain.width).abs() < 1.0,
             "width is unchanged"
         );
+    }
+}
+
+#[cfg(test)]
+mod weight_tests {
+    use super::*;
+
+    /// Skipped where no variable Roboto is installed.
+    #[test]
+    fn a_heavier_weight_of_a_variable_font_puts_down_more_ink() {
+        let store = crate::FontStore::new();
+        let Some(bytes) = store.resolve(&crate::FontSpec::parse(
+            "googlefonts?name=Roboto&weight=700",
+        )) else {
+            return;
+        };
+        let variable = OutlineFace::parse(&bytes, 0).is_ok_and(|face| face.is_variable());
+        if !variable {
+            return;
+        }
+        let ink = |weight| {
+            let _held = at_weight(weight);
+            let block = layout(&bytes, "NOTES", 80.0, None, Default::default()).unwrap();
+            let mask = rasterize_block(&bytes, &block, 2).unwrap();
+            let total: u64 = mask.coverage.iter().map(|&a| u64::from(a)).sum();
+            (block.width, total)
+        };
+        let (thin, bold) = (ink(400), ink(700));
+        assert!(bold.1 > thin.1 + thin.1 / 10, "400 {thin:?} 700 {bold:?}");
     }
 }

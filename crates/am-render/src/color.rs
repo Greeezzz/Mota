@@ -2684,21 +2684,66 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
         }
 
         case 61u: {                                                      // flip
-            // An orthographic turn: dividing by the cosine compresses the axis
-            // and, past ninety degrees, mirrors it. There is no depth to
-            // project, which is exactly what `zdist = 0` looks like.
+            // The original ray-traces the layer's box as a card turned in front
+            // of a camera two units away, one unit being the box's short side.
+            // Off the card is empty, never the picture's edge pulled out.
+            // `a`: angle, axis (degrees), crop, distance. `b`: pivot.
+            let dims = vec2<f32>(textureDimensions(t_input));
+            let size = vec2<f32>(length(u.layer_ex * dims), length(u.layer_ey * dims)) * 2.0;
+            let short = max(min(size.x, size.y), 1.0e-3);
+            let box_size = size / short;
+            // Layer coordinates here grow downwards, the card's grow upwards.
+            let n = layer_norm(v.uv);
+            let p = vec2<f32>(n.x - 0.5, 0.5 - n.y) * box_size;
+            let ro = vec3<f32>(0.0, 0.0, 2.0);
+            let rd = vec3<f32>(p, -2.0);
+
+            let axis = u.a.y * 0.0174533;
+            let k = vec3<f32>(-sin(axis), cos(axis), 0.0);
             let ang = u.a.x * 0.0174533;
             let c = cos(ang);
-            let safe = select(c, select(0.02, -0.02, c < 0.0), abs(c) < 0.02);
-            let d = v.uv - vec2<f32>(0.5, 0.5);
-            var q = d;
-            if (u.a.y < 0.5) {
-                q.x = d.x / safe;
-            } else {
-                q.y = d.y / safe;
+            // Turned the way the original's matrix turns: for a positive angle
+            // about the upright axis, the right side comes forward.
+            let sn = -sin(ang);
+            // The card's own right, up and face directions once turned.
+            let ex = vec3<f32>(1.0, 0.0, 0.0);
+            let ey = vec3<f32>(0.0, 1.0, 0.0);
+            let ez = vec3<f32>(0.0, 0.0, 1.0);
+            let rx = ex * c + cross(k, ex) * sn + k * (k.x * (1.0 - c));
+            let ry = ey * c + cross(k, ey) * sn + k * (k.y * (1.0 - c));
+            let rz = ez * c + cross(k, ez) * sn;
+            let pivot = vec3<f32>(u.b.x / 200.0 * box_size.x, -u.b.y / 200.0 * box_size.y, 0.0);
+            let turned_pivot = rx * pivot.x + ry * pivot.y;
+            let origin = pivot - turned_pivot - vec3<f32>(0.0, 0.0, u.a.w);
+
+            let facing = dot(rd, rz);
+            if (abs(facing) < 1.0e-5) {
+                return vec4<f32>(0.0);
             }
-            let uv = clamp(vec2<f32>(0.5, 0.5) + q, vec2<f32>(0.0), vec2<f32>(1.0));
-            return textureSampleLevel(t_input, samp, uv, 0.0);
+            let dist = dot(origin - ro, rz) / facing;
+            if (dist <= 0.0) {
+                return vec4<f32>(0.0);
+            }
+            let hit = ro + rd * dist - origin;
+            let o = vec2<f32>(dot(hit, rx), dot(hit, ry));
+            // One pixel of softness at the card's edge.
+            let cover = clamp((box_size * 0.5 - abs(o)) * short + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+            let coverage = cover.x * cover.y;
+            if (coverage <= 0.0) {
+                return vec4<f32>(0.0);
+            }
+            let crop = max(u.a.z, 0.01);
+            var t = o / box_size * crop + vec2<f32>(0.5);
+            if (crop > 1.0) {
+                t = fract(t);
+            } else {
+                t = clamp(t, vec2<f32>(0.0), vec2<f32>(1.0));
+            }
+            let uv = layer_to_screen(vec2<f32>(t.x, 1.0 - t.y));
+            if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
+                return vec4<f32>(0.0);
+            }
+            return textureSampleLevel(t_input, samp, uv, 0.0) * coverage;
         }
         case 62u: {                                                      // squeeze
             let c = vec2<f32>(u.a.z, u.a.w);
@@ -3181,9 +3226,35 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
             return vec4<f32>(mid.rgb * m, mid.a * m);
         }
         case 34u: {                                                      // lumakey
-            let l = dot(LUMINANCE * mid.rgb, vec3<f32>(1.0)) / max(mid.a, 1.0e-3);
-            var m = smoothstep(u.a.x, u.a.x + max(u.a.y, 1.0e-3), l);
-            if (u.a.z > 0.5) {
+            // The app's three shaders, on premultiplied colour as it has it.
+            // `a`: low (or the one threshold), high, feather, invert;
+            // `b`: weighted, version.
+            var w = vec3<f32>(0.3333, 0.3334, 0.3333);
+            if (u.b.x > 0.5) {
+                w = vec3<f32>(0.2126, 0.7152, 0.0722);
+            }
+            let feather = u.a.z;
+            var m = 0.0;
+            if (u.b.y > 2.5) {
+                let luma = dot(mid.rgb, w);
+                let lowb = u.a.x * (1.0 + feather) - 0.001;
+                let higha = u.a.y * (1.0 + feather) - feather + 0.001;
+                let soft = max(feather, 0.00001);
+                m = min(smoothstep(lowb - soft, lowb, luma),
+                        1.0 - smoothstep(higha, higha + soft, luma));
+            } else if (u.b.y > 1.5) {
+                let luma = length(mid.rgb * w);
+                let lowa = clamp(u.a.x - feather * 0.5, 0.0, 1.0);
+                let higha = clamp(u.a.y - feather * 0.5, 0.0, 1.0);
+                let lowb = clamp(lowa + feather, 0.0, 1.0);
+                let highb = clamp(higha + feather, 0.0, 1.0);
+                m = min(smoothstep(lowa, max(lowb, lowa + 0.00001), luma),
+                        1.0 - smoothstep(higha, max(highb, higha + 0.00001), luma));
+            } else {
+                let soft = max(feather, 0.01);
+                m = smoothstep(u.a.x - soft * 0.5, u.a.x + soft * 0.5, length(mid.rgb));
+            }
+            if (u.a.w > 0.5) {
                 m = 1.0 - m;
             }
             return vec4<f32>(mid.rgb * m, mid.a * m);
@@ -6670,10 +6741,11 @@ mod tests {
         assert_eq!(out.get(2, 2)[3], 0, "outside stays empty");
     }
 
-    /// A flip at zero degrees is the identity; at 180 it mirrors; at 90 it
-    /// collapses to the centre line rather than dividing by zero.
+    /// A flip at zero degrees is the identity; at 180 it mirrors; edge-on
+    /// there is nothing to see; part of the way round, the receding side
+    /// shrinks and leaves empty canvas rather than a smeared edge.
     #[test]
-    fn flip_turns_about_its_axis() {
+    fn flip_turns_the_layer_box_as_a_card() {
         let gpu = gpu();
         let n = 64;
         let mut src = Frame::new(n, n);
@@ -6684,12 +6756,17 @@ mod tests {
             }
         }
         let input = gpu.upload(&src);
+        let whole = LayerBox {
+            center: [0.5, 0.5],
+            ex: [0.5, 0.0],
+            ey: [0.0, 0.5],
+        };
         let at = |angle: f32| {
             gpu.read(&apply_color(
                 gpu,
                 &input,
                 ColorKind::Flip,
-                ColorParams::new([angle, 0.0, 0.0, 0.0]),
+                ColorParams::new([angle, 0.0, 1.0, 0.0]).with_layer(whole),
                 None,
             ))
         };
@@ -6700,10 +6777,14 @@ mod tests {
             "a half turn swaps the halves, got {:?}",
             mirrored.get(20, 32)
         );
-        // Nothing should be NaN at the fold: a divide by a cosine that reaches
-        // zero is the obvious way to break this.
-        let folded = at(90.0);
-        assert!(folded.get(32, 32)[3] > 0, "the fold still paints something");
+        assert_eq!(at(90.0).get(32, 32)[3], 0, "edge-on shows nothing");
+        let turned = at(-60.0);
+        assert_eq!(turned.get(62, 32)[3], 0, "beside the card is empty");
+        assert!(turned.get(36, 32)[3] > 0, "the card is still there");
+        // The side turned away is shorter than the side turned towards us.
+        let height = |x: u32| (0..n).filter(|&y| turned.get(x, y)[3] > 128).count();
+        let columns: Vec<u32> = (0..n).filter(|&x| height(x) > 0).collect();
+        assert!(height(columns[1]) > height(columns[columns.len() - 2]));
     }
 
     /// Squeeze pulls towards its centre with a positive strength and pushes out
@@ -7652,12 +7733,41 @@ mod tests {
             gpu,
             &input,
             ColorKind::LumaKey,
-            ColorParams::new([0.5, 0.05, 0.0, 0.0]),
+            ColorParams::new([0.5, 1.0, 0.05, 0.0]).with_b([1.0, 1.0, 0.0, 0.0]),
             None,
         ));
 
         assert_eq!(out.get(4, 16)[3], 0, "the dark half goes");
         assert_eq!(out.get(n - 5, 16)[3], 255, "the bright half stays");
+    }
+
+    /// `lumakey3` as a transition: the whole picture is out at a low threshold
+    /// of 1 and back at 0, with the brightest pixels returning first.
+    #[test]
+    fn a_luma_key_3_low_threshold_brings_a_picture_in() {
+        let gpu = gpu();
+        let n = 32;
+        let mut src = Frame::new(n, n);
+        for y in 0..n {
+            for x in 0..n {
+                let v = if x < n / 2 { 60 } else { 200 };
+                src.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let input = gpu.upload(&src);
+        let at = |low: f32| {
+            gpu.read(&apply_color(
+                gpu,
+                &input,
+                ColorKind::LumaKey,
+                ColorParams::new([low, 1.0, 0.05, 0.0]).with_b([1.0, 3.0, 0.0, 0.0]),
+                None,
+            ))
+        };
+        let (gone, half, whole) = (at(1.0), at(0.5), at(0.0));
+        assert_eq!((gone.get(4, 16)[3], gone.get(n - 5, 16)[3]), (0, 0));
+        assert_eq!((half.get(4, 16)[3], half.get(n - 5, 16)[3]), (0, 255));
+        assert_eq!((whole.get(4, 16)[3], whole.get(n - 5, 16)[3]), (255, 255));
     }
 
     /// The halftone screen may only use its two inks; a third colour would mean
