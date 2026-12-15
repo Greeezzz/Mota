@@ -374,6 +374,109 @@ impl Player {
         }
     }
 
+    /// How close the playhead has to be to a key to count as on it: a frame.
+    fn key_reach(&self) -> f64 {
+        self.loaded
+            .as_ref()
+            .map_or(33.0, |l| 1000.0 / l.scene.fps.max(1.0) as f64)
+            * 0.6
+    }
+
+    /// Where a channel of the one selected layer stands at the playhead.
+    pub(crate) fn key_state_of(&self, channel: edit::Channel) -> Option<edit::KeyState> {
+        let loaded = self.loaded.as_ref()?;
+        let id = self.only_selected()?;
+        let layer = loaded.scene.all_layers().into_iter().find(|l| l.id == id)?;
+        let times: Vec<f32> = {
+            let x = &layer.transform;
+            match channel {
+                edit::Channel::Position => x.location.keyframes().iter().map(|k| k.time).collect(),
+                edit::Channel::Size => x.scale.keyframes().iter().map(|k| k.time).collect(),
+                edit::Channel::Turn => x.rotation.keyframes().iter().map(|k| k.time).collect(),
+                edit::Channel::Opacity => x.opacity.keyframes().iter().map(|k| k.time).collect(),
+            }
+        };
+        if times.is_empty() {
+            return Some(edit::KeyState::Still);
+        }
+        let reach = self.key_reach();
+        let on = times
+            .iter()
+            .any(|&t| (layer.keyframe_ms(t) - self.playhead_ms).abs() <= reach);
+        Some(if on { edit::KeyState::Keyed } else { edit::KeyState::Animated })
+    }
+
+    /// A key at the playhead on a channel of the selected layer, or none.
+    pub(crate) fn toggle_key_on(&mut self, channel: edit::Channel) {
+        let Some(id) = self.only_selected() else {
+            self.notice = Some("pick one layer first".into());
+            return;
+        };
+        let (at, reach) = (self.playhead_ms, self.key_reach());
+        self.commit(false);
+        if let Some(put) = self.restructure(|xml| edit::toggle_key(xml, id, channel, at, reach)) {
+            self.notice = Some(if put { "key added".into() } else { "key taken off".into() });
+            self.commit(false);
+        }
+    }
+
+    /// Steps how the motion reaches the key at the playhead through the curves.
+    pub(crate) fn step_easing_selected(&mut self) {
+        let Some(id) = self.only_selected() else {
+            return;
+        };
+        let (at, reach) = (self.playhead_ms, self.key_reach());
+        let all = [
+            edit::Channel::Position,
+            edit::Channel::Size,
+            edit::Channel::Turn,
+            edit::Channel::Opacity,
+        ];
+        self.commit(false);
+        if let Some(name) = self.restructure(|xml| edit::step_easing(xml, id, &all, at, reach).map(|(x, n)| (x, n))) {
+            match name {
+                Some(name) => {
+                    self.notice = Some(format!("curve: {name}"));
+                    self.commit(false);
+                }
+                None => self.notice = Some("put the playhead on a key first".into()),
+            }
+        }
+    }
+
+    /// Puts the selected layers in one group; on a single group, takes it apart.
+    pub(crate) fn group_or_ungroup(&mut self) {
+        let ids = self.selection();
+        let Some(loaded) = &self.loaded else { return };
+        let group_picked = match ids[..] {
+            [one] => loaded
+                .scene
+                .all_layers()
+                .into_iter()
+                .any(|l| l.id == one && matches!(l.kind, am_core::scene::LayerKind::Group)),
+            _ => false,
+        };
+        self.commit(false);
+        match ids[..] {
+            [] => {}
+            [one] if group_picked => {
+                if let Some(held) = self.restructure(|xml| edit::ungroup_layer(xml, one)) {
+                    self.select_all_of(&held);
+                    self.notice = Some(format!("took the group apart: {}", count(held.len())));
+                    self.commit(false);
+                }
+            }
+            [_] => self.notice = Some("pick two or more layers to group".into()),
+            _ => {
+                if let Some(group) = self.restructure(|xml| edit::group_layers(xml, &ids).map(|(x, g)| (x, g))) {
+                    self.select(group);
+                    self.notice = Some(format!("grouped {}", count(ids.len())));
+                    self.commit(false);
+                }
+            }
+        }
+    }
+
     /// The one selected layer's id, when exactly one is.
     fn only_selected(&self) -> Option<u32> {
         match self.selection()[..] {
@@ -573,6 +676,7 @@ impl Player {
     /// Moves the selection by so many project pixels, as seen on screen.
     pub(crate) fn nudge_selected(&mut self, x: f32, y: f32) {
         let at = self.playhead_ms;
+        let key = self.autokey.then_some(at);
         self.change_selected("moved", |xml, scene, ids| {
             let moves: Vec<(u32, [f32; 2])> = ids
                 .iter()
@@ -580,16 +684,18 @@ impl Player {
                     crate::raster::local_delta(scene, id, at, [x, y]).map(|by| (id, by))
                 })
                 .collect();
-            edit::offset_layers(xml, &moves)
+            edit::offset_layers_at(xml, &moves, key)
         });
     }
 
     pub(crate) fn turn_selected(&mut self, degrees: f32) {
-        self.change_selected("turned", |xml, _, ids| edit::turn_layers(xml, ids, degrees));
+        let key = self.autokey.then_some(self.playhead_ms);
+        self.change_selected("turned", |xml, _, ids| edit::turn_layers_at(xml, ids, degrees, key));
     }
 
     pub(crate) fn fade_selected(&mut self, by: f32) {
-        self.change_selected("faded", |xml, _, ids| edit::fade_layers(xml, ids, by));
+        let key = self.autokey.then_some(self.playhead_ms);
+        self.change_selected("faded", |xml, _, ids| edit::fade_layers_at(xml, ids, by, key));
     }
 
     /// Gives every selected layer that has a flat colour this one.
@@ -895,8 +1001,9 @@ impl Player {
         if ids.is_empty() {
             return;
         }
+        let key = self.autokey.then_some(self.playhead_ms);
         if self
-            .restructure(|xml| edit::scale_layers(xml, &ids, factor).map(|x| (x, ())))
+            .restructure(|xml| edit::scale_layers_at(xml, &ids, factor, key).map(|x| (x, ())))
             .is_some()
         {
             self.notice = Some(format!("scaled {}", count(ids.len())));
@@ -1179,6 +1286,7 @@ impl Player {
             return;
         };
         let map = self.preview_map();
+        let key = self.autokey.then_some(self.playhead_ms);
         let Some(drag) = self.drag.as_mut() else {
             return;
         };
@@ -1207,7 +1315,7 @@ impl Player {
                             .map(|by| (id, by))
                     })
                     .collect();
-                edit::offset_layers(&drag.xml, &moves)
+                edit::offset_layers_at(&drag.xml, &moves, key)
             }
             Mode::Scale { pivot, start } | Mode::Turn { pivot, start } => {
                 let Some((origin, s)) = map else { return };
@@ -1233,12 +1341,12 @@ impl Player {
                             crate::raster::local_delta(&drag.scene, id, ms, by).map(|d| (id, d))
                         })
                         .collect();
-                    edit::offset_layers(&xml, &moves)
+                    edit::offset_layers_at(&xml, &moves, key)
                 };
                 if matches!(drag.mode, Mode::Scale { .. }) {
                     let distance = (here[0] * here[0] + here[1] * here[1]).sqrt();
                     let factor = (distance / start).clamp(0.02, 50.0);
-                    swing(edit::scale_layers(&drag.xml, &drag.ids, factor), &|v| {
+                    swing(edit::scale_layers_at(&drag.xml, &drag.ids, factor, key), &|v| {
                         [v[0] * factor, v[1] * factor]
                     })
                 } else {
@@ -1252,7 +1360,7 @@ impl Player {
                         degrees += 360.0;
                     }
                     let (sin, cos) = degrees.to_radians().sin_cos();
-                    swing(edit::turn_layers(&drag.xml, &drag.ids, degrees), &|v| {
+                    swing(edit::turn_layers_at(&drag.xml, &drag.ids, degrees, key), &|v| {
                         [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos]
                     })
                 }

@@ -241,6 +241,8 @@ struct Player {
     pub(crate) export_menu: bool,
     pub(crate) add_menu: bool,
     pub(crate) effect_menu: bool,
+    /// Edits at the playhead put keys on what is already animated.
+    pub(crate) autokey: bool,
     /// Work finished by a worker thread, picked up by the poll loop.
     job: Arc<Mutex<Option<Result<Work, String>>>>,
     /// The import-from-link sheet, and what has been typed into it.
@@ -833,6 +835,7 @@ impl Player {
             export_menu: false,
             add_menu: false,
             effect_menu: false,
+            autokey: false,
             job: Arc::new(Mutex::new(None)),
             // `MOTA_SHEET=1` opens the import sheet at launch: a way to see it
             // without a pointer, and to prove it paints.

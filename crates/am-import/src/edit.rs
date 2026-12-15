@@ -194,7 +194,8 @@ pub fn delete_layers(xml: &str, ids: &[u32]) -> Result<(String, usize), ImportEr
         events.drain(a..b);
     }
     let mut loose = 0;
-    for i in layer_starts(&events) {
+    // Last first: what is added to one layer must not move the next one's place.
+    for i in layer_starts(&events).into_iter().rev() {
         let parent = element(&events[i])
             .and_then(|e| get(e, "parent"))
             .and_then(|v| layer_id(&v));
@@ -620,10 +621,21 @@ fn change_channel(
 
 /// Shifts layers by so many project pixels each, every keyframe with them.
 pub fn offset_layers(xml: &str, moves: &[(u32, [f32; 2])]) -> Result<String, ImportError> {
+    offset_layers_at(xml, moves, None)
+}
+
+/// Like `offset_layers`; with a playhead, a position that is keyframed gets a
+/// key there (its value moved) instead of every key moving.
+pub fn offset_layers_at(
+    xml: &str,
+    moves: &[(u32, [f32; 2])],
+    playhead_ms: Option<f64>,
+) -> Result<String, ImportError> {
     let mut events = read(xml)?;
     for &(id, [dx, dy]) in moves {
         if let Some(at) = find_layer(&events, id) {
-            change_channel(&mut events, at, "location", "0,0,0", |[x, y, z]| {
+            let key = key_time(&events, at, playhead_ms);
+            change_channel_keyed(&mut events, at, "location", "0,0,0", key, |[x, y, z]| {
                 [x + dx, y + dy, z]
             })?;
         }
@@ -675,10 +687,20 @@ fn widen_location(events: &mut Events, transform: usize) -> Result<(), ImportErr
 
 /// Makes layers larger or smaller about their own anchors.
 pub fn scale_layers(xml: &str, ids: &[u32], factor: f32) -> Result<String, ImportError> {
+    scale_layers_at(xml, ids, factor, None)
+}
+
+pub fn scale_layers_at(
+    xml: &str,
+    ids: &[u32],
+    factor: f32,
+    playhead_ms: Option<f64>,
+) -> Result<String, ImportError> {
     let mut events = read(xml)?;
     for &id in ids {
         if let Some(at) = find_layer(&events, id) {
-            change_channel(&mut events, at, "scale", "1,1", |[x, y, z]| {
+            let key = key_time(&events, at, playhead_ms);
+            change_channel_keyed(&mut events, at, "scale", "1,1", key, |[x, y, z]| {
                 [x * factor, y * factor, z]
             })?;
         }
@@ -812,10 +834,20 @@ pub fn restack_layers(
 
 /// Turns layers, every keyframe with them.
 pub fn turn_layers(xml: &str, ids: &[u32], degrees: f32) -> Result<String, ImportError> {
+    turn_layers_at(xml, ids, degrees, None)
+}
+
+pub fn turn_layers_at(
+    xml: &str,
+    ids: &[u32],
+    degrees: f32,
+    playhead_ms: Option<f64>,
+) -> Result<String, ImportError> {
     let mut events = read(xml)?;
     for &id in ids {
         if let Some(at) = find_layer(&events, id) {
-            change_channel(&mut events, at, "rotation", "0", |[a, b, c]| {
+            let key = key_time(&events, at, playhead_ms);
+            change_channel_keyed(&mut events, at, "rotation", "0", key, |[a, b, c]| {
                 [a + degrees, b, c]
             })?;
         }
@@ -825,10 +857,20 @@ pub fn turn_layers(xml: &str, ids: &[u32], degrees: f32) -> Result<String, Impor
 
 /// Makes layers more or less opaque, every keyframe with them.
 pub fn fade_layers(xml: &str, ids: &[u32], by: f32) -> Result<String, ImportError> {
+    fade_layers_at(xml, ids, by, None)
+}
+
+pub fn fade_layers_at(
+    xml: &str,
+    ids: &[u32],
+    by: f32,
+    playhead_ms: Option<f64>,
+) -> Result<String, ImportError> {
     let mut events = read(xml)?;
     for &id in ids {
         if let Some(at) = find_layer(&events, id) {
-            change_channel(&mut events, at, "opacity", "1", |[a, b, c]| {
+            let key = key_time(&events, at, playhead_ms);
+            change_channel_keyed(&mut events, at, "opacity", "1", key, |[a, b, c]| {
                 [(a + by).clamp(0.0, 1.0), b, c]
             })?;
         }
@@ -1205,6 +1247,336 @@ pub fn set_parent(xml: &str, id: u32, parent: Option<u32>) -> Result<String, Imp
     write(&events)
 }
 
+/// How near two key times (fractions of a layer's window) are to be one key.
+const SAME_KEY: f32 = 2.0e-4;
+
+/// The playhead as a fraction of the layer's own window, which is how keys are
+/// written. It may fall outside 0..1.
+fn key_time(events: &[Event<'static>], at: usize, playhead_ms: Option<f64>) -> Option<f32> {
+    let ms = playhead_ms?;
+    let start = time_of(events, at, "startTime") as f64;
+    let end = time_of(events, at, "endTime") as f64;
+    let window = end - start;
+    (window > 0.0).then(|| ((ms - start) / window) as f32)
+}
+
+fn numbers(text: &str) -> Vec<f32> {
+    text.split(',').filter_map(|p| p.trim().parse().ok()).collect()
+}
+
+fn pad3(values: &[f32]) -> [f32; 3] {
+    let mut out = [0.0; 3];
+    for (o, v) in out.iter_mut().zip(values) {
+        *o = *v;
+    }
+    out
+}
+
+fn written(values: [f32; 3], count: usize) -> String {
+    values
+        .iter()
+        .take(count.clamp(1, 3))
+        .map(|v| format!("{v:.6}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// A channel's keys as the file has them: where each is, and its element.
+fn keys_of(events: &[Event<'static>], channel: usize) -> Vec<(usize, f32)> {
+    let end = end_of(events, channel);
+    (channel + 1..end)
+        .filter_map(|i| {
+            let e = element(&events[i])?;
+            (tag(e) == "kf").then_some(())?;
+            let t: f32 = get(e, "t")?.trim().parse().ok()?;
+            Some((i, t))
+        })
+        .collect()
+}
+
+/// What the channel is at `t`, easing and all.
+fn sampled(events: &[Event<'static>], channel: usize, t: f32) -> [f32; 3] {
+    use am_core::easing::Easing;
+    use am_core::keyframe::{Animated, Keyframe};
+    let mut frames: Vec<Keyframe<[f32; 3]>> = keys_of(events, channel)
+        .into_iter()
+        .filter_map(|(i, time)| {
+            let e = element(&events[i])?;
+            let v = pad3(&numbers(&get(e, "v")?));
+            let easing = get(e, "e").map_or(Easing::Linear, |s| Easing::from_serialized(&s));
+            Some(Keyframe::new(time, v).with_easing(easing))
+        })
+        .collect();
+    frames.sort_by(|a, b| a.time.total_cmp(&b.time));
+    Animated::Keyframed(frames).sample(t)
+}
+
+/// How many numbers the channel writes (the first key's or the value's).
+fn width_of(events: &[Event<'static>], channel: usize) -> usize {
+    let end = end_of(events, channel);
+    (channel..end)
+        .filter_map(|i| element(&events[i]))
+        .find_map(|e| get(e, if tag(e) == "kf" { "v" } else { "value" }))
+        .map_or(1, |v| v.split(',').count())
+}
+
+/// Puts a key at `t` with `value` on the channel at `channel`, in its place in
+/// time, or sets the one that is already there. Returns where the channel
+/// element is afterwards (it opens if it was a bare value).
+fn set_key(
+    events: &mut Events,
+    channel: usize,
+    t: f32,
+    value: [f32; 3],
+    count: usize,
+    easing: Option<&str>,
+) {
+    let text = written(value, count);
+    let keys = keys_of(events, channel);
+    if let Some(&(i, _)) = keys.iter().find(|(_, time)| (time - t).abs() < SAME_KEY) {
+        if let Some(e) = element(&events[i]) {
+            let mut next = BytesStart::new("kf").into_owned();
+            next.push_attribute(("t", get(e, "t").unwrap_or_default().as_str()));
+            next.push_attribute(("v", text.as_str()));
+            if let Some(ease) = easing.map(str::to_string).or_else(|| get(e, "e")) {
+                next.push_attribute(("e", ease.as_str()));
+            }
+            events[i] = Event::Empty(next);
+        }
+        return;
+    }
+    let mut kf = BytesStart::new("kf").into_owned();
+    kf.push_attribute(("t", format!("{t:.6}").as_str()));
+    kf.push_attribute(("v", text.as_str()));
+    if let Some(ease) = easing {
+        kf.push_attribute(("e", ease));
+    }
+    let before = keys.iter().find(|(_, time)| *time > t).map(|&(i, _)| i);
+    match before {
+        Some(i) => events.insert(i, Event::Empty(kf)),
+        None => {
+            let end = end_of(events, channel);
+            events.insert(end - 1, Event::Empty(kf));
+        }
+    }
+}
+
+/// Opens a channel written as a bare value into one that holds keys, with no
+/// key yet. The name of the channel is kept.
+fn open_channel(events: &mut Events, channel: usize) {
+    if let Event::Empty(e) = &events[channel] {
+        let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+        let open = BytesStart::new(name.clone()).into_owned();
+        events[channel] = Event::Start(open);
+        events.insert(channel + 1, Event::End(BytesEnd::new(name)));
+    }
+}
+
+/// Like `change_channel`, except that with a key time and a channel that
+/// already holds keys, it puts the changed value in a key at that time (what
+/// it was there, easing and all, plus the change) and leaves the others be.
+fn change_channel_keyed(
+    events: &mut Events,
+    layer: usize,
+    channel: &'static str,
+    resting: &str,
+    key_at: Option<f32>,
+    change: impl Fn([f32; 3]) -> [f32; 3],
+) -> Result<(), ImportError> {
+    if let Some(t) = key_at {
+        let transform = children(events, layer, "transform").first().map(|&(a, _)| a);
+        let at = transform.and_then(|tf| children(events, tf, channel).first().map(|&(a, _)| a));
+        if let Some(at) = at.filter(|&at| !keys_of(events, at).is_empty()) {
+            let count = width_of(events, at);
+            let now = sampled(events, at, t);
+            set_key(events, at, t, change(now), count, None);
+            return Ok(());
+        }
+    }
+    change_channel(events, layer, channel, resting, change)
+}
+
+/// The channels a key can be put on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Channel {
+    Position,
+    Size,
+    Turn,
+    Opacity,
+}
+
+impl Channel {
+    fn name(self) -> &'static str {
+        match self {
+            Channel::Position => "location",
+            Channel::Size => "scale",
+            Channel::Turn => "rotation",
+            Channel::Opacity => "opacity",
+        }
+    }
+
+    fn resting(self) -> &'static str {
+        match self {
+            Channel::Position => "0,0,0",
+            Channel::Size => "1,1",
+            Channel::Turn => "0",
+            Channel::Opacity => "1",
+        }
+    }
+}
+
+/// Where a layer's channel stands at the playhead.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KeyState {
+    /// One value all the way through.
+    Still,
+    /// Has keys, but none at the playhead.
+    Animated,
+    /// A key sits at the playhead.
+    Keyed,
+}
+
+/// The easings a key can be given, in the order the button steps through them.
+pub const EASINGS: [(&str, &str); 4] = [
+    ("linear", "Linear"),
+    ("cubicBezier 0.42 0 1 1", "Ease in"),
+    ("cubicBezier 0 0 0.58 1", "Ease out"),
+    ("cubicBezier 0.42 0 0.58 1", "Ease in and out"),
+];
+
+fn channel_at(events: &[Event<'static>], layer: usize, channel: Channel) -> Option<usize> {
+    let transform = children(events, layer, "transform").first().map(|&(a, _)| a)?;
+    children(events, transform, channel.name()).first().map(|&(a, _)| a)
+}
+
+/// Whether a key sits at `playhead_ms` (within `reach_ms`) on a layer's channel.
+pub fn key_state(xml: &str, id: u32, channel: Channel, playhead_ms: f64, reach_ms: f64) -> KeyState {
+    let Ok(events) = read(xml) else {
+        return KeyState::Still;
+    };
+    let Some(layer) = find_layer(&events, id) else {
+        return KeyState::Still;
+    };
+    let Some(at) = channel_at(&events, layer, channel) else {
+        return KeyState::Still;
+    };
+    let keys = keys_of(&events, at);
+    if keys.is_empty() {
+        return KeyState::Still;
+    }
+    let window = (time_of(&events, layer, "endTime") - time_of(&events, layer, "startTime")) as f64;
+    let (Some(t), true) = (key_time(&events, layer, Some(playhead_ms)), window > 0.0) else {
+        return KeyState::Animated;
+    };
+    let reach = (reach_ms / window) as f32;
+    if keys.iter().any(|(_, k)| (k - t).abs() <= reach.max(SAME_KEY)) {
+        KeyState::Keyed
+    } else {
+        KeyState::Animated
+    }
+}
+
+/// Puts a key at the playhead on a channel, as it is there now, or takes the
+/// one that is there off (the last one off leaves its value as the channel's
+/// only value). Returns whether a key was put down.
+pub fn toggle_key(
+    xml: &str,
+    id: u32,
+    channel: Channel,
+    playhead_ms: f64,
+    reach_ms: f64,
+) -> Result<(String, bool), ImportError> {
+    let mut events = read(xml)?;
+    let layer = find_layer(&events, id).ok_or_else(|| fail("that layer is gone"))?;
+    let t = key_time(&events, layer, Some(playhead_ms)).ok_or_else(|| fail("that layer has no length"))?;
+    if !(-0.0001..=1.0001).contains(&t) {
+        return Err(fail("the playhead is outside this layer"));
+    }
+    let window = (time_of(&events, layer, "endTime") - time_of(&events, layer, "startTime")) as f32;
+    let reach = (reach_ms as f32 / window).max(SAME_KEY);
+    let name = channel.name();
+    let at = match channel_at(&events, layer, channel) {
+        Some(at) => at,
+        None => {
+            let transform = child_or_add(&mut events, layer, "transform");
+            let mut bare = BytesStart::new(name).into_owned();
+            bare.push_attribute(("value", channel.resting()));
+            let end = end_of(&events, transform);
+            events.insert(end - 1, Event::Empty(bare));
+            end - 1
+        }
+    };
+    let keys = keys_of(&events, at);
+    if let Some(&(i, _)) = keys.iter().find(|(_, k)| (k - t).abs() <= reach) {
+        let value = element(&events[i]).and_then(|e| get(e, "v")).unwrap_or_default();
+        events.remove(i);
+        if keys.len() == 1 {
+            // Nothing left to animate: the channel goes back to one value.
+            let end = end_of(&events, at);
+            events.drain(at..end);
+            let mut bare = BytesStart::new(name).into_owned();
+            bare.push_attribute(("value", value.as_str()));
+            events.insert(at, Event::Empty(bare));
+        }
+        return Ok((write(&events)?, false));
+    }
+    let (value, count) = if keys.is_empty() {
+        let text = element(&events[at])
+            .and_then(|e| get(e, "value"))
+            .unwrap_or_else(|| channel.resting().to_string());
+        let n = numbers(&text);
+        (pad3(&n), n.len().max(1))
+    } else {
+        (sampled(&events, at, t), width_of(&events, at))
+    };
+    open_channel(&mut events, at);
+    if let Event::Start(e) = &events[at] {
+        let next = with_attributes(e, &["value"], |_, _| None, &[])?;
+        events[at] = Event::Start(next);
+    }
+    set_key(&mut events, at, t, value, count, None);
+    Ok((write(&events)?, true))
+}
+
+/// Gives the key at the playhead the next easing in `EASINGS` after the one
+/// it has: how the motion reaches that key from the one before it. Returns its name, or `None` where there is no key.
+pub fn step_easing(
+    xml: &str,
+    id: u32,
+    channels: &[Channel],
+    playhead_ms: f64,
+    reach_ms: f64,
+) -> Result<(String, Option<&'static str>), ImportError> {
+    let mut events = read(xml)?;
+    let layer = find_layer(&events, id).ok_or_else(|| fail("that layer is gone"))?;
+    let Some(t) = key_time(&events, layer, Some(playhead_ms)) else {
+        return Ok((xml.to_string(), None));
+    };
+    let window = (time_of(&events, layer, "endTime") - time_of(&events, layer, "startTime")) as f32;
+    let reach = (reach_ms as f32 / window).max(SAME_KEY);
+    let mut named = None;
+    let mut next_name: Option<&'static str> = None;
+    for &channel in channels {
+        let Some(at) = channel_at(&events, layer, channel) else {
+            continue;
+        };
+        let Some(&(i, _)) = keys_of(&events, at).iter().find(|(_, k)| (k - t).abs() <= reach) else {
+            continue;
+        };
+        let Some(e) = element(&events[i]) else { continue };
+        if next_name.is_none() {
+            let now = get(e, "e").unwrap_or_else(|| "linear".into());
+            let at_now = EASINGS.iter().position(|(s, _)| *s == now.trim()).unwrap_or(0);
+            next_name = Some(EASINGS[(at_now + 1) % EASINGS.len()].0);
+        }
+        let ease = next_name.unwrap_or("linear");
+        let next = with_attributes(e, &["e"], |_, _| None, &[("e", ease.to_string())])?;
+        events[i] = Event::Empty(next);
+        named = EASINGS.iter().find(|(s, _)| *s == ease).map(|(_, n)| *n);
+    }
+    Ok((write(&events)?, named))
+}
+
 /// Makes sure the layer at `at` has an open and a close, so it can hold things.
 fn open_layer(events: &mut Events, at: usize) {
     if let Event::Empty(e) = &events[at] {
@@ -1297,6 +1669,120 @@ pub fn set_effect_value(
         }
     }
     write(&events)
+}
+
+/// Puts layers that sit side by side in one group, in the place of the
+/// topmost of them and in the order they had. A group starts out doing nothing
+/// to what it holds, so nothing moves. Layers that had a parent outside the
+/// group, or were the parent of one outside it, are let go of it (they stay
+/// where they are). Returns the group's id.
+pub fn group_layers(xml: &str, ids: &[u32]) -> Result<(String, u32), ImportError> {
+    if ids.len() < 2 {
+        return Err(fail("pick two or more layers to group"));
+    }
+    let mut xml = xml.to_string();
+    // Parents may not reach across the edge of a group.
+    let scene = parse_scene(&xml)?;
+    let mut loose: Vec<u32> = Vec::new();
+    for layer in scene.all_layers() {
+        let in_it = ids.contains(&layer.id);
+        if let Some(p) = layer.parent {
+            if in_it != ids.contains(&p) {
+                loose.push(layer.id);
+            }
+        }
+    }
+    for id in loose {
+        xml = set_parent(&xml, id, None)?;
+    }
+    let mut events = read(&xml)?;
+    let found = ranges(&events, ids);
+    if found.len() != ids.len() {
+        return Err(fail("a layer cannot go into a group that holds it"));
+    }
+    let place = container(&events, found[0].0)?;
+    if found.iter().any(|&(a, ..)| container(&events, a).ok() != Some(place)) {
+        return Err(fail("those layers are in different places: pick ones that sit together"));
+    }
+    let start = found.iter().map(|&(a, ..)| time_of(&events, a, "startTime")).min().unwrap_or(0);
+    let end = found.iter().map(|&(a, ..)| time_of(&events, a, "endTime")).max().unwrap_or(start + 1);
+    let id = unused_id(&events);
+    let top = found.last().map(|&(a, ..)| a).unwrap_or(0);
+    let mut inside: Events = Vec::new();
+    let mut before_top = 0;
+    for &(a, b, _) in &found {
+        inside.extend(events[a..b].iter().cloned());
+        if a < top {
+            before_top += b - a;
+        }
+    }
+    for &(a, b, _) in found.iter().rev() {
+        events.drain(a..b);
+    }
+    let mut open = BytesStart::new("group").into_owned();
+    for (k, v) in [
+        ("id", id.to_string()),
+        ("label", "Group".to_string()),
+        ("startTime", start.to_string()),
+        ("endTime", end.to_string()),
+    ] {
+        open.push_attribute((k, v.as_str()));
+    }
+    let mut body = vec![Event::Start(open)];
+    body.extend(inside);
+    body.push(Event::End(BytesEnd::new("group")));
+    events.splice(top - before_top..top - before_top, body);
+    Ok((write(&events)?, id))
+}
+
+/// Takes a group apart: what it held goes into its place, each layer where it
+/// was on the canvas. A group with effects of its own cannot be taken apart,
+/// since they would go with it.
+pub fn ungroup_layer(xml: &str, id: u32) -> Result<(String, Vec<u32>), ImportError> {
+    let scene = parse_scene(xml)?;
+    let group = find(&scene.layers, id)
+        .filter(|l| matches!(l.kind, am_core::scene::LayerKind::Group))
+        .ok_or_else(|| fail("that is not a group"))?;
+    if !group.effects.is_empty() {
+        return Err(fail("take the effects off the group first"));
+    }
+    let rest = Rest::of(group);
+    let mut events = read(xml)?;
+    let at = find_layer(&events, id).ok_or_else(|| fail("that layer is gone"))?;
+    let mut held: Vec<(usize, usize)> = LAYER_TAGS
+        .iter()
+        .flat_map(|name| children(&events, at, name))
+        .collect();
+    held.sort();
+    let ids: Vec<u32> = held.iter().filter_map(|&(a, _)| id_of(&events[a])).collect();
+    // Last first, so that what is added to one layer does not move the places
+    // of the ones still to come.
+    for &(a, _) in held.iter().rev() {
+        keep_in_place(&mut events, a, &[rest])?;
+    }
+    // Recompute: keep_in_place may have opened or added elements.
+    let at = find_layer(&events, id).ok_or_else(|| fail("that layer is gone"))?;
+    let end = end_of(&events, at);
+    let mut kept: Events = Vec::new();
+    let mut spans: Vec<(usize, usize)> = LAYER_TAGS
+        .iter()
+        .flat_map(|name| children(&events, at, name))
+        .collect();
+    spans.sort();
+    for (a, b) in spans {
+        kept.extend(events[a..b].iter().cloned());
+    }
+    events.splice(at..end, kept);
+    // Whatever named the group as its parent has nothing to name now.
+    for i in layer_starts(&events) {
+        let parent = element(&events[i])
+            .and_then(|e| get(e, "parent"))
+            .and_then(|v| layer_id(&v));
+        if parent == Some(id) {
+            set_attributes(&mut events, i, &["parent"], &[])?;
+        }
+    }
+    Ok((write(&events)?, ids))
 }
 
 /// What a new layer can be.
@@ -2013,6 +2499,122 @@ mod tests {
         assert_eq!(effects(&scene.layers[0]), vec!["com.alightcreative.effects.invert"]);
         assert!(remove_effect(&less, 1, 5).is_err());
         assert!(add_effect(&less, 9, "x", &[]).is_err());
+    }
+
+    const ANIMATING: &str = r##"<scene width="200" height="200" totalTime="4000" fps="30">
+  <shape id="1" startTime="1000" endTime="3000" fillType="color" s=".rect">
+    <transform><location value="100,100,0"/><opacity value="1"/></transform>
+  </shape>
+</scene>"##;
+
+    fn location_keys(xml: &str) -> Vec<(f32, [f32; 2])> {
+        let scene = parse_scene(xml).unwrap();
+        scene.layers[0]
+            .transform
+            .location
+            .keyframes()
+            .iter()
+            .map(|k| (k.time, k.value))
+            .collect()
+    }
+
+    #[test]
+    fn keys_are_put_down_in_time_order_and_taken_up_again() {
+        // The layer runs 1000..3000, so 2000 is the middle of it.
+        let (a, put) = toggle_key(ANIMATING, 1, Channel::Position, 2000.0, 16.0).unwrap();
+        assert!(put);
+        assert_eq!(location_keys(&a), vec![(0.5, [100.0, 100.0])]);
+        let (b, put) = toggle_key(&a, 1, Channel::Position, 3000.0, 16.0).unwrap();
+        assert!(put);
+        let (c, _) = toggle_key(&b, 1, Channel::Position, 1000.0, 16.0).unwrap();
+        let times: Vec<f32> = location_keys(&c).iter().map(|k| k.0).collect();
+        assert_eq!(times, vec![0.0, 0.5, 1.0]);
+        assert_eq!(key_state(&c, 1, Channel::Position, 2000.0, 16.0), KeyState::Keyed);
+        assert_eq!(key_state(&c, 1, Channel::Position, 2500.0, 16.0), KeyState::Animated);
+        assert_eq!(key_state(&c, 1, Channel::Size, 2000.0, 16.0), KeyState::Still);
+        // Off again, down to the last one, which leaves a plain value.
+        let (d, put) = toggle_key(&c, 1, Channel::Position, 2000.0, 16.0).unwrap();
+        assert!(!put);
+        assert_eq!(location_keys(&d).len(), 2);
+        let (e, _) = toggle_key(&d, 1, Channel::Position, 3000.0, 16.0).unwrap();
+        let (f, _) = toggle_key(&e, 1, Channel::Position, 1000.0, 16.0).unwrap();
+        assert!(location_keys(&f).is_empty());
+        assert_eq!(parse_scene(&f).unwrap().layers[0].transform.location.sample(0.3), [100.0, 100.0]);
+        // Outside the layer there is nothing to key.
+        assert!(toggle_key(ANIMATING, 1, Channel::Position, 500.0, 16.0).is_err());
+    }
+
+    #[test]
+    fn a_move_at_the_playhead_keys_instead_of_shifting_every_key() {
+        let (a, _) = toggle_key(ANIMATING, 1, Channel::Position, 1000.0, 16.0).unwrap();
+        let (b, _) = toggle_key(&a, 1, Channel::Position, 3000.0, 16.0).unwrap();
+        // Half way through, 50 to the right: a new key, the others where they were.
+        let moved = offset_layers_at(&b, &[(1, [50.0, 0.0])], Some(2000.0)).unwrap();
+        let keys = location_keys(&moved);
+        assert_eq!(keys.len(), 3);
+        assert_eq!(keys[0], (0.0, [100.0, 100.0]));
+        assert_eq!(keys[1], (0.5, [150.0, 100.0]));
+        assert_eq!(keys[2], (1.0, [100.0, 100.0]));
+        // Without a playhead it is the old thing: every key goes.
+        let all = offset_layers_at(&b, &[(1, [50.0, 0.0])], None).unwrap();
+        assert_eq!(location_keys(&all).iter().map(|k| k.1[0]).collect::<Vec<_>>(), vec![150.0, 150.0]);
+        // A channel without keys is just set, playhead or not.
+        let turned = turn_layers_at(&b, &[1], 30.0, Some(2000.0)).unwrap();
+        assert_eq!(parse_scene(&turned).unwrap().layers[0].transform.rotation.sample(0.2), 30.0);
+    }
+
+    #[test]
+    fn a_key_takes_an_easing_and_the_value_follows_it() {
+        let (a, _) = toggle_key(ANIMATING, 1, Channel::Opacity, 1000.0, 16.0).unwrap();
+        let faded = fade_layers_at(&a, &[1], -1.0, Some(1000.0)).unwrap();
+        let (b, _) = toggle_key(&faded, 1, Channel::Opacity, 3000.0, 16.0).unwrap();
+        let b = fade_layers_at(&b, &[1], 1.0, Some(3000.0)).unwrap();
+        // How a key is reached is set on the key it arrives at.
+        let (c, name) = step_easing(&b, 1, &[Channel::Opacity], 3000.0, 16.0).unwrap();
+        assert_eq!(name, Some("Ease in"));
+        let at = |xml: &str| parse_scene(xml).unwrap().layers[0].transform.opacity.sample(0.25);
+        // Opacity runs from 0 at the start to 1 at the end; slow at first with ease in.
+        assert!((at(&b) - 0.25).abs() < 0.01, "{}", at(&b));
+        assert!(at(&c) < 0.2, "{} {c}", at(&c));
+        let (_, none) = step_easing(&b, 1, &[Channel::Opacity], 2000.0, 16.0).unwrap();
+        assert_eq!(none, None);
+    }
+
+    #[test]
+    fn layers_are_grouped_where_the_top_one_was_and_taken_apart_again() {
+        let xml = r##"<scene width="200" height="200" totalTime="4000" fps="30">
+  <shape id="1" startTime="0" endTime="2000" fillType="color" s=".rect"/>
+  <shape id="2" startTime="500" endTime="4000" fillType="color" s=".rect"/>
+  <shape id="3" startTime="0" endTime="4000" fillType="color" s=".rect"/>
+  <shape id="4" startTime="0" endTime="4000" fillType="color" s=".rect"/>
+</scene>"##;
+        let (grouped, group) = group_layers(xml, &[1, 3]).unwrap();
+        let scene = parse_scene(&grouped).unwrap();
+        // 1 and 3 went in, and the group sits where 3 was: above 2, below 4.
+        assert_eq!(scene.layers.iter().map(|l| l.id).collect::<Vec<_>>(), vec![2, group, 4]);
+        let held = &scene.layers[1];
+        assert_eq!(held.children.iter().map(|l| l.id).collect::<Vec<_>>(), vec![1, 3]);
+        assert_eq!((held.start_time, held.end_time), (0, 4000));
+        assert!(group_layers(xml, &[1]).is_err());
+        let (apart, ids) = ungroup_layer(&grouped, group).unwrap();
+        assert_eq!(ids, vec![1, 3]);
+        let scene = parse_scene(&apart).unwrap();
+        assert_eq!(scene.layers.iter().map(|l| l.id).collect::<Vec<_>>(), vec![2, 1, 3, 4]);
+        assert!(ungroup_layer(&apart, 2).is_err());
+    }
+
+    #[test]
+    fn grouping_lets_go_of_a_parent_the_group_does_not_hold() {
+        let xml = r##"<scene width="200" height="200" totalTime="1000" fps="30">
+  <nullobj id="1" startTime="0" endTime="1000"><transform><location value="50,0,0"/></transform></nullobj>
+  <shape id="2" startTime="0" endTime="1000" fillType="color" s=".rect" parent="1"><transform><location value="10,0,0"/></transform></shape>
+  <shape id="3" startTime="0" endTime="1000" fillType="color" s=".rect"/>
+</scene>"##;
+        let (grouped, _) = group_layers(xml, &[2, 3]).unwrap();
+        let scene = parse_scene(&grouped).unwrap();
+        let child = scene.all_layers().into_iter().find(|l| l.id == 2).unwrap().clone();
+        assert_eq!(child.parent, None);
+        assert_eq!(child.transform.location.sample(0.0)[0], 60.0);
     }
 
     #[test]

@@ -5,6 +5,7 @@ use gpui::{div, img, prelude::*, px, ClickEvent, Context, ObjectFit, SharedStrin
 
 use super::{display_name, icons, shorten, theme as t, timeline, warn_mark};
 use crate::store::Kind;
+use am_import::edit;
 use crate::Player;
 
 /// Which tool the panel is showing.
@@ -41,7 +42,7 @@ pub(super) fn layer_actions(
     } else {
         ("eye", "Hide  (H)")
     };
-    let actions: [(&str, &str, &str, fn(&mut Player)); 7] = [
+    let actions: [(&str, &str, &str, fn(&mut Player)); 8] = [
         ("copy-layer", "copy", "Copy layer  (Ctrl+C)", Player::copy_selected),
         ("paste-layer", "paste", "Paste layer  (Ctrl+V)", Player::paste_layers),
         (
@@ -57,6 +58,12 @@ pub(super) fn layer_actions(
             Player::duplicate_selected,
         ),
         ("split-layer", "split", "Split at the playhead  (S)", Player::split_selected),
+        (
+            "group-layer",
+            "group",
+            "Group the picked layers, or take a group apart  (Ctrl+G)",
+            Player::group_or_ungroup,
+        ),
         ("hide-layer", eye, hide, Player::toggle_hidden),
         ("delete-layer", "trash", "Delete  (Del)", Player::delete_selected),
     ];
@@ -352,7 +359,117 @@ fn move_tool(
         ("X", format!("{:.1}", xf.anchor[0])),
         ("Y", format!("{:.1}", xf.anchor[1])),
     ))
+    .child(key_row(
+        player,
+        &[
+            ("key-pos", edit::Channel::Position, "Position"),
+            ("key-size", edit::Channel::Size, "Size"),
+            ("key-turn", edit::Channel::Turn, "Turn"),
+        ],
+        true,
+        cx,
+    ))
     .child(hint("Or use the box on the preview: drag inside to move, the corners to scale, the dot to turn."))
+}
+
+/// Diamonds for putting a key at the playhead on each of these channels, and
+/// the switches for recording and for the curve into the key.
+fn key_row(
+    player: &Player,
+    channels: &[(&'static str, edit::Channel, &'static str)],
+    extras: bool,
+    cx: &mut Context<Player>,
+) -> gpui::Div {
+    let mut row = div().px_3().py_1().flex().flex_col().gap_1().child(
+        div()
+            .text_size(px(10.0))
+            .text_color(t::faint())
+            .child("KEYS AT THE PLAYHEAD"),
+    );
+    let mut diamonds = div().flex().gap_1();
+    for &(id, channel, name) in channels {
+        let state = player.key_state_of(channel).unwrap_or(edit::KeyState::Still);
+        let (mark, colour, said) = match state {
+            edit::KeyState::Keyed => ("key-on", t::accent(), format!("{name}: take the key off")),
+            edit::KeyState::Animated => ("key", t::accent(), format!("{name}: add a key here")),
+            edit::KeyState::Still => ("key", t::muted(), format!("{name}: add a key here, and start animating it")),
+        };
+        diamonds = diamonds.child(
+            div()
+                .id(id)
+                .flex_1()
+                .h(px(30.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .rounded_md()
+                .bg(t::elevated())
+                .hover(|st| st.bg(t::row_selected()))
+                .tooltip(icons::tip_text(said))
+                .child(icons::glyph(mark, colour))
+                .child(div().text_xs().text_color(t::muted()).child(name))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_key_on(channel);
+                    cx.notify();
+                })),
+        );
+    }
+    row = row.child(diamonds);
+    if extras {
+        let on = player.autokey;
+        row = row.child(
+            div()
+                .flex()
+                .gap_1()
+                .child(
+                    div()
+                        .id("autokey")
+                        .flex_1()
+                        .h(px(26.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(if on { t::accent() } else { t::hairline() })
+                        .bg(if on { t::accent_fill() } else { t::elevated() })
+                        .text_xs()
+                        .text_color(t::text())
+                        .tooltip(icons::tip(
+                            "Record: moving, scaling or turning something that is animated puts a key at the playhead, not a shift of every key",
+                        ))
+                        .child(if on { "Record: on" } else { "Record: off" })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.autokey = !this.autokey;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .id("key-curve")
+                        .flex_1()
+                        .h(px(26.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_md()
+                        .bg(t::elevated())
+                        .hover(|st| st.bg(t::row_selected()))
+                        .text_xs()
+                        .text_color(t::text())
+                        .tooltip(icons::tip(
+                            "Change the curve into the key at the playhead: linear, ease in, ease out, ease in and out",
+                        ))
+                        .child("Curve")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.step_easing_selected();
+                            cx.notify();
+                        })),
+                ),
+        );
+    }
+    row
 }
 
 fn blend_tool(
@@ -408,6 +525,11 @@ fn blend_tool(
         body
     };
     let single = player.selection().len() == 1;
+    let body = if single {
+        body.child(key_row(player, &[("key-opacity", edit::Channel::Opacity, "Opacity")], false, cx))
+    } else {
+        body
+    };
     let body = if single {
         let said = match layer.parent {
             Some(p) => player

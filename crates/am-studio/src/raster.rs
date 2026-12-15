@@ -6372,6 +6372,51 @@ mod tests {
         assert!(after.get(160, 100)[2] > 150, "it went 60 along with the null");
     }
 
+    /// Putting layers in a group changes nothing on screen, and taking a moved,
+    /// turned group apart leaves each layer where the group had it.
+    #[test]
+    fn grouping_and_ungrouping_keep_layers_where_they_are() {
+        use am_import::edit;
+        let base = r##"<scene width="200" height="200" totalTime="1000" fps="30" bgcolor="#FF000000"></scene>"##;
+        let (xml, a) = edit::add_layer(base, edit::NewLayer::Triangle, (0, 1000)).unwrap();
+        let xml = edit::offset_layers(&xml, &[(a, [-50.0, 20.0])]).unwrap();
+        let (xml, b) = edit::add_layer(&xml, edit::NewLayer::Hexagon, (0, 1000)).unwrap();
+        let xml = edit::offset_layers(&xml, &[(b, [40.0, -30.0])]).unwrap();
+        let draw = |xml: &str| render_sized(&am_import::parse_scene(xml).unwrap(), 100.0, None, None, 200, 200);
+        let before = draw(&xml);
+        let (grouped, group) = edit::group_layers(&xml, &[a, b]).unwrap();
+        let after = draw(&grouped);
+        assert_eq!(before.data, after.data, "grouping moved something");
+        // Now move and turn the group, then take it apart: the picture is the same.
+        let moved = edit::offset_layers(&grouped, &[(group, [30.0, 10.0])]).unwrap();
+        let moved = edit::turn_layers(&moved, &[group], 25.0).unwrap();
+        let moved = edit::scale_layers(&moved, &[group], 0.8).unwrap();
+        let with_group = draw(&moved);
+        let (apart, _) = edit::ungroup_layer(&moved, group).unwrap();
+        let without = draw(&apart);
+        let differing = with_group
+            .data
+            .iter()
+            .zip(&without.data)
+            .filter(|(x, y)| x.abs_diff(**y) > 8)
+            .count();
+        let bbox = |f: &Frame| {
+            let (mut x0, mut y0, mut x1, mut y1) = (999, 999, 0, 0);
+            for y in 0..200u32 {
+                for x in 0..200u32 {
+                    if f.get(x, y)[2] > 100 {
+                        x0 = x0.min(x);
+                        y0 = y0.min(y);
+                        x1 = x1.max(x);
+                        y1 = y1.max(y);
+                    }
+                }
+            }
+            (x0, y0, x1, y1)
+        };
+        assert!(differing < 40, "{differing} bytes differ after taking the group apart: {:?} vs {:?}\n{apart}", bbox(&with_group), bbox(&without));
+    }
+
     /// A single `<media>` layer must show its picture, not a tint. The test
     /// picture is four differently-coloured quadrants, so the rendered frame
     /// says both *that* the texture was used and which way up it went.

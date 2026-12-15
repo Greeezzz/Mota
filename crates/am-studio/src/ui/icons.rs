@@ -71,6 +71,8 @@ icons! {
     "blend" => r#"<path d="M12 3s7 7 7 11a7 7 0 01-14 0c0-4 7-11 7-11z"/>"#,
     "turn" => r#"<path d="M20 12a8 8 0 11-3-6M17 2v5h-5"/>"#,
     "opacity" => r##"<circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 010 16z" fill="#000"/>"##,
+    "key" => r#"<path d="M12 3l8 9-8 9-8-9z"/>"#,
+    "key-on" => r#"<path d="M12 3l8 9-8 9-8-9z" fill="currentColor"/>"#,
     "link" => r#"<path d="M10 14a4 4 0 005.7 0l3-3a4 4 0 00-5.7-5.7l-1 1M14 10a4 4 0 00-5.7 0l-3 3a4 4 0 005.7 5.7l1-1"/>"#,
     "scale" => r#"<path d="M4 20L20 4M13 4h7v7M11 20H4v-7"/>"#,
 }
