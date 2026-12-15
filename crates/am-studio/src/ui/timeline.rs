@@ -514,6 +514,54 @@ pub fn render(player: &mut Player, cx: &mut Context<Player>) -> gpui::Div {
                 .child(over_all)
                 .child(
                     div()
+                        .id("tl-add-text")
+                        .absolute()
+                        .right(px(24.0))
+                        .bottom(px(126.0))
+                        .size(px(32.0))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(t::elevated())
+                        .border_1()
+                        .border_color(t::border())
+                        .hover(|st| st.bg(t::row_selected()))
+                        .shadow_lg()
+                        .occlude()
+                        .child(icons::glyph("text", t::text()))
+                        .tooltip(icons::tip("Add text at the playhead"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.add_text_layer();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .id("tl-add-shape")
+                        .absolute()
+                        .right(px(24.0))
+                        .bottom(px(82.0))
+                        .size(px(32.0))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(t::elevated())
+                        .border_1()
+                        .border_color(t::border())
+                        .hover(|st| st.bg(t::row_selected()))
+                        .shadow_lg()
+                        .occlude()
+                        .child(icons::glyph("shape", t::text()))
+                        .tooltip(icons::tip("Add a rectangle at the playhead"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.add_shape_layer();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
                         .id("tl-add")
                         .absolute()
                         .right(px(16.0))

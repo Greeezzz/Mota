@@ -759,7 +759,9 @@ fn text_picture(text: &TextContent, t: f32, style: TextStyle) -> Option<std::syn
         return Some(hit.clone());
     }
 
-    let spec = text.font.as_deref().map(am_text::FontSpec::parse)?;
+    // A layer that names no font gets the app's own default, which falls back
+    // like any other font that is not on this machine.
+    let spec = am_text::FontSpec::parse(text.font.as_deref().unwrap_or("Roboto"));
     // A font that is not here still draws, in a stand-in, so the words and
     // their place can be read. The UI marks the layer as missing its font.
     // One lock for the whole chain: taking it twice in a statement deadlocks.
@@ -4706,6 +4708,24 @@ mod tests {
             "what is below is not: {}",
             red(w / 2, w / 2)
         );
+    }
+
+    #[test]
+    fn a_text_layer_that_names_no_font_still_draws_its_words() {
+        const XML: &str = r##"<scene width="200" height="100" totalTime="1000" fps="30">
+  <text id="1" startTime="0" endTime="1000" fillType="color" size="18">
+    <transform><location value="100,50"/></transform>
+    <fillColor value="#FFFFFFFF"/>
+    <content>Text</content>
+  </text>
+</scene>"##;
+        let scene = parse_scene(XML).expect("parses");
+        let frame = render_with(&scene, 500.0, None, None);
+        let lit = frame.data.chunks_exact(4).filter(|p| p[0] > 128).count();
+        // Letters leave most of the frame dark; the stand-in box that used to
+        // appear here lit a solid block.
+        let box_like = (54.0f32 * 4.0 * 54.0) as usize;
+        assert!(lit > 0 && lit < box_like / 2, "{lit} lit pixels");
     }
 
     #[test]

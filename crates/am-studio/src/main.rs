@@ -234,6 +234,9 @@ struct Player {
     pub(crate) url_text: String,
     pub(crate) url_error: Option<String>,
     url_focus: gpui::FocusHandle,
+    /// The new-project sheet: its choices and the fields that take typing.
+    pub(crate) blank: project::Blank,
+    blank_focus: [gpui::FocusHandle; 4],
     /// The inspector's text field, for the content of a text layer.
     text_focus: gpui::FocusHandle,
     size_focus: gpui::FocusHandle,
@@ -817,6 +820,17 @@ impl Player {
             url_text: String::new(),
             url_error: None,
             url_focus: cx.focus_handle(),
+            // `MOTA_NEW=1` opens the new-project sheet at launch, like `MOTA_SHEET`.
+            blank: project::Blank {
+                open: std::env::var("MOTA_NEW").is_ok(),
+                ..Default::default()
+            },
+            blank_focus: [
+                cx.focus_handle(),
+                cx.focus_handle(),
+                cx.focus_handle(),
+                cx.focus_handle(),
+            ],
             text_focus: cx.focus_handle(),
             size_focus: cx.focus_handle(),
             color_focus: cx.focus_handle(),

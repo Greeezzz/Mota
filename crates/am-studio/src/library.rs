@@ -275,6 +275,43 @@ impl Player {
         self.commit(false);
     }
 
+    /// The window a new text or shape lives in: from the playhead to the end,
+    /// or the whole project when the playhead is at the very end.
+    fn new_layer_span(&self) -> Option<(i64, i64)> {
+        let total = self.loaded.as_ref()?.scene.total_time_ms;
+        let at = self.playhead_ms as i64;
+        let start = if at >= total - 100 { 0 } else { at.max(0) };
+        Some((start, total.max(start + 1)))
+    }
+
+    /// A new text layer on top, with words to replace.
+    pub(crate) fn add_text_layer(&mut self) {
+        let Some(span) = self.new_layer_span() else {
+            return;
+        };
+        self.commit(false);
+        let Some(id) = self.restructure(|xml| edit::add_text_layer(xml, "Text", span)) else {
+            return;
+        };
+        self.select(id);
+        self.notice = Some("added a text layer".into());
+        self.commit(false);
+    }
+
+    /// A new rectangle on top.
+    pub(crate) fn add_shape_layer(&mut self) {
+        let Some(span) = self.new_layer_span() else {
+            return;
+        };
+        self.commit(false);
+        let Some(id) = self.restructure(|xml| edit::add_shape_layer(xml, span)) else {
+            return;
+        };
+        self.select(id);
+        self.notice = Some("added a rectangle".into());
+        self.commit(false);
+    }
+
     fn use_as_song(&mut self, path: &Path) {
         let file = match read(path) {
             Ok(file) => file,

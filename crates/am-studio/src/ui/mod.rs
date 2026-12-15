@@ -7,6 +7,7 @@
 pub mod icons;
 pub(crate) mod inspector;
 pub(crate) mod library;
+mod new_project;
 mod projects;
 mod style_sheet;
 pub mod theme;

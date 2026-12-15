@@ -47,7 +47,12 @@ pub(super) fn render(
                 .text_color(t::muted())
                 .child(format!("PROJECTS  {}", player.projects.len())),
         );
-    let mut cards = div().flex().flex_wrap().gap_4().child(new_card(cx));
+    let mut cards = div()
+        .flex()
+        .flex_wrap()
+        .gap_4()
+        .child(blank_card(cx))
+        .child(new_card(cx));
     let entries = player.projects.clone();
     for (i, entry) in entries.into_iter().enumerate() {
         cards = cards.child(card(player, i, entry, cx));
@@ -79,7 +84,11 @@ pub(super) fn render(
                     this.url_open = true;
                     this.url_error = None;
                 }
-                "escape" => this.url_open = false,
+                "n" if ev.keystroke.modifiers.control => this.open_blank_sheet(),
+                "escape" => {
+                    this.url_open = false;
+                    this.blank.open = false;
+                }
                 _ => {}
             }
             cx.notify();
@@ -106,6 +115,7 @@ pub(super) fn render(
                 .child(grid),
         )
         .child(super::import_sheet(player, window, cx))
+        .child(super::new_project::sheet(player, cx))
 }
 
 fn header(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
@@ -139,6 +149,15 @@ fn header(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
                 .gap_3()
                 .child(notice_line(player))
                 .child(
+                    button("new-project", "New project").on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.open_blank_sheet();
+                            this.blank_focus[0].focus(window);
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(
                     button("open-project-file", "Open file").on_click(cx.listener(
                         |this, _, _, cx| {
                             this.begin_open_file();
@@ -157,6 +176,30 @@ fn header(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
                     )),
                 ),
         )
+}
+
+fn blank_card(cx: &mut Context<Player>) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id("blank-project")
+        .w(px(CARD_W))
+        .h(px(PICTURE_H + 48.0))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .rounded_md()
+        .border_1()
+        .border_color(t::accent())
+        .text_color(t::accent())
+        .hover(|st| st.bg(t::panel()))
+        .child(div().text_size(px(28.0)).child("+"))
+        .child(div().text_xs().child("New project"))
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.open_blank_sheet();
+            this.blank_focus[0].focus(window);
+            cx.notify();
+        }))
 }
 
 fn new_card(cx: &mut Context<Player>) -> gpui::Stateful<gpui::Div> {

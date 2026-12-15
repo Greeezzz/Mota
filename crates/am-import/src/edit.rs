@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use am_core::scene::{layer_id, Layer, Scene};
-use quick_xml::events::{BytesEnd, BytesStart, Event};
+use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 
 use crate::save::{
     children, end_of, fail, find_layer, get, name_of, read, replace_children, tag, with_attributes, write,
@@ -1103,6 +1103,98 @@ pub fn add_media_layer(
     Ok((write(&events)?, (id, uri)))
 }
 
+/// A new text layer on top, centred, from `start` to `end`. The words are
+/// drawn in black on a light background and in white on a dark one, so what was
+/// just added is not invisible. Returns its id.
+pub fn add_text_layer(
+    xml: &str,
+    words: &str,
+    (start, end): (i64, i64),
+) -> Result<(String, u32), ImportError> {
+    let mut events = read(xml)?;
+    let scene = parse_scene(xml)?;
+    let id = unused_id(&events);
+    let bg = scene.bg_color;
+    let light = 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b > 0.5;
+    let ink = if light { "#FF000000" } else { "#FFFFFFFF" };
+    let place = format!("{},{}", scene.width / 2.0, scene.height / 2.0);
+
+    let mut text = BytesStart::new("text");
+    for (name, value) in [
+        ("id", id.to_string()),
+        ("label", words.to_string()),
+        ("startTime", start.to_string()),
+        ("endTime", end.to_string()),
+        ("fillType", "color".to_string()),
+        ("size", "18.0".to_string()),
+    ] {
+        text.push_attribute((name, value.as_str()));
+    }
+    let mut location = BytesStart::new("location");
+    location.push_attribute(("value", place.as_str()));
+    let mut fill = BytesStart::new("fillColor");
+    fill.push_attribute(("value", ink));
+    append_to_scene(
+        &mut events,
+        vec![
+            Event::Start(text),
+            Event::Start(BytesStart::new("transform")),
+            Event::Empty(location),
+            Event::End(BytesEnd::new("transform")),
+            Event::Empty(fill),
+            Event::Start(BytesStart::new("content")),
+            Event::Text(BytesText::new(words).into_owned()),
+            Event::End(BytesEnd::new("content")),
+            Event::End(BytesEnd::new("text")),
+        ],
+    )?;
+    Ok((write(&events)?, id))
+}
+
+/// A new rectangle on top, centred, a fifth of the canvas wide. Returns its id.
+pub fn add_shape_layer(xml: &str, (start, end): (i64, i64)) -> Result<(String, u32), ImportError> {
+    let mut events = read(xml)?;
+    let scene = parse_scene(xml)?;
+    let id = unused_id(&events);
+    let side = scene.width.min(scene.height) / 5.0;
+    // A rectangle's size is written as half its width and height.
+    let size = format!("{},{}", side / 2.0, side / 2.0);
+    let place = format!("{},{},0", scene.width / 2.0, scene.height / 2.0);
+
+    let mut shape = BytesStart::new("shape");
+    for (name, value) in [
+        ("id", id.to_string()),
+        ("label", "Rectangle".to_string()),
+        ("startTime", start.to_string()),
+        ("endTime", end.to_string()),
+        ("fillType", "color".to_string()),
+        ("s", ".rect".to_string()),
+    ] {
+        shape.push_attribute((name, value.as_str()));
+    }
+    let mut location = BytesStart::new("location");
+    location.push_attribute(("value", place.as_str()));
+    let mut fill = BytesStart::new("fillColor");
+    fill.push_attribute(("value", "#FF3B82F6"));
+    let mut property = BytesStart::new("property");
+    for (name, value) in [("name", "size"), ("type", "vec2"), ("value", size.as_str())] {
+        property.push_attribute((name, value));
+    }
+    append_to_scene(
+        &mut events,
+        vec![
+            Event::Start(shape),
+            Event::Start(BytesStart::new("transform")),
+            Event::Empty(location),
+            Event::End(BytesEnd::new("transform")),
+            Event::Empty(fill),
+            Event::Empty(property),
+            Event::End(BytesEnd::new("shape")),
+        ],
+    )?;
+    Ok((write(&events)?, id))
+}
+
 /// Makes this file the project's song: in place of the one it has, keeping
 /// where that one starts, or as a new one for the whole project.
 pub fn set_song(xml: &str, media: &NewMedia) -> Result<(String, String), ImportError> {
@@ -1135,6 +1227,26 @@ pub fn set_song(xml: &str, media: &NewMedia) -> Result<(String, String), ImportE
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn text_and_shapes_can_be_added_to_an_empty_project() {
+        let xml = r##"<scene width="1080" height="1920" fps="30" totalTime="5000" bgcolor="#FFFFFFFF"></scene>"##;
+        let (xml, text) = add_text_layer(xml, "Hi & <you>", (0, 5000)).expect("text");
+        let (xml, shape) = add_shape_layer(&xml, (1000, 3000)).expect("shape");
+        assert_ne!(text, shape);
+        let scene = parse_scene(&xml).expect("still parses");
+        let layers = scene.all_layers();
+        assert_eq!(layers.len(), 2);
+        let words = layers.iter().find_map(|l| match &l.kind {
+            am_core::scene::LayerKind::Text(t) => Some(t.content.clone()),
+            _ => None,
+        });
+        assert_eq!(words.as_deref(), Some("Hi & <you>"));
+        // A white page gets black words.
+        assert!(xml.contains("#FF000000"));
+        let shape = layers.iter().find(|l| l.id == shape).expect("shape layer");
+        assert_eq!((shape.start_time, shape.end_time), (1000, 3000));
+    }
+
     use super::*;
     use crate::parse_scene;
 

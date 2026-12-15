@@ -147,6 +147,131 @@ fn name_for(scene: &Scene, path: &Path) -> String {
     }
 }
 
+/// What the new-project sheet holds while it is open.
+#[derive(Clone)]
+pub(crate) struct Blank {
+    pub open: bool,
+    pub name: String,
+    pub width: String,
+    pub height: String,
+    pub fps: u32,
+    pub seconds: String,
+    pub background: usize,
+    pub error: Option<String>,
+}
+
+impl Default for Blank {
+    fn default() -> Self {
+        Self {
+            open: false,
+            name: String::new(),
+            width: "1080".into(),
+            height: "1920".into(),
+            fps: 30,
+            seconds: "10".into(),
+            background: 0,
+            error: None,
+        }
+    }
+}
+
+/// The backgrounds the sheet offers: a name and the colour as RRGGBB.
+pub(crate) const BACKGROUNDS: [(&str, &str); 4] = [
+    ("Black", "000000"),
+    ("White", "FFFFFF"),
+    ("Graphite", "1E1E24"),
+    ("Cream", "F4EFE6"),
+];
+
+/// Longest side Mota lets a new project have, and the longest a project may run.
+const MAX_SIDE: u32 = 4096;
+const MAX_SECONDS: u32 = 600;
+
+/// The XML of a project with nothing in it yet.
+pub(crate) fn blank_xml(name: &str, width: u32, height: u32, fps: u32, seconds: u32, rgb: &str) -> String {
+    let title: String = name
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| match c {
+            '&' => "&amp;".to_string(),
+            '<' => "&lt;".to_string(),
+            '>' => "&gt;".to_string(),
+            '"' => "&quot;".to_string(),
+            c => c.to_string(),
+        })
+        .collect();
+    format!(
+        "<scene title=\"{title}\" width=\"{width}\" height=\"{height}\" fps=\"{fps}\" totalTime=\"{}\" bgcolor=\"#FF{rgb}\"></scene>",
+        seconds as u64 * 1000
+    )
+}
+
+impl Blank {
+    /// The numbers the sheet holds, or what is wrong with them.
+    fn checked(&self) -> Result<(u32, u32, u32), String> {
+        let number = |text: &str, what: &str| -> Result<u32, String> {
+            text.trim()
+                .parse::<u32>()
+                .map_err(|_| format!("{what} needs a whole number"))
+        };
+        let (w, h) = (number(&self.width, "Width")?, number(&self.height, "Height")?);
+        if !(16..=MAX_SIDE).contains(&w) || !(16..=MAX_SIDE).contains(&h) {
+            return Err(format!("Width and height go from 16 to {MAX_SIDE}"));
+        }
+        let secs = number(&self.seconds, "Length")?;
+        if !(1..=MAX_SECONDS).contains(&secs) {
+            return Err(format!("Length goes from 1 to {MAX_SECONDS} seconds"));
+        }
+        Ok((w, h, secs))
+    }
+}
+
+/// Makes the project on disk. The unique `source` keeps two blank projects
+/// from being taken for one by the "already in your projects" check.
+pub(crate) fn create_blank(root: &Path, blank: &Blank) -> Result<Entry, String> {
+    let (w, h, secs) = blank.checked()?;
+    let name = match blank.name.trim() {
+        "" => "Untitled",
+        n => n,
+    };
+    let rgb = BACKGROUNDS[blank.background.min(BACKGROUNDS.len() - 1)].1;
+    let xml = blank_xml(name, w, h, blank.fps, secs, rgb);
+    let scene = parse_scene(&xml).map_err(|e| e.to_string())?;
+    let project = build_project(&xml, &scene, &[], &[], |_| None).map_err(|e| e.to_string())?;
+    let package = write_package("project.xml", &project).map_err(|e| e.to_string())?;
+    let mut meta = Meta {
+        name: name.to_string(),
+        source: format!("blank-{:x}", store::now_ms()),
+        ..Default::default()
+    };
+    describe(&mut meta, &scene);
+    store::create(root, meta, &package).map_err(|e| format!("could not make the project: {e}"))
+}
+
+impl Player {
+    /// Opens the new-project sheet with its last choices.
+    pub(crate) fn open_blank_sheet(&mut self) {
+        self.blank.error = None;
+        self.blank.open = true;
+    }
+
+    /// Makes the project the sheet describes and opens it.
+    pub(crate) fn create_blank_project(&mut self) {
+        match create_blank(&store::data_dir(), &self.blank) {
+            Ok(entry) => {
+                if self.open_project(entry) {
+                    self.blank.open = false;
+                    self.blank.error = None;
+                    self.notice = Some("new project".into());
+                } else {
+                    self.blank.error = self.notice.clone();
+                }
+            }
+            Err(e) => self.blank.error = Some(e),
+        }
+    }
+}
+
 impl Player {
     /// The project page's list, read again from disk.
     pub(crate) fn refresh_projects(&mut self) {
@@ -313,6 +438,45 @@ impl Player {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_blank_project_is_kept_and_opens_again() {
+        let root = std::env::temp_dir().join(format!("mota-blank-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let blank = Blank {
+            name: "A \"fine\" <one> & co".into(),
+            width: "1080".into(),
+            height: "1350".into(),
+            fps: 24,
+            seconds: "7".into(),
+            background: 1,
+            ..Default::default()
+        };
+        let entry = create_blank(&root, &blank).expect("made");
+        assert_eq!((entry.meta.width, entry.meta.height, entry.meta.duration_ms), (1080, 1350, 7000));
+        let package = am_import::open_package(&entry.project().to_string_lossy()).expect("opens");
+        assert_eq!(package.scene.fps, 24.0);
+        assert_eq!(package.scene.title.as_deref(), Some("A \"fine\" <one> & co"));
+        assert_eq!(package.scene.bg_color.r, 1.0);
+        // A second one is its own project.
+        let again = create_blank(&root, &blank).expect("made again");
+        assert_ne!(entry.dir, again.dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_sheet_refuses_sizes_and_lengths_that_make_no_sense() {
+        for (w, h, secs) in [("0", "1920", "10"), ("1080", "99999", "10"), ("abc", "10", "10"), ("1080", "1920", "0"), ("1080", "1920", "100000")] {
+            let blank = Blank {
+                width: w.into(),
+                height: h.into(),
+                seconds: secs.into(),
+                ..Default::default()
+            };
+            assert!(blank.checked().is_err(), "{w}x{h} {secs}s");
+        }
+        assert_eq!(Blank::default().checked(), Ok((1080, 1920, 10)));
+    }
+
     use super::*;
 
     const XML: &str = r#"<scene title="Coba" width="100" height="200" totalTime="4000" fps="30">
