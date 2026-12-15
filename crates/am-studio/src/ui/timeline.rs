@@ -583,9 +583,9 @@ pub fn render(player: &mut Player, cx: &mut Context<Player>) -> gpui::Div {
                         .shadow_lg()
                         .occlude()
                         .child(icons::glyph("shape", t::text()))
-                        .tooltip(icons::tip("Add a rectangle at the playhead"))
+                        .tooltip(icons::tip("Add a shape or a null object at the playhead"))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.add_shape_layer();
+                            this.add_menu = true;
                             cx.notify();
                         })),
                 )

@@ -116,6 +116,19 @@ impl Rest {
         }
     }
 
+    /// The reverse of `place`: a point in the numbers above this parent, in the
+    /// numbers of a child that sits where that point is.
+    fn unplace(&self, [x, y]: [f32; 2]) -> [f32; 2] {
+        let (x, y) = (x - self.location[0], y - self.location[1]);
+        let (sin, cos) = (-self.rotation).to_radians().sin_cos();
+        let (x, y) = (x * cos - y * sin, x * sin + y * cos);
+        let k = |v: f32, by: f32| if by.abs() < 1.0e-6 { v } else { v / by };
+        [
+            k(x, self.scale[0]) + self.anchor[0],
+            k(y, self.scale[1]) + self.anchor[1],
+        ]
+    }
+
     /// A point in the child's numbers, in the numbers above this parent.
     fn place(&self, [x, y]: [f32; 2]) -> [f32; 2] {
         let x = (x - self.anchor[0]) * self.scale[0];
@@ -1091,6 +1104,333 @@ fn unused_id(events: &[Event<'static>]) -> u32 {
     free_id(&used, &mut last)
 }
 
+/// Which of the layers a layer could be parented to, and in what order: those
+/// beside it that would not end up under themselves, null objects first.
+pub fn parent_choices(scene: &Scene, id: u32) -> Vec<u32> {
+    fn siblings<'a>(layers: &'a [Layer], id: u32) -> Option<&'a [Layer]> {
+        if layers.iter().any(|l| l.id == id) {
+            return Some(layers);
+        }
+        layers.iter().find_map(|l| {
+            siblings(&l.children, id).or_else(|| match &l.kind {
+                am_core::scene::LayerKind::Nested(inner) => siblings(&inner.layers, id),
+                _ => None,
+            })
+        })
+    }
+    let Some(beside) = siblings(&scene.layers, id) else {
+        return Vec::new();
+    };
+    let under_it = |mut at: Option<u32>| {
+        let mut steps = 0;
+        while let Some(p) = at {
+            if p == id {
+                return true;
+            }
+            at = beside.iter().find(|l| l.id == p).and_then(|l| l.parent);
+            steps += 1;
+            if steps > 64 {
+                return true;
+            }
+        }
+        false
+    };
+    let mut nulls: Vec<u32> = Vec::new();
+    let mut others: Vec<u32> = Vec::new();
+    for layer in beside.iter().filter(|l| l.id != id && !under_it(Some(l.id))) {
+        if matches!(layer.kind, am_core::scene::LayerKind::Null) {
+            nulls.push(layer.id);
+        } else {
+            others.push(layer.id);
+        }
+    }
+    nulls.extend(others);
+    nulls
+}
+
+/// Makes `parent` (or nothing) the layer `id` is parented to, leaving the
+/// layer where it is on the canvas: its own numbers change to make up for it.
+/// The two have to be beside each other, and a layer cannot go under itself.
+pub fn set_parent(xml: &str, id: u32, parent: Option<u32>) -> Result<String, ImportError> {
+    let scene = parse_scene(xml)?;
+    if let Some(p) = parent {
+        if !parent_choices(&scene, id).contains(&p) {
+            return Err(fail("that layer cannot go there"));
+        }
+    }
+    let mut events = read(xml)?;
+    let at = find_layer(&events, id).ok_or_else(|| fail("that layer is gone"))?;
+    let chain = |first: Option<u32>| -> Vec<Rest> {
+        let mut out = Vec::new();
+        let mut next = first;
+        while let Some(layer) = next.filter(|_| out.len() < 64).and_then(|p| find(&scene.layers, p)) {
+            out.push(Rest::of(layer));
+            next = layer.parent;
+        }
+        out
+    };
+    let now = find(&scene.layers, id).and_then(|l| l.parent);
+    if now == parent {
+        return Ok(xml.to_string());
+    }
+    // Out from under the one it has, into the numbers of the layer above...
+    keep_in_place(&mut events, at, &chain(now))?;
+    // ...and in under the new one, so that it stays where it is.
+    let gained = chain(parent);
+    if !gained.is_empty() {
+        change_channel(&mut events, at, "location", "0,0,0", |[x, y, z]| {
+            let ([x, y], z) = gained
+                .iter()
+                .rev()
+                .fold(([x, y], z), |(p, z), rest| (rest.unplace(p), z - rest.z));
+            [x, y, z]
+        })?;
+        let shrink = gained.iter().fold([1.0f32, 1.0], |g, r| {
+            [g[0] * r.scale[0], g[1] * r.scale[1]]
+        });
+        if shrink != [1.0, 1.0] && shrink[0].abs() > 1.0e-6 && shrink[1].abs() > 1.0e-6 {
+            change_channel(&mut events, at, "scale", "1,1", |[x, y, z]| {
+                [x / shrink[0], y / shrink[1], z]
+            })?;
+        }
+        let turn: f32 = gained.iter().map(|r| r.rotation).sum();
+        if turn != 0.0 {
+            change_channel(&mut events, at, "rotation", "0", |[a, b, c]| [a - turn, b, c])?;
+        }
+    }
+    match parent {
+        Some(p) => set_attributes(&mut events, at, &[], &[("parent", p.to_string())])?,
+        None => set_attributes(&mut events, at, &["parent"], &[])?,
+    }
+    write(&events)
+}
+
+/// Makes sure the layer at `at` has an open and a close, so it can hold things.
+fn open_layer(events: &mut Events, at: usize) {
+    if let Event::Empty(e) = &events[at] {
+        let open = e.clone();
+        let close = String::from_utf8_lossy(open.name().as_ref()).into_owned();
+        events[at] = Event::Start(open);
+        events.insert(at + 1, Event::End(BytesEnd::new(close)));
+    }
+}
+
+fn property_event(name: &str, kind: &str, value: &str) -> Event<'static> {
+    let mut property = BytesStart::new("property").into_owned();
+    for (key, v) in [("name", name), ("type", kind), ("value", value)] {
+        property.push_attribute((key, v));
+    }
+    Event::Empty(property)
+}
+
+/// Puts an effect last on a layer's list, with these settings
+/// (`name`, `float`/`int`/`bool`, value) as they start out.
+pub fn add_effect(
+    xml: &str,
+    layer: u32,
+    effect: &str,
+    settings: &[(&str, &str, String)],
+) -> Result<String, ImportError> {
+    let mut events = read(xml)?;
+    let at = find_layer(&events, layer).ok_or_else(|| fail("that layer is gone"))?;
+    open_layer(&mut events, at);
+    let end = end_of(&events, at);
+    let mut open = BytesStart::new("effect").into_owned();
+    open.push_attribute(("id", effect));
+    open.push_attribute(("locallyApplied", "true"));
+    let mut body: Events = Vec::new();
+    if settings.is_empty() {
+        body.push(Event::Empty(open));
+    } else {
+        body.push(Event::Start(open));
+        for (name, kind, value) in settings {
+            body.push(property_event(name, kind, value));
+        }
+        body.push(Event::End(BytesEnd::new("effect")));
+    }
+    events.splice(end - 1..end - 1, body);
+    write(&events)
+}
+
+/// Takes the `index`th effect off a layer.
+pub fn remove_effect(xml: &str, layer: u32, index: usize) -> Result<String, ImportError> {
+    let mut events = read(xml)?;
+    let at = find_layer(&events, layer).ok_or_else(|| fail("that layer is gone"))?;
+    let &(a, b) = children(&events, at, "effect")
+        .get(index)
+        .ok_or_else(|| fail("that effect is gone"))?;
+    events.drain(a..b);
+    write(&events)
+}
+
+/// Sets one setting of the `index`th effect to a value that stays the same
+/// through the layer (any keys it had are gone), adding the setting if the
+/// effect did not have it.
+pub fn set_effect_value(
+    xml: &str,
+    layer: u32,
+    index: usize,
+    name: &str,
+    kind: &str,
+    value: &str,
+) -> Result<String, ImportError> {
+    let mut events = read(xml)?;
+    let at = find_layer(&events, layer).ok_or_else(|| fail("that layer is gone"))?;
+    let &(a, b) = children(&events, at, "effect")
+        .get(index)
+        .ok_or_else(|| fail("that effect is gone"))?;
+    let existing = children(&events, a, "property")
+        .into_iter()
+        .find(|&(p, _)| element(&events[p]).and_then(|e| get(e, "name")).as_deref() == Some(name));
+    match existing {
+        Some((p, q)) => {
+            let ty = element(&events[p])
+                .and_then(|e| get(e, "type"))
+                .unwrap_or_else(|| kind.to_string());
+            events.splice(p..q, [property_event(name, &ty, value)]);
+        }
+        None => {
+            open_layer(&mut events, a);
+            let end = end_of(&events, a);
+            let _ = b;
+            events.splice(end - 1..end - 1, [property_event(name, kind, value)]);
+        }
+    }
+    write(&events)
+}
+
+/// What a new layer can be.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NewLayer {
+    Rectangle,
+    Rounded,
+    Ellipse,
+    Triangle,
+    Star,
+    Hexagon,
+    Null,
+}
+
+impl NewLayer {
+    pub const ALL: [NewLayer; 7] = [
+        NewLayer::Rectangle,
+        NewLayer::Rounded,
+        NewLayer::Ellipse,
+        NewLayer::Triangle,
+        NewLayer::Star,
+        NewLayer::Hexagon,
+        NewLayer::Null,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            NewLayer::Rectangle => "Rectangle",
+            NewLayer::Rounded => "Rounded rectangle",
+            NewLayer::Ellipse => "Ellipse",
+            NewLayer::Triangle => "Triangle",
+            NewLayer::Star => "Star",
+            NewLayer::Hexagon => "Hexagon",
+            NewLayer::Null => "Null object",
+        }
+    }
+
+    /// A closed outline `radius` big around the origin, for the shapes drawn
+    /// as a path.
+    fn outline(self, radius: f32) -> Option<String> {
+        let ring = |points: usize, turn: f32, spike: Option<f32>| -> String {
+            let n = points * if spike.is_some() { 2 } else { 1 };
+            let mut d = String::new();
+            for i in 0..n {
+                let angle = turn + std::f32::consts::TAU * i as f32 / n as f32;
+                let r = match spike {
+                    Some(inner) if i % 2 == 1 => radius * inner,
+                    _ => radius,
+                };
+                let (x, y) = (r * angle.cos(), r * angle.sin());
+                d.push_str(&format!("{}{x:.2} {y:.2}", if i == 0 { "M " } else { "L " }));
+            }
+            d.push('Z');
+            d
+        };
+        let up = -std::f32::consts::FRAC_PI_2;
+        match self {
+            NewLayer::Ellipse => Some(ring(48, 0.0, None)),
+            NewLayer::Triangle => Some(ring(3, up, None)),
+            NewLayer::Star => Some(ring(5, up, Some(0.42))),
+            NewLayer::Hexagon => Some(ring(6, 0.0, None)),
+            _ => None,
+        }
+    }
+}
+
+/// A new layer on top, centred, a fifth of the canvas across. Returns its id.
+pub fn add_layer(
+    xml: &str,
+    kind: NewLayer,
+    (start, end): (i64, i64),
+) -> Result<(String, u32), ImportError> {
+    if kind == NewLayer::Rectangle {
+        return add_shape_layer(xml, (start, end));
+    }
+    let mut events = read(xml)?;
+    let scene = parse_scene(xml)?;
+    let id = unused_id(&events);
+    let side = scene.width.min(scene.height) / 5.0;
+    let place = format!("{},{},0", scene.width / 2.0, scene.height / 2.0);
+    let tag_name = if kind == NewLayer::Null { "nullobj" } else { "shape" };
+
+    let mut layer = BytesStart::new(tag_name);
+    let mut attributes = vec![
+        ("id", id.to_string()),
+        ("label", kind.label().to_string()),
+        ("startTime", start.to_string()),
+        ("endTime", end.to_string()),
+    ];
+    match kind {
+        NewLayer::Null => {}
+        NewLayer::Rounded => {
+            attributes.push(("fillType", "color".to_string()));
+            attributes.push(("s", ".roundrect".to_string()));
+        }
+        _ => attributes.push(("fillType", "color".to_string())),
+    }
+    for (name, value) in &attributes {
+        layer.push_attribute((*name, value.as_str()));
+    }
+    let mut location = BytesStart::new("location");
+    location.push_attribute(("value", place.as_str()));
+    let mut body = vec![
+        Event::Start(layer),
+        Event::Start(BytesStart::new("transform")),
+        Event::Empty(location),
+        Event::End(BytesEnd::new("transform")),
+    ];
+    if kind != NewLayer::Null {
+        let mut fill = BytesStart::new("fillColor");
+        fill.push_attribute(("value", "#FF3B82F6"));
+        body.push(Event::Empty(fill));
+    }
+    if kind == NewLayer::Rounded {
+        let size = format!("{},{}", side / 2.0, side / 2.0);
+        let radius = format!("{}", side / 8.0);
+        for (name, ty, value) in [("size", "vec2", size.as_str()), ("cornerRadius", "float", radius.as_str())] {
+            let mut property = BytesStart::new("property");
+            for (key, v) in [("name", name), ("type", ty), ("value", value)] {
+                property.push_attribute((key, v));
+            }
+            body.push(Event::Empty(property));
+        }
+    }
+    if let Some(d) = kind.outline(side / 2.0) {
+        let mut path = BytesStart::new("path");
+        path.push_attribute(("d", d.as_str()));
+        body.push(Event::Empty(path));
+    }
+    body.push(Event::End(BytesEnd::new(tag_name)));
+    append_to_scene(&mut events, body)?;
+    Ok((write(&events)?, id))
+}
+
 /// Puts an element in as the last thing in the scene: on top of the layers.
 fn append_to_scene(events: &mut Events, element: Events) -> Result<(), ImportError> {
     let scene = root(events)?;
@@ -1588,6 +1928,91 @@ mod tests {
         // A cut outside the layer, or on its edge, is refused.
         assert!(split_layer(TIMED, 1, 1000).is_err());
         assert!(split_layer(TIMED, 1, 3500).is_err());
+    }
+
+    #[test]
+    fn new_layers_of_each_kind_are_put_on_top_and_read_back() {
+        let scene = parse_scene(TIMED).unwrap();
+        let before = scene.layers.len();
+        let mut xml = TIMED.to_string();
+        for kind in NewLayer::ALL {
+            let (next, id) = add_layer(&xml, kind, (0, 4000)).unwrap();
+            xml = next;
+            let scene = parse_scene(&xml).unwrap();
+            let layer = scene.all_layers().into_iter().find(|l| l.id == id).unwrap().clone();
+            assert_eq!(layer.label, kind.label());
+            assert_eq!(layer.hidden, false);
+            match kind {
+                NewLayer::Null => assert!(matches!(layer.kind, am_core::scene::LayerKind::Null)),
+                NewLayer::Rectangle | NewLayer::Rounded => {
+                    assert!(layer.shape_size.is_some(), "{kind:?}");
+                    assert_eq!(layer.shape_ref.as_deref(), Some(if kind == NewLayer::Rounded { ".roundrect" } else { ".rect" }));
+                }
+                _ => {
+                    // Drawn as a path that closes on itself.
+                    let poly = am_core::path::parse(layer.path.as_deref().expect("a path")).unwrap();
+                    assert!(poly.closed && poly.points.len() >= 3, "{kind:?}");
+                }
+            }
+        }
+        assert_eq!(parse_scene(&xml).unwrap().layers.len(), before + NewLayer::ALL.len());
+    }
+
+    #[test]
+    fn a_layer_goes_under_a_null_and_stays_where_it_was_on_the_canvas() {
+        let xml = r##"<scene width="1000" height="1000" totalTime="4000" fps="30">
+  <shape id="1" startTime="0" endTime="4000" fillType="color" s=".rect">
+    <transform><location value="600,500,0"/></transform>
+  </shape>
+  <nullobj id="2" startTime="0" endTime="4000">
+    <transform><location value="500,500,0"/><scale value="2,2"/></transform>
+  </nullobj>
+</scene>"##;
+        let scene = parse_scene(xml).unwrap();
+        assert_eq!(parent_choices(&scene, 1), vec![2]);
+        assert_eq!(parent_choices(&scene, 2), vec![1]);
+        let under = set_parent(xml, 1, Some(2)).unwrap();
+        let moved = parse_scene(&under).unwrap();
+        let child = moved.all_layers().into_iter().find(|l| l.id == 1).unwrap().clone();
+        assert_eq!(child.parent, Some(2));
+        // Its own numbers make up for the null: 100 further, at twice the size.
+        let at = child.transform.location.sample(0.0);
+        assert!((at[0] - 50.0).abs() < 0.01 && at[1].abs() < 0.01, "{at:?}");
+        let size = child.transform.scale.sample(0.0);
+        assert!((size[0] - 0.5).abs() < 0.001, "{size:?}");
+        // Out again, and it is back where it started.
+        let out = set_parent(&under, 1, None).unwrap();
+        let back = parse_scene(&out).unwrap();
+        let child = back.all_layers().into_iter().find(|l| l.id == 1).unwrap().clone();
+        assert_eq!(child.parent, None);
+        let at = child.transform.location.sample(0.0);
+        assert!((at[0] - 600.0).abs() < 0.01 && (at[1] - 500.0).abs() < 0.01, "{at:?}");
+        // Not under itself, nor under what is under it.
+        assert!(set_parent(&under, 2, Some(1)).is_err());
+        assert!(set_parent(xml, 1, Some(1)).is_err());
+    }
+
+    #[test]
+    fn an_effect_is_added_changed_and_taken_off_again() {
+        let xml = r##"<scene width="100" height="100" totalTime="1000" fps="30">
+  <shape id="1" startTime="0" endTime="1000" fillType="color" s=".rect"/>
+</scene>"##;
+        let with = add_effect(xml, 1, "com.alightcreative.effects.blur", &[("amount", "float", "0".to_string())]).unwrap();
+        let with = add_effect(&with, 1, "com.alightcreative.effects.invert", &[]).unwrap();
+        let scene = parse_scene(&with).unwrap();
+        let layer = &scene.layers[0];
+        assert_eq!(effects(layer), vec!["com.alightcreative.effects.blur", "com.alightcreative.effects.invert"]);
+        assert!(layer.effects[0].locally_applied);
+        let more = set_effect_value(&with, 1, 0, "amount", "float", "12.5").unwrap();
+        let more = set_effect_value(&more, 1, 1, "level", "float", "3").unwrap();
+        let scene = parse_scene(&more).unwrap();
+        assert_eq!(scene.layers[0].effects[0].float_at("amount", 0.0), Some(12.5));
+        assert_eq!(scene.layers[0].effects[1].float_at("level", 0.0), Some(3.0));
+        let less = remove_effect(&more, 1, 0).unwrap();
+        let scene = parse_scene(&less).unwrap();
+        assert_eq!(effects(&scene.layers[0]), vec!["com.alightcreative.effects.invert"]);
+        assert!(remove_effect(&less, 1, 5).is_err());
+        assert!(add_effect(&less, 9, "x", &[]).is_err());
     }
 
     #[test]

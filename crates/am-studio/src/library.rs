@@ -350,6 +350,21 @@ impl Player {
         self.commit(false);
     }
 
+    /// A new layer of the kind picked in the Add menu, on top.
+    pub(crate) fn add_layer_of(&mut self, kind: edit::NewLayer) {
+        self.add_menu = false;
+        let Some(span) = self.new_layer_span() else {
+            return;
+        };
+        self.commit(false);
+        let Some(id) = self.restructure(|xml| edit::add_layer(xml, kind, span)) else {
+            return;
+        };
+        self.select(id);
+        self.notice = Some(format!("added a {}", kind.label().to_lowercase()));
+        self.commit(false);
+    }
+
     fn use_as_song(&mut self, path: &Path) {
         let file = match read(path) {
             Ok(file) => file,

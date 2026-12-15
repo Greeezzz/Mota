@@ -6337,6 +6337,41 @@ mod tests {
         );
     }
 
+    /// A layer added from the Add menu shows up where it was put, and one put
+    /// under a null object, then moved with it, follows it.
+    #[test]
+    fn added_shapes_are_drawn_and_a_child_follows_its_null() {
+        let xml = r##"<scene width="200" height="200" totalTime="1000" fps="30" bgcolor="#FF000000"></scene>"##;
+        let mut xml = xml.to_string();
+        let mut ids = Vec::new();
+        for kind in am_import::edit::NewLayer::ALL {
+            let (next, id) = am_import::edit::add_layer(&xml, kind, (0, 1000)).unwrap();
+            xml = next;
+            ids.push((kind, id));
+        }
+        let scene = am_import::parse_scene(&xml).unwrap();
+        // Everything but the null is blue where the middle is, drawn one on top
+        // of another, so what is checked is the top one and that it is not black.
+        let frame = render_sized(&scene, 100.0, None, None, 200, 200);
+        let middle = frame.get(100, 100);
+        assert!(middle[2] > 150, "the middle should be blue: {middle:?}");
+        // One shape alone, under a null that has been moved 60 across.
+        let (alone, shape) = am_import::edit::add_layer(
+            r##"<scene width="200" height="200" totalTime="1000" fps="30" bgcolor="#FF000000"></scene>"##,
+            am_import::edit::NewLayer::Ellipse,
+            (0, 1000),
+        )
+        .unwrap();
+        let (alone, null) = am_import::edit::add_layer(&alone, am_import::edit::NewLayer::Null, (0, 1000)).unwrap();
+        let under = am_import::edit::set_parent(&alone, shape, Some(null)).unwrap();
+        let moved = am_import::edit::offset_layers(&under, &[(null, [60.0, 0.0])]).unwrap();
+        let before = render_sized(&am_import::parse_scene(&under).unwrap(), 100.0, None, None, 200, 200);
+        let after = render_sized(&am_import::parse_scene(&moved).unwrap(), 100.0, None, None, 200, 200);
+        assert!(before.get(100, 100)[2] > 150, "it stays put when it goes under the null");
+        assert!(after.get(100, 100)[2] < 50, "it left the middle");
+        assert!(after.get(160, 100)[2] > 150, "it went 60 along with the null");
+    }
+
     /// A single `<media>` layer must show its picture, not a tint. The test
     /// picture is four differently-coloured quadrants, so the rendered frame
     /// says both *that* the texture was used and which way up it went.

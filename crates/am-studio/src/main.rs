@@ -23,6 +23,7 @@ mod prof;
 mod store;
 mod preview;
 mod slots;
+mod effect_catalog;
 mod support;
 mod arrange;
 mod gesture;
@@ -63,6 +64,8 @@ pub(crate) enum Work {
     Exported(u32, PathBuf),
     /// One frame saved as a picture, and where.
     FramePng(PathBuf),
+    /// Something else written whole, said in words, and where.
+    Written(String, PathBuf),
     /// A font file the user picked, and its bytes.
     Font(PathBuf, Vec<u8>),
 }
@@ -234,6 +237,10 @@ struct Player {
     pub(crate) export: Option<Arc<export::Progress>>,
     /// The frame count the card was last painted for, so it repaints on change.
     export_seen: u32,
+    /// The list of formats to take the project out as is open.
+    pub(crate) export_menu: bool,
+    pub(crate) add_menu: bool,
+    pub(crate) effect_menu: bool,
     /// Work finished by a worker thread, picked up by the poll loop.
     job: Arc<Mutex<Option<Result<Work, String>>>>,
     /// The import-from-link sheet, and what has been typed into it.
@@ -823,6 +830,9 @@ impl Player {
             root_focus: cx.focus_handle(),
             export: None,
             export_seen: 0,
+            export_menu: false,
+            add_menu: false,
+            effect_menu: false,
             job: Arc::new(Mutex::new(None)),
             // `MOTA_SHEET=1` opens the import sheet at launch: a way to see it
             // without a pointer, and to prove it paints.
@@ -930,6 +940,12 @@ impl Player {
                     path.file_name().unwrap_or_default().to_string_lossy()
                 ));
             }
+            Ok(Work::Written(what, path)) => {
+                self.notice = Some(format!(
+                    "saved {what} as {}",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                ));
+            }
             Ok(Work::Exported(frames, path)) => {
                 self.notice = Some(format!(
                     "wrote {frames} frames to {}",
@@ -964,11 +980,104 @@ impl Player {
         });
     }
 
-    /// Renders the project to an mp4, on a worker thread.
+    /// Opens the Export menu.
+    pub(crate) fn begin_export(&mut self) {
+        if self.loaded.is_none() {
+            self.notice = Some("nothing to export".into());
+            return;
+        }
+        self.export_menu = true;
+    }
+
+    /// Takes the project out as `format`, asking where to put it.
+    pub(crate) fn export_as(&mut self, format: export::Format) {
+        use export::Format;
+        self.export_menu = false;
+        match format {
+            Format::Png => self.begin_frame_png(),
+            Format::Mp3 => self.begin_export_sound(),
+            Format::Xml => self.begin_export_xml(),
+            video => self.begin_export_video(video),
+        }
+    }
+
+    /// The scene's XML, as it is now, to a file of the person's choosing.
+    fn begin_export_xml(&mut self) {
+        let Some(loaded) = &self.loaded else { return };
+        let xml = match Self::xml_now(loaded) {
+            Ok(xml) => xml,
+            Err(e) => {
+                self.notice = Some(e.to_string());
+                return;
+            }
+        };
+        let suggested = format!("{}.xml", self.file_stem_for(&loaded.source));
+        let job = self.job.clone();
+        self.notice = Some("choosing where to save...".into());
+        std::thread::spawn(move || {
+            let outcome = match rfd::FileDialog::new()
+                .set_file_name(&suggested)
+                .add_filter("project XML", &["xml"])
+                .save_file()
+            {
+                None => Err("not saved".into()),
+                Some(out) => {
+                    let out = export::named_for(&out, export::Format::Xml);
+                    std::fs::write(&out, xml)
+                        .map(|()| Work::Written("the project XML".into(), out.clone()))
+                        .map_err(|e| format!("could not save: {e}"))
+                }
+            };
+            if let Ok(mut slot) = job.lock() {
+                *slot = Some(outcome);
+            }
+        });
+    }
+
+    /// Only the sound, as an mp3: what the videos say, mixed with the song.
+    fn begin_export_sound(&mut self) {
+        let Some((sound, delay_ms)) = self.export_sound() else {
+            self.notice = Some("there is no sound in this project".into());
+            return;
+        };
+        let Some(loaded) = &self.loaded else { return };
+        let total_ms = loaded.scene.total_time_ms;
+        let suggested = format!("{}.mp3", self.file_stem_for(&loaded.source));
+        // A copy, so opening another project cannot take it away mid-way.
+        let ext = sound.extension().and_then(|e| e.to_str()).unwrap_or("wav");
+        let copy = temp_file("mota-sound", ext);
+        if std::fs::copy(&sound, &copy).is_err() {
+            self.notice = Some("could not read the sound".into());
+            return;
+        }
+        let job = self.job.clone();
+        self.notice = Some("choosing where to save...".into());
+        std::thread::spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .set_file_name(&suggested)
+                .add_filter("MP3", &["mp3"])
+                .save_file();
+            let outcome = match picked {
+                None => Err("not saved".into()),
+                Some(out) => {
+                    let out = export::named_for(&out, export::Format::Mp3);
+                    export::write_mp3(&copy, delay_ms, total_ms, &out)
+                        .map(|()| Work::Written("the sound".into(), out.clone()))
+                }
+            };
+            let _ = std::fs::remove_file(&copy);
+            if let Ok(mut slot) = job.lock() {
+                *slot = Some(outcome);
+            }
+        });
+    }
+
+    /// Renders the project to a video or an animated picture, on a worker
+    /// thread.
     ///
     /// The worker gets a copy of the scene and media as they are now, so what
     /// was replaced and retyped is what comes out.
-    pub(crate) fn begin_export(&mut self) {
+    fn begin_export_video(&mut self, format: export::Format) {
         if self
             .export
             .as_ref()
@@ -999,7 +1108,7 @@ impl Player {
                 delay_ms,
             })
         });
-        let suggested = format!("{}.mp4", self.file_stem_for(&source));
+        let suggested = format!("{}.{}", self.file_stem_for(&source), format.ext());
         let job = self.job.clone();
         let progress = export::Progress::new();
         self.export = Some(progress.clone());
@@ -1019,9 +1128,10 @@ impl Player {
                 .or_else(|| {
                     rfd::FileDialog::new()
                         .set_file_name(&suggested)
-                        .add_filter("video", &["mp4", "mov", "mkv", "webm", "gif"])
+                        .add_filter(format.label(), &[format.ext()])
                         .save_file()
                 });
+            let picked = picked.map(|out| export::named_for(&out, format));
             let Some(out) = picked else {
                 progress.finish(export::Outcome::Cancelled);
                 if let Some(audio) = &audio {

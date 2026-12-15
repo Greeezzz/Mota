@@ -407,6 +407,27 @@ fn blend_tool(
     } else {
         body
     };
+    let single = player.selection().len() == 1;
+    let body = if single {
+        let said = match layer.parent {
+            Some(p) => player
+                .loaded
+                .as_ref()
+                .and_then(|l| l.scene.all_layers().into_iter().find(|x| x.id == p))
+                .map_or(format!("layer {p}"), |x| shorten(&display_name(x), 14)),
+            None => "none".to_string(),
+        };
+        body.child(stepper(
+            "layer-parent",
+            picture("link"),
+            said,
+            "Parent: follows this layer's move, scale and turn. Stays where it is now",
+            cx,
+            |p, way, _| p.cycle_parent(way),
+        ))
+    } else {
+        body
+    };
     body.child(prop_row("Blend", &format!("{:?}", layer.blend)))
     .child(prop_row(
         "In",
@@ -540,8 +561,24 @@ fn effects_tool(
     if layer.effects.is_empty() {
         body = body.child(hint("none on this layer"));
     }
-    for effect in layer.effects.iter().take(24) {
+    let one = player.selection().len() == 1;
+    for (n, effect) in layer.effects.iter().enumerate().take(24) {
         body = body.child(effect_row(effect, t_layer));
+        if one {
+            body = body.child(effect_controls(n, effect, cx));
+        }
+    }
+    if one {
+        body = body.child(
+            button_row().child(
+                action("add-effect", "plus", "Add an effect to this layer").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.effect_menu = true;
+                        cx.notify();
+                    },
+                )),
+            ),
+        );
     }
     body.child(style_block(player, cx))
 }
@@ -767,6 +804,89 @@ fn effect_row(effect: &am_core::scene::Effect, t_layer: f32) -> gpui::Div {
         )
 }
 
+/// The buttons under an effect: take it off, and a step either way for each
+/// setting of it that a number or a switch can set.
+fn effect_controls(index: usize, effect: &am_core::scene::Effect, cx: &mut Context<Player>) -> gpui::Div {
+    use crate::effect_catalog::{find, Kind};
+    let mut column = div().flex().flex_col().pb_1().child(
+        button_row().child(
+            action(
+                SharedString::from(format!("effect-off-{index}")),
+                "close",
+                "Take this effect off",
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.remove_effect_at(index);
+                cx.notify();
+            })),
+        ),
+    );
+    let Some(entry) = find(&effect.id) else {
+        return column;
+    };
+    for setting in entry.settings.iter().take(6) {
+        let name = setting.id;
+        let value = effect.float_at(name, 0.0).unwrap_or(setting.start);
+        let text = match setting.kind {
+            Kind::Bool => (if value != 0.0 { "on" } else { "off" }).to_string(),
+            Kind::Int => format!("{}", value.round() as i64),
+            Kind::Float => format!("{value:.2}"),
+        };
+        let button = |side: &'static str, icon: &'static str, way: f32| {
+            div()
+                .id(SharedString::from(format!("fx-{index}-{name}-{side}")))
+                .size(px(26.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_md()
+                .bg(t::elevated())
+                .hover(|st| st.bg(t::accent_fill()))
+                .child(icons::glyph(icon, t::text()))
+                .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                    this.nudge_effect(index, name, way, ev.modifiers().shift);
+                    cx.notify();
+                }))
+        };
+        column = column.child(
+            div()
+                .px_3()
+                .py_px()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(84.0))
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .text_color(t::muted())
+                        .child(name),
+                )
+                .child(button("less", "minus", -1.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(26.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_md()
+                        .bg(t::field_colour())
+                        .font_family(t::MONO)
+                        .text_xs()
+                        .child(text),
+                )
+                .child(button("more", "plus", 1.0)),
+        );
+    }
+    column
+}
+
 pub(super) fn section(title: &str) -> gpui::Div {
     div()
         .px_3()
@@ -831,7 +951,7 @@ fn button_row() -> gpui::Div {
 }
 
 fn action(
-    id: &'static str,
+    id: impl Into<gpui::ElementId>,
     mark: &'static str,
     name: &'static str,
 ) -> gpui::Stateful<gpui::Div> {

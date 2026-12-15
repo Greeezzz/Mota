@@ -7,6 +7,9 @@
 pub mod icons;
 pub(crate) mod inspector;
 pub(crate) mod library;
+mod add_menu;
+mod effect_menu;
+mod export_menu;
 mod new_project;
 mod projects;
 mod style_sheet;
@@ -83,6 +86,27 @@ pub fn render(player: &mut Player, window: &mut Window, cx: &mut Context<Player>
                     cx.notify();
                     return;
                 }
+            }
+            if this.effect_menu {
+                if ev.keystroke.key == "escape" {
+                    this.effect_menu = false;
+                }
+                cx.notify();
+                return;
+            }
+            if this.add_menu {
+                if ev.keystroke.key == "escape" {
+                    this.add_menu = false;
+                }
+                cx.notify();
+                return;
+            }
+            if this.export_menu {
+                if ev.keystroke.key == "escape" {
+                    this.export_menu = false;
+                }
+                cx.notify();
+                return;
             }
             // Mid-drag, the only key that means anything is the way out.
             if this.gesture.is_some() {
@@ -209,6 +233,9 @@ pub fn render(player: &mut Player, window: &mut Window, cx: &mut Context<Player>
         .child(timeline::render(player, cx))
         .child(import_sheet(player, window, cx))
         .child(export_card(player, cx))
+        .child(export_menu::render(player, cx))
+        .child(add_menu::render(player, cx))
+        .child(effect_menu::render(player, cx))
         .child(style_sheet::render(player, cx))
         .children(held.then(|| follow_pointer(follow)))
 }
@@ -444,13 +471,6 @@ fn header(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
                         })),
                 )
                 .child(
-                    icon_button("frame-png", "media", "Save this frame as a picture")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.begin_frame_png();
-                            cx.notify();
-                        })),
-                )
-                .child(
                     icon_button("save", "save", "Save")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.begin_save();
@@ -471,7 +491,7 @@ fn header(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .hover(|st| st.bg(t::accent()))
                         .child(icons::glyph("export", t::on_accent()))
-                        .tooltip(icons::tip("Export video"))
+                        .tooltip(icons::tip("Export"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.begin_export();
                             cx.notify();

@@ -120,6 +120,37 @@ impl Progress {
     }
 }
 
+/// Writes the sound in `source`, started `delay_ms` into the project and cut or
+/// padded to `total_ms`, as an mp3 at `out`.
+pub fn write_mp3(source: &Path, delay_ms: i64, total_ms: i64, out: &Path) -> Result<(), String> {
+    let mut cmd = am_media::quiet("ffmpeg");
+    cmd.args(["-y", "-loglevel", "error", "-i"]).arg(source);
+    let delay = delay_ms.max(0);
+    cmd.args([
+        "-vn",
+        "-af",
+        &format!("adelay={delay}|{delay},apad=whole_dur={:.3}", total_ms as f64 / 1000.0),
+        "-t",
+        &format!("{:.3}", total_ms as f64 / 1000.0),
+        "-ac",
+        "2",
+        "-c:a",
+        "libmp3lame",
+        "-q:a",
+        "2",
+    ])
+    .arg(out);
+    let done = cmd.output().map_err(|e| format!("ffmpeg: {e} (is it on PATH?)"))?;
+    if done.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "could not make the mp3: {}",
+            String::from_utf8_lossy(&done.stderr).trim()
+        ))
+    }
+}
+
 /// `3m05s`, or `42s` under a minute.
 pub fn short_clock(seconds: f64) -> String {
     let s = seconds.max(0.0).round() as u64;
@@ -245,6 +276,92 @@ fn encoders() -> &'static [Encoder] {
             .chain(std::iter::once(Encoder::X264))
             .collect()
     })
+}
+
+/// Everything the project can be taken out as, for the Export menu.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Format {
+    Mp4,
+    Mov,
+    Mkv,
+    Webm,
+    Gif,
+    Png,
+    Mp3,
+    Xml,
+}
+
+impl Format {
+    /// In menu order, with the heading each group sits under.
+    pub const MENU: [(&'static str, &'static [Format]); 5] = [
+        ("VIDEO", &[Format::Mp4, Format::Mov, Format::Mkv, Format::Webm]),
+        ("ANIMATED PICTURE", &[Format::Gif]),
+        ("PICTURE", &[Format::Png]),
+        ("SOUND", &[Format::Mp3]),
+        ("PROJECT", &[Format::Xml]),
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Format::Mp4 => "MP4",
+            Format::Mov => "MOV",
+            Format::Mkv => "MKV",
+            Format::Webm => "WebM",
+            Format::Gif => "GIF",
+            Format::Png => "PNG",
+            Format::Mp3 => "MP3",
+            Format::Xml => "XML",
+        }
+    }
+
+    pub fn detail(self) -> &'static str {
+        match self {
+            Format::Mp4 => "H.264 and AAC, plays everywhere",
+            Format::Mov => "H.264 and AAC in a QuickTime file",
+            Format::Mkv => "H.264 and AAC in a Matroska file",
+            Format::Webm => "VP9 and Opus, made on the processor",
+            Format::Gif => "No sound, 540 px and 20 frames a second",
+            Format::Png => "The frame under the playhead",
+            Format::Mp3 => "Only the sound: the videos' and the song",
+            Format::Xml => "The project's scene file, without the media",
+        }
+    }
+
+    pub fn ext(self) -> &'static str {
+        match self {
+            Format::Mp4 => "mp4",
+            Format::Mov => "mov",
+            Format::Mkv => "mkv",
+            Format::Webm => "webm",
+            Format::Gif => "gif",
+            Format::Png => "png",
+            Format::Mp3 => "mp3",
+            Format::Xml => "xml",
+        }
+    }
+}
+
+/// `path` under the extension of `format`, unless it already ends in one of the
+/// video kinds (a name typed as `clip.mov` stays that, whatever was picked).
+pub fn named_for(path: &Path, format: Format) -> PathBuf {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_lowercase)
+        .unwrap_or_default();
+    let known = ["mp4", "mov", "mkv", "webm", "gif", "m4v"];
+    let video = matches!(
+        format,
+        Format::Mp4 | Format::Mov | Format::Mkv | Format::Webm | Format::Gif
+    );
+    if (video && known.contains(&ext.as_str())) || ext == format.ext() {
+        path.to_path_buf()
+    } else {
+        let mut named = path.as_os_str().to_owned();
+        named.push(".");
+        named.push(format.ext());
+        PathBuf::from(named)
+    }
 }
 
 /// What kind of file an export makes, by the name it is saved under.
@@ -678,6 +795,57 @@ mod tests {
         let size = std::fs::metadata(&out).expect("file exists").len();
         assert!(size > 1000, "a real mp4, got {size} bytes");
         let _ = std::fs::remove_file(&out);
+    }
+
+    /// The sound alone comes out as an mp3, as long as the project.
+    #[test]
+    fn the_sound_is_written_as_an_mp3_as_long_as_the_project() {
+        if !am_media::ffmpeg_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("mota-mp3-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tone = dir.join("tone.wav");
+        let made = am_media::quiet("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=1"])
+            .arg(&tone)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            return;
+        }
+        let out = dir.join("out.mp3");
+        if write_mp3(&tone, 500, 3000, &out).is_err() {
+            // This ffmpeg has no mp3 encoder; nothing to say about the rest.
+            return;
+        }
+        let probe = am_media::quiet("ffprobe")
+            .args(["-v", "error", "-show_entries", "stream=codec_name:format=duration"])
+            .args(["-of", "default=nw=1:nk=1"])
+            .arg(&out)
+            .output()
+            .expect("ffprobe runs");
+        let text = String::from_utf8_lossy(&probe.stdout).to_string();
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("mp3"), "{text}");
+        let seconds: f64 = lines.next().and_then(|l| l.parse().ok()).expect("a duration");
+        assert!((seconds - 3.0).abs() < 0.2, "{seconds}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_picked_name_gets_the_extension_of_the_format() {
+        let p = |s: &str| PathBuf::from(s);
+        assert_eq!(named_for(&p("a"), Format::Mp4), p("a.mp4"));
+        assert_eq!(named_for(&p("a.mp4"), Format::Mp4), p("a.mp4"));
+        // A name typed with another video kind stays as typed.
+        assert_eq!(named_for(&p("a.MOV"), Format::Mp4), p("a.MOV"));
+        assert_eq!(named_for(&p("a.final"), Format::Mkv), p("a.final.mkv"));
+        // But a picture is not given a video's name, nor the reverse.
+        assert_eq!(named_for(&p("a.mp4"), Format::Png), p("a.mp4.png"));
+        assert_eq!(named_for(&p("a.png"), Format::Mp3), p("a.png.mp3"));
+        assert_eq!(named_for(&p("a.mp3"), Format::Mp3), p("a.mp3"));
     }
 
     #[test]

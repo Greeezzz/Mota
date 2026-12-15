@@ -374,6 +374,122 @@ impl Player {
         }
     }
 
+    /// The one selected layer's id, when exactly one is.
+    fn only_selected(&self) -> Option<u32> {
+        match self.selection()[..] {
+            [id] => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Puts an effect from the list on the selected layer, set as it starts.
+    pub(crate) fn add_effect_to_selected(&mut self, effect: &'static crate::effect_catalog::Entry) {
+        use crate::effect_catalog::Kind;
+        self.effect_menu = false;
+        let Some(id) = self.only_selected() else {
+            self.notice = Some("pick one layer first".into());
+            return;
+        };
+        let settings: Vec<(&str, &str, String)> = effect
+            .settings
+            .iter()
+            .map(|s| match s.kind {
+                Kind::Float => (s.id, "float", format!("{}", s.start)),
+                Kind::Int => (s.id, "int", format!("{}", s.start as i64)),
+                Kind::Bool => (s.id, "bool", (s.start != 0.0).to_string()),
+            })
+            .collect();
+        self.commit(false);
+        if self
+            .restructure(|xml| edit::add_effect(xml, id, effect.id, &settings).map(|x| (x, ())))
+            .is_some()
+        {
+            self.notice = Some(format!("added {}", crate::support::short_name(effect.id)));
+            self.commit(false);
+        }
+    }
+
+    pub(crate) fn remove_effect_at(&mut self, index: usize) {
+        let Some(id) = self.only_selected() else { return };
+        self.commit(false);
+        if self
+            .restructure(|xml| edit::remove_effect(xml, id, index).map(|x| (x, ())))
+            .is_some()
+        {
+            self.notice = Some("took the effect off".into());
+            self.commit(false);
+        }
+    }
+
+    /// Moves one setting of an effect a step (`way` is -1 or 1), or flips it
+    /// if it is a switch.
+    pub(crate) fn nudge_effect(&mut self, index: usize, name: &str, way: f32, fine: bool) {
+        use crate::effect_catalog::Kind;
+        let Some(id) = self.only_selected() else { return };
+        let Some(loaded) = &self.loaded else { return };
+        let Some(effect) = loaded
+            .scene
+            .all_layers()
+            .into_iter()
+            .find(|l| l.id == id)
+            .and_then(|l| l.effects.get(index))
+        else {
+            return;
+        };
+        let kind = crate::effect_catalog::find(&effect.id)
+            .and_then(|e| e.settings.iter().find(|s| s.id == name))
+            .map_or(Kind::Float, |s| s.kind);
+        let now = effect.float_at(name, 0.0).unwrap_or(0.0);
+        let (ty, value) = match kind {
+            Kind::Bool => ("bool", (now == 0.0).to_string()),
+            Kind::Int => ("int", format!("{}", (now + way).round() as i64)),
+            Kind::Float => {
+                let step = if now.abs() <= 1.0 { 0.1 } else { 1.0 } * if fine { 0.1 } else { 1.0 };
+                let next = ((now + way * step) * 1000.0).round() / 1000.0;
+                ("float", format!("{next}"))
+            }
+        };
+        if self
+            .restructure(|xml| edit::set_effect_value(xml, id, index, name, ty, &value).map(|x| (x, ())))
+            .is_some()
+        {
+            self.commit(true);
+        }
+    }
+
+    /// Steps the selected layer through the layers it could be parented to
+    /// (and none), staying where it is on the canvas.
+    pub(crate) fn cycle_parent(&mut self, way: f32) {
+        let Some(loaded) = &self.loaded else { return };
+        let ids = self.selection();
+        let [id] = ids[..] else { return };
+        let choices = edit::parent_choices(&loaded.scene, id);
+        let now = loaded
+            .scene
+            .all_layers()
+            .iter()
+            .find(|l| l.id == id)
+            .and_then(|l| l.parent);
+        let mut ring: Vec<Option<u32>> = vec![None];
+        ring.extend(choices.iter().map(|&c| Some(c)));
+        let at = ring.iter().position(|&p| p == now).unwrap_or(0) as i64;
+        let next = ring[(at + if way < 0.0 { -1 } else { 1 }).rem_euclid(ring.len() as i64) as usize];
+        if next == now {
+            self.notice = Some("there is no other layer to go under".into());
+            return;
+        }
+        if self
+            .restructure(|xml| edit::set_parent(xml, id, next).map(|x| (x, ())))
+            .is_some()
+        {
+            self.notice = Some(match next {
+                Some(p) => format!("under layer {p}"),
+                None => "not under any layer".into(),
+            });
+            self.commit(true);
+        }
+    }
+
     /// Louder or quieter, by `by` of the recorded level.
     pub(crate) fn volume_selected(&mut self, by: f32) {
         let Some(loaded) = &self.loaded else { return };

@@ -1,0 +1,101 @@
+//! The Export menu: every way the project can be taken out, in one list.
+
+use gpui::{div, prelude::*, px, Context, InteractiveElement, StatefulInteractiveElement};
+
+use super::theme as t;
+use crate::export::Format;
+use crate::Player;
+
+pub fn render(player: &Player, cx: &mut Context<Player>) -> gpui::Stateful<gpui::Div> {
+    if !player.export_menu {
+        return div().id("export-menu-closed");
+    }
+    let mut list = div()
+        .w(px(420.0))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_4()
+        .bg(t::panel())
+        .border_1()
+        .border_color(t::border())
+        .occlude()
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .child(div().pb_1().text_xs().text_color(t::muted()).child("EXPORT AS"));
+
+    for (heading, formats) in Format::MENU {
+        list = list.child(
+            div()
+                .pt_2()
+                .text_size(px(10.0))
+                .text_color(t::faint())
+                .child(heading),
+        );
+        for &format in formats {
+            list = list.child(
+                div()
+                    .id(("export-format", format as usize))
+                    .h(px(36.0))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|st| st.bg(t::elevated()))
+                    .child(
+                        div()
+                            .w(px(48.0))
+                            .flex_shrink_0()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(t::text())
+                            .child(format.label()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(t::muted())
+                            .child(format.detail()),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.export_as(format);
+                        cx.notify();
+                    })),
+            );
+        }
+    }
+    list = list.child(
+        div()
+            .pt_2()
+            .text_size(px(10.0))
+            .text_color(t::faint())
+            .child("Esc to close"),
+    );
+
+    div()
+        .id("export-menu")
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .w_full()
+        .h_full()
+        .occlude()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(gpui::Hsla::from(gpui::rgba(0x0C0D10CC)))
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.export_menu = false;
+                cx.notify();
+            }),
+        )
+        .child(list)
+}
