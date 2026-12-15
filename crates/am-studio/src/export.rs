@@ -247,6 +247,69 @@ fn encoders() -> &'static [Encoder] {
     })
 }
 
+/// What kind of file an export makes, by the name it is saved under.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Container {
+    /// mp4, mov, mkv and the like: H.264 and AAC.
+    Video,
+    /// VP9 and Opus. Always on the processor.
+    Webm,
+    /// A picture that moves, with no sound: small and slow-framed.
+    Gif,
+}
+
+impl Container {
+    pub fn of(path: &str) -> Self {
+        match Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_lowercase)
+            .as_deref()
+        {
+            Some("webm") => Container::Webm,
+            Some("gif") => Container::Gif,
+            _ => Container::Video,
+        }
+    }
+
+    fn takes_sound(self) -> bool {
+        self != Container::Gif
+    }
+
+    /// A GIF is drawn smaller and at fewer frames a second; a long side and a
+    /// frame rate asked for come first.
+    fn long_side(self, asked: Option<u32>) -> Option<u32> {
+        match self {
+            Container::Gif => Some(asked.unwrap_or(540)),
+            _ => asked,
+        }
+    }
+
+    fn fps(self, scene_fps: f64) -> f64 {
+        match self {
+            Container::Gif => scene_fps.min(20.0),
+            _ => scene_fps,
+        }
+    }
+
+    /// Codec and quality for what is not H.264.
+    fn args(self) -> &'static [&'static str] {
+        match self {
+            Container::Webm => &[
+                "-c:v", "libvpx-vp9", "-crf", "30", "-b:v", "0", "-deadline", "realtime",
+                "-cpu-used", "6", "-row-mt", "1", "-pix_fmt", "yuv420p",
+            ],
+            // One palette for the whole picture, then each frame drawn from it.
+            Container::Gif => &[
+                "-vf",
+                "split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=5",
+                "-loop", "0",
+            ],
+            Container::Video => &[],
+        }
+    }
+}
+
 /// The preset's own soundtrack, unpacked to a file because ffmpeg wants a path.
 pub struct Audio {
     pub path: PathBuf,
@@ -267,7 +330,12 @@ pub fn run(
     audio: Option<&Audio>,
     progress: Option<&Progress>,
 ) -> Result<u32, String> {
-    let list = encoders();
+    // Only H.264 has cards to try; the other kinds are made on the processor.
+    let list: &[Encoder] = if Container::of(&opts.out) == Container::Video {
+        encoders()
+    } else {
+        &[Encoder::X264]
+    };
     for (n, encoder) in list.iter().enumerate() {
         match run_with(*encoder, scene, media, gpu, opts, audio, progress) {
             Err(why) if why != "cancelled" && encoder.hardware() && n + 1 < list.len() => {
@@ -288,8 +356,10 @@ fn run_with(
     audio: Option<&Audio>,
     progress: Option<&Progress>,
 ) -> Result<u32, String> {
-    let fps = opts.fps.unwrap_or(scene.fps as f64).max(1.0);
-    let (w, h) = export_size(scene, opts.long_side);
+    let container = Container::of(&opts.out);
+    let fps = opts.fps.unwrap_or(container.fps(scene.fps as f64)).max(1.0);
+    let (w, h) = export_size(scene, container.long_side(opts.long_side));
+    let audio = audio.filter(|_| container.takes_sound());
     let from = opts.from_ms.unwrap_or(0.0).max(0.0);
     let to = opts
         .to_ms
@@ -318,12 +388,20 @@ fn run_with(
         // soundtrack from being dropped when two files are muxed.
         cmd.args(audio_input(audio));
     }
-    cmd.args(encoder.args());
+    if container == Container::Video {
+        cmd.args(encoder.args());
+    } else {
+        cmd.args(container.args());
+    }
     if audio.is_some() {
         // Input 0 is the raw frames, input 1 the soundtrack; without the maps
         // ffmpeg picks one stream per file and drops the audio.
         cmd.args(["-map", "0:v:0", "-map", "1:a:0"]);
-        cmd.args(["-c:a", "aac", "-b:a", "160k"]);
+        if container == Container::Webm {
+            cmd.args(["-c:a", "libopus", "-b:a", "128k"]);
+        } else {
+            cmd.args(["-c:a", "aac", "-b:a", "160k"]);
+        }
         // A fifteen-second song must not stretch a two-second graphic into a
         // fifteen-second file: the picture decides where the export ends.
         cmd.arg("-shortest");
@@ -600,6 +678,65 @@ mod tests {
         let size = std::fs::metadata(&out).expect("file exists").len();
         assert!(size > 1000, "a real mp4, got {size} bytes");
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn the_file_name_decides_what_is_made() {
+        assert_eq!(Container::of("a.mp4"), Container::Video);
+        assert_eq!(Container::of("a.MOV"), Container::Video);
+        assert_eq!(Container::of("a.mkv"), Container::Video);
+        assert_eq!(Container::of("dir.gif/a.webm"), Container::Webm);
+        assert_eq!(Container::of("a.GIF"), Container::Gif);
+        assert_eq!(Container::of("a"), Container::Video);
+        // A GIF is smaller and slower than the project; a size asked for wins.
+        assert_eq!(Container::Gif.long_side(None), Some(540));
+        assert_eq!(Container::Gif.long_side(Some(300)), Some(300));
+        assert_eq!(Container::Video.long_side(None), None);
+        assert_eq!(Container::Gif.fps(60.0), 20.0);
+        assert_eq!(Container::Gif.fps(12.0), 12.0);
+        assert_eq!(Container::Webm.fps(60.0), 60.0);
+    }
+
+    /// A webm and a gif really come out, as the kind their name says.
+    #[test]
+    #[ignore = "needs ffmpeg on PATH"]
+    fn webm_and_gif_are_written_as_what_they_are_called() {
+        let scene = parse_scene(XML).expect("parses");
+        let store = MediaStore::new();
+        let gpu = Gpu::new();
+        let tone = std::env::temp_dir().join("am-export-kinds.m4a");
+        let made = am_media::quiet("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-f", "lavfi"])
+            .args(["-i", "sine=frequency=440:duration=2", "-c:a", "aac"])
+            .arg(&tone)
+            .status()
+            .expect("ffmpeg makes the tone");
+        assert!(made.success());
+        let audio = Audio {
+            path: tone.clone(),
+            delay_ms: 0,
+        };
+        for (name, codec, has_sound) in [("webm", "vp9", true), ("gif", "gif", false)] {
+            let out = std::env::temp_dir().join(format!("am-export-kind.{name}"));
+            let opts = Options {
+                out: out.to_string_lossy().to_string(),
+                fps: None,
+                long_side: Some(160),
+                from_ms: None,
+                to_ms: None,
+            };
+            run(&scene, &store, gpu.as_ref(), &opts, Some(&audio), None).expect("exports");
+            let probe = am_media::quiet("ffprobe")
+                .args(["-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0"])
+                .arg(&out)
+                .output()
+                .expect("ffprobe runs");
+            let codecs = String::from_utf8_lossy(&probe.stdout).to_string();
+            assert!(codecs.contains(codec), "{name}: {codecs:?}");
+            assert_eq!(codecs.contains("opus"), has_sound, "{name}: {codecs:?}");
+            let _ = std::fs::remove_file(&out);
+        }
+        let _ = std::fs::remove_file(&tone);
     }
 
     /// A tone in, an audio stream out: the mux path is one ffmpeg invocation and

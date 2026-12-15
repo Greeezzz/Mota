@@ -1019,7 +1019,7 @@ impl Player {
                 .or_else(|| {
                     rfd::FileDialog::new()
                         .set_file_name(&suggested)
-                        .add_filter("video", &["mp4"])
+                        .add_filter("video", &["mp4", "mov", "mkv", "webm", "gif"])
                         .save_file()
                 });
             let Some(out) = picked else {
