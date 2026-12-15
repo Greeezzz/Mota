@@ -27,6 +27,8 @@ pub struct State {
     pub pastes: Vec<Paste>,
     pub soundtrack: Option<PathBuf>,
     pub soundtrack_delay_ms: i64,
+    /// What saving starts from. Adding or removing layers changes it.
+    pub xml: Arc<String>,
 }
 
 pub struct History {
@@ -57,8 +59,10 @@ impl History {
         media: &Arc<MediaStore>,
         replaced: &BTreeMap<String, PathBuf>,
         pastes: usize,
+        xml: &Arc<String>,
     ) -> bool {
         !Arc::ptr_eq(&self.now.media, media)
+            || !Arc::ptr_eq(&self.now.xml, xml)
             || self.now.pastes.len() != pastes
             || self.now.replaced != *replaced
             || *self.now.scene != *scene
@@ -116,7 +120,14 @@ mod tests {
             pastes: Vec::new(),
             soundtrack: None,
             soundtrack_delay_ms: 0,
+            xml: blank(),
         }
+    }
+
+    /// One shared copy, so two states of an unchanged project compare equal.
+    fn blank() -> Arc<String> {
+        static XML: std::sync::OnceLock<Arc<String>> = std::sync::OnceLock::new();
+        XML.get_or_init(Default::default).clone()
     }
 
     #[test]
@@ -151,7 +162,9 @@ mod tests {
         let media = Arc::new(MediaStore::new());
         let h = History::new(state(1, &media));
         let same = state(1, &media);
-        assert!(!h.differs(&same.scene, &media, &same.replaced, 0));
-        assert!(h.differs(&same.scene, &Arc::new(MediaStore::new()), &same.replaced, 0));
+        assert!(!h.differs(&same.scene, &media, &same.replaced, 0, &same.xml));
+        let other = Arc::new(MediaStore::new());
+        assert!(h.differs(&same.scene, &other, &same.replaced, 0, &same.xml));
+        assert!(h.differs(&same.scene, &media, &same.replaced, 0, &Arc::default()));
     }
 }

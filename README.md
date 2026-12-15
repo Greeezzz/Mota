@@ -145,6 +145,11 @@ cargo run -p am-studio -- testdata/synthetic-package.alight
 
 Keys: Space play/pause · ←/→ one frame · Home/End · R restart.
 
+Editing: Shift+click adds layers to the selection · drag the preview to move
+them, scroll over it to scale · Ctrl+C / Ctrl+V copy and paste layers ·
+Ctrl+Shift+V paste style (replaces what you tick) · H hide · Delete removes the
+picked keyframe, or with none the selected layers · Ctrl+Z / Ctrl+Y undo, redo.
+
 `testdata/` holds a hand-written synthetic scene, not an exported preset: it
 covers the features this crate claims to support (keyframed transforms, a
 group, a gradient, text, a media fill, an effect with keyframes) so the output

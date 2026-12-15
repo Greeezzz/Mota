@@ -15,6 +15,7 @@ mod history;
 mod preview;
 mod slots;
 mod support;
+mod arrange;
 mod ui;
 
 use std::path::PathBuf;
@@ -69,8 +70,10 @@ struct Loaded {
     /// Where on the timeline the soundtrack starts.
     soundtrack_delay_ms: i64,
     /// The XML the project came from and its name, which saving starts from.
-    xml: String,
+    xml: Arc<String>,
     xml_name: String,
+    /// Tells one opened project from the next, for what was copied out of it.
+    serial: u64,
     /// Effects and movement copied between layers, in order.
     pastes: Vec<Paste>,
     /// Media the person has put in: the preset's URI to the file they picked.
@@ -179,6 +182,19 @@ struct Player {
     last_image: Option<Arc<RenderImage>>,
     /// The layer the inspector follows, by `Layer::id`.
     selected: Option<u32>,
+    /// The rest of the selection, when Shift has added to it.
+    also: Vec<u32>,
+    /// Layers copied with Ctrl+C. Like `clip`, it outlives the project.
+    pub(crate) board: Option<arrange::Board>,
+    /// Whether the "paste style" sheet is up, and what was last ticked on it.
+    pub(crate) style_open: bool,
+    pub(crate) want: am_import::edit::Style,
+    /// A drag on the preview, while the button is held.
+    pub(crate) drag: Option<arrange::Drag>,
+    /// Where the preview's picture area was last painted.
+    pub(crate) stage: std::rc::Rc<std::cell::RefCell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    /// Projects opened so far.
+    opened: u64,
     /// Effects and movement picked up to put elsewhere, and where from. It
     /// outlives the project, so it can be carried into another.
     clip: Option<(String, Clip)>,
@@ -491,7 +507,30 @@ fn state_of(loaded: &Loaded) -> history::State {
         pastes: loaded.pastes.clone(),
         soundtrack: loaded.soundtrack.clone(),
         soundtrack_delay_ms: loaded.soundtrack_delay_ms,
+        xml: loaded.xml.clone(),
     }
+}
+
+/// The files the person has put in, described for saving.
+fn swaps_of(loaded: &Loaded) -> Vec<Swap> {
+    loaded
+        .replaced
+        .iter()
+        .filter_map(|(uri, file)| {
+            let bytes = loaded.media.bytes(uri)?.to_vec();
+            // The copy in memory is what is saved; the person's file is only
+            // read for its size and length, if it is still there.
+            let (dimensions, duration_us) = am_media::describe(file);
+            Some(Swap {
+                uri: uri.clone(),
+                name: file.file_name()?.to_string_lossy().into_owned(),
+                mime: mime_of(file).unwrap_or("application/octet-stream").into(),
+                bytes,
+                dimensions,
+                duration_us,
+            })
+        })
+        .collect()
 }
 
 /// Takes the channels the clip moves; the rest of the layer stays where it was.
@@ -698,6 +737,16 @@ impl Player {
             audio: None,
             last_image: None,
             selected: None,
+            also: Vec::new(),
+            board: None,
+            style_open: false,
+            want: am_import::edit::Style {
+                effects: true,
+                ..Default::default()
+            },
+            drag: None,
+            stage: Default::default(),
+            opened: 0,
             clip: None,
             media_tab: false,
             thumbs: Default::default(),
@@ -972,6 +1021,7 @@ impl Player {
             &loaded.media,
             &loaded.replaced,
             loaded.pastes.len(),
+            &loaded.xml,
         ) {
             return;
         }
@@ -1012,6 +1062,8 @@ impl Player {
         loaded.media = state.media;
         loaded.replaced = state.replaced;
         loaded.pastes = state.pastes;
+        loaded.xml = state.xml;
+        loaded.missing_fonts = missing_fonts_in(&loaded.scene);
         loaded.soundtrack_delay_ms = state.soundtrack_delay_ms;
         if let Some(path) = std::mem::replace(&mut loaded.soundtrack, state.soundtrack) {
             if sound_changed {
@@ -1054,11 +1106,10 @@ impl Player {
         }
     }
 
-    /// Puts what was copied onto the selected layer.
+    /// Puts a loaded preset onto every selected layer.
     pub(crate) fn paste_style(&mut self, motion: bool, effects: bool) {
-        let (Some(loaded), Some(id), Some((_, clip))) =
-            (self.loaded.as_mut(), self.selected, self.clip.as_ref())
-        else {
+        let ids = self.selection();
+        let (Some(loaded), Some((_, clip))) = (self.loaded.as_mut(), self.clip.as_ref()) else {
             return;
         };
         let (transform, applied) = match clip.values() {
@@ -1068,24 +1119,42 @@ impl Player {
                 return;
             }
         };
-        let Some(layer) = layer_mut(&mut loaded.scene.layers, id) else {
-            self.notice = Some("that layer cannot be pasted onto".into());
-            return;
-        };
-        if motion {
-            paste_motion(&mut layer.transform, &transform, clip);
+        let mut done = 0;
+        for id in ids {
+            let Some(layer) = layer_mut(&mut loaded.scene.layers, id) else {
+                continue;
+            };
+            if motion {
+                paste_motion(&mut layer.transform, &transform, clip);
+            }
+            if effects && !applied.is_empty() {
+                layer.effects = applied.clone();
+            }
+            loaded.pastes.push(Paste {
+                to: id,
+                clip: clip.clone(),
+                motion,
+                effects,
+            });
+            done += 1;
         }
-        if effects && !applied.is_empty() {
-            layer.effects = applied;
-        }
-        loaded.pastes.push(Paste {
-            to: id,
-            clip: clip.clone(),
-            motion,
-            effects,
-        });
         self.mark = None;
-        self.notice = Some("pasted".into());
+        self.notice = Some(if done == 0 {
+            "select a layer to apply it to".into()
+        } else {
+            "applied".into()
+        });
+    }
+
+    /// Keeps the selected layer's effects and movement as a preset file.
+    pub(crate) fn begin_save_preset(&mut self) {
+        let before = self.clip.take();
+        self.copy_style();
+        if self.clip.is_some() {
+            self.begin_save_clip();
+        } else {
+            self.clip = before;
+        }
     }
 
     /// Asks where to keep the copied effects and movement.
@@ -1174,24 +1243,7 @@ impl Player {
 
     fn save(&mut self, path: &std::path::Path) -> Result<(), String> {
         let loaded = self.loaded.as_ref().ok_or("nothing to save")?;
-        let swaps: Vec<Swap> = loaded
-            .replaced
-            .iter()
-            .filter_map(|(uri, file)| {
-                let bytes = loaded.media.bytes(uri)?.to_vec();
-                // The copy in memory is what is saved; the person's file is only
-                // read for its size and length, if it is still there.
-                let (dimensions, duration_us) = am_media::describe(file);
-                Some(Swap {
-                    uri: uri.clone(),
-                    name: file.file_name()?.to_string_lossy().into_owned(),
-                    mime: mime_of(file).unwrap_or("application/octet-stream").into(),
-                    bytes,
-                    dimensions,
-                    duration_us,
-                })
-            })
-            .collect();
+        let swaps = swaps_of(loaded);
         let project = build_project(&loaded.xml, &loaded.scene, &swaps, &loaded.pastes, |uri| {
             loaded.media.bytes(uri)
         })
@@ -1305,7 +1357,7 @@ impl Player {
     /// Selects a slot's layer and shows the moment it is on screen.
     pub(crate) fn show_slot(&mut self, layer: Option<u32>, at_ms: i64) {
         if let Some(id) = layer {
-            self.selected = Some(id);
+            self.select(id);
         }
         self.playing = false;
         self.playhead_ms = (at_ms as f64 + 300.0).min(self.duration_ms());
@@ -1363,7 +1415,7 @@ impl Player {
     /// Picks a keyframe marker: parks the playhead on it and remembers it, so
     /// `[`, `]` and Delete know what they are acting on.
     pub(crate) fn pick_mark(&mut self, mark: Mark) {
-        self.selected = Some(mark.layer);
+        self.select(mark.layer);
         self.mark = Some((mark.layer, mark.prop, mark.time));
         self.playing = false;
         self.last_tick = None;
@@ -1433,7 +1485,8 @@ impl Player {
                         soundtrack: None,
                         soundtrack_delay_ms: 0,
                         replaced: Default::default(),
-                        xml,
+                        xml: Arc::new(xml),
+                        serial: 0,
                         xml_name: path
                             .file_name()
                             .unwrap_or_default()
@@ -1465,7 +1518,8 @@ impl Player {
                         soundtrack,
                         soundtrack_delay_ms,
                         replaced: Default::default(),
-                        xml: pkg.xml,
+                        xml: Arc::new(pkg.xml),
+                        serial: 0,
                         xml_name: pkg.xml_name,
                         pastes: Vec::new(),
                     }
@@ -1474,7 +1528,12 @@ impl Player {
         };
 
         match result {
-            Ok(loaded) => {
+            Ok(mut loaded) => {
+                self.opened += 1;
+                loaded.serial = self.opened;
+                self.drag = None;
+                self.style_open = false;
+                self.also.clear();
                 for font in &loaded.missing_fonts {
                     println!("missing font: {font}  (am-cli fonts get \"{font}\")");
                 }
@@ -1598,7 +1657,7 @@ impl Player {
             .map(|i| i as i32)
             .unwrap_or(if delta > 0 { -1 } else { 0 });
         let next = (current + delta).clamp(0, ids.len() as i32 - 1) as usize;
-        self.selected = Some(ids[next]);
+        self.select(ids[next]);
     }
 
     fn step_frames(&mut self, frames: f64) {

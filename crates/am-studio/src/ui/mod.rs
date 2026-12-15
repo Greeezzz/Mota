@@ -4,6 +4,7 @@
 //! free function so it stays readable. All of them read the same `Player`, and
 //! the only state they write is the playhead and the selection.
 
+mod style_sheet;
 pub mod theme;
 pub mod timeline;
 
@@ -19,7 +20,10 @@ pub fn render(player: &mut Player, window: &mut Window, cx: &mut Context<Player>
     let typing = [&player.text_focus, &player.size_focus, &player.color_focus]
         .iter()
         .any(|focus| focus.is_focused(window));
-    player.commit(typing);
+    // A drag is one step, recorded when the button comes up.
+    if player.drag.is_none() {
+        player.commit(typing);
+    }
     if player.playing && player.loaded.is_some() {
         window.request_animation_frame();
     }
@@ -53,7 +57,26 @@ pub fn render(player: &mut Player, window: &mut Window, cx: &mut Context<Player>
         .text_sm()
         .track_focus(&player.root_focus)
         .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+            let held = ev.keystroke.modifiers;
+            if this.style_open {
+                match ev.keystroke.key.as_str() {
+                    "enter" => this.apply_style(),
+                    "escape" => this.style_open = false,
+                    _ => {}
+                }
+                cx.notify();
+                return;
+            }
+            // While a field is being typed in, these keys are the field's.
+            let typing = this.url_open
+                || [&this.text_focus, &this.size_focus, &this.color_focus]
+                    .iter()
+                    .any(|focus| focus.is_focused(window));
             match ev.keystroke.key.as_str() {
+                "c" if held.control && !typing => this.copy_selected(),
+                "v" if held.control && held.shift && !typing => this.open_style_sheet(),
+                "v" if held.control && !typing => this.paste_layers(),
+                "h" if !held.control && !typing => this.toggle_hidden(),
                 "space" => {
                     this.playing = !this.playing;
                     this.last_tick = None;
@@ -88,8 +111,13 @@ pub fn render(player: &mut Player, window: &mut Window, cx: &mut Context<Player>
                 "]" => {
                     this.nudge_mark(1.0);
                 }
-                "delete" | "backspace" => {
-                    this.drop_mark();
+                // A picked keyframe first; with none, the layers themselves.
+                "delete" | "backspace" if !typing => {
+                    if this.mark.is_some() {
+                        this.drop_mark();
+                    } else {
+                        this.delete_selected();
+                    }
                 }
                 "s" if ev.keystroke.modifiers.control => this.begin_save(),
                 "z" if ev.keystroke.modifiers.control && ev.keystroke.modifiers.shift => {
@@ -107,7 +135,6 @@ pub fn render(player: &mut Player, window: &mut Window, cx: &mut Context<Player>
                 _ => {}
             }
             cx.notify();
-            let _ = window;
         }))
         .child(header(player, cx))
         .child(
@@ -122,13 +149,14 @@ pub fn render(player: &mut Player, window: &mut Window, cx: &mut Context<Player>
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .child(div().flex_1().min_h_0().child(canvas(player, picture)))
+                        .child(div().flex_1().min_h_0().child(canvas(player, picture, cx)))
                         .child(transport(player, cx)),
                 )
                 .child(inspector(player, cx)),
         )
         .child(timeline::render(player, cx))
         .child(import_sheet(player, window, cx))
+        .child(style_sheet::render(player, cx))
 }
 
 // ---------------------------------------------------------------- top bar
@@ -471,7 +499,7 @@ fn layers_panel(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
 
     let mut list = div().id("layers").flex_1().min_h_0().overflow_y_scroll();
     for (depth, layer) in rows {
-        let selected = player.selected == Some(layer.id);
+        let selected = player.is_selected(layer.id);
         let id = layer.id;
         let room = 27usize.saturating_sub(depth * 2).max(8);
         let mut row = div()
@@ -489,8 +517,9 @@ fn layers_panel(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
                 t::panel()
             })
             .hover(|st| st.bg(t::elevated()))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.selected = Some(id);
+            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                this.root_focus.focus(window);
+                this.click_layer(id, ev.modifiers().shift);
                 cx.notify();
             }))
             .child(badge(layer))
@@ -699,7 +728,7 @@ fn media_panel(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
     list = list.child(section(&format!("TEXT  {}", texts.len())));
     for (i, slot) in texts.into_iter().enumerate() {
         let (layer, at) = (slot.layer, slot.at_ms);
-        let selected = player.selected == Some(layer);
+        let selected = player.is_selected(layer);
         list = list.child(
             div()
                 .id(("text-slot", i))
@@ -767,12 +796,62 @@ fn history_button(
 
 // ---------------------------------------------------------------- canvas
 
-fn canvas(player: &Player, picture: Option<std::sync::Arc<gpui::RenderImage>>) -> gpui::Div {
+fn canvas(
+    player: &Player,
+    picture: Option<std::sync::Arc<gpui::RenderImage>>,
+    cx: &mut Context<Player>,
+) -> gpui::Div {
+    let painted = player.stage.clone();
+    // Dragging moves the selection, the wheel scales it.
     let stage = div()
+        .on_children_prepainted(move |boxes: Vec<gpui::Bounds<gpui::Pixels>>, _, _| {
+            *painted.borrow_mut() = boxes.first().copied();
+        })
         .size_full()
         .relative()
         .overflow_hidden()
-        .bg(t::stage());
+        .bg(t::stage())
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                this.root_focus.focus(window);
+                this.begin_drag(ev.position);
+                cx.notify();
+            }),
+        )
+        .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+            if this.drag.is_none() {
+                return;
+            }
+            // Released somewhere that did not tell us.
+            if ev.pressed_button != Some(gpui::MouseButton::Left) {
+                this.end_drag();
+            } else {
+                this.drag_to(ev.position);
+            }
+            cx.notify();
+        }))
+        .on_mouse_up(
+            gpui::MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.end_drag();
+                cx.notify();
+            }),
+        )
+        .on_mouse_up_out(
+            gpui::MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.end_drag();
+                cx.notify();
+            }),
+        )
+        .on_scroll_wheel(cx.listener(|this, ev: &gpui::ScrollWheelEvent, _, cx| {
+            let up = f32::from(ev.delta.pixel_delta(px(20.0)).y);
+            if up != 0.0 {
+                this.scale_selected(if up > 0.0 { 1.05 } else { 1.0 / 1.05 });
+                cx.notify();
+            }
+        }));
     // Inset absolutely: that gives the picture a definite box to fit inside.
     // In normal flow its own 720 px pushed the box open and got cut off.
     let frame = div()
@@ -949,9 +1028,14 @@ fn inspector(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
                         .whitespace_nowrap()
                         .text_sm()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(shorten(&display_name(layer), 28)),
+                        .child(if player.also.is_empty() {
+                            shorten(&display_name(layer), 28)
+                        } else {
+                            format!("{} layers selected", player.selection().len())
+                        }),
                 ),
         )
+        .child(layer_block(player, cx))
         .child(section("TRANSFORM"))
         .child(pair_row(
             "Position",
@@ -1315,48 +1399,118 @@ fn import_sheet(
         )
 }
 
-/// The content of a text layer, editable in place.
-///
-/// Every keystroke is written straight into the scene, so the canvas changes
-/// while typing rather than after a commit — that is the difference between
-/// editing a preset and looking at one.
-/// Copy one layer's effects and movement, and put them on another.
-fn style_block(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
-    let button = |id: &'static str, label: &'static str| {
-        div()
-            .id(id)
-            .flex_1()
-            .h(px(26.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .border_1()
-            .border_color(t::accent())
-            .text_xs()
-            .text_color(t::accent())
-            .hover(|st| st.bg(t::elevated()))
-            .child(label)
+/// Copy, paste, hide and delete, for whatever is selected.
+fn layer_block(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
+    let hide = if player.selection_hidden() {
+        "SHOW  (H)"
+    } else {
+        "HIDE  (H)"
     };
-    let row = || div().flex().gap_2().mx_3().mt_2();
     let mut block = div()
         .flex()
         .flex_col()
-        .child(section("EFFECTS & MOTION"))
+        .child(section("LAYER"))
         .child(
-            row()
-                .child(button("copy-style", "COPY LAYER").on_click(cx.listener(
+            button_row()
+                .child(action("copy-layer", "COPY  (Ctrl+C)").on_click(cx.listener(
                     |this, _, _, cx| {
-                        this.copy_style();
+                        this.copy_selected();
                         cx.notify();
                     },
                 )))
-                .child(button("load-style", "LOAD PRESET").on_click(cx.listener(
+                .child(action("paste-layer", "PASTE  (Ctrl+V)").on_click(cx.listener(
                     |this, _, _, cx| {
-                        this.begin_load_clip();
+                        this.paste_layers();
+                        cx.notify();
+                    },
+                ))),
+        )
+        .child(
+            button_row().child(
+                action("paste-style", "PASTE STYLE  (Ctrl+Shift+V)").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.open_style_sheet();
+                        cx.notify();
+                    },
+                )),
+            ),
+        )
+        .child(
+            button_row()
+                .child(
+                    action("hide-layer", hide).on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_hidden();
+                        cx.notify();
+                    })),
+                )
+                .child(action("delete-layer", "DELETE  (Del)").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.delete_selected();
                         cx.notify();
                     },
                 ))),
         );
+    if let Some(board) = &player.board {
+        let more = match board.len() {
+            1 => String::new(),
+            n => format!(" + {}", n - 1),
+        };
+        block = block.child(
+            div()
+                .mx_3()
+                .mt_1()
+                .text_xs()
+                .text_color(t::faint())
+                .child(format!("copied: {}{more}", board.name)),
+        );
+    }
+    block.child(
+        div()
+            .mx_3()
+            .mt_1()
+            .text_xs()
+            .text_color(t::faint())
+            .child("drag the preview to move, scroll to scale"),
+    )
+}
+
+fn button_row() -> gpui::Div {
+    div().flex().gap_2().mx_3().mt_2()
+}
+
+fn action(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_1()
+        .h(px(26.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .border_1()
+        .border_color(t::accent())
+        .text_xs()
+        .text_color(t::accent())
+        .hover(|st| st.bg(t::elevated()))
+        .child(label)
+}
+
+/// A layer's effects and movement as a file, to use again in any project.
+fn style_block(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
+    let mut block = div().flex().flex_col().child(section("PRESET")).child(
+        button_row()
+            .child(action("save-style", "SAVE AS PRESET").on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.begin_save_preset();
+                    cx.notify();
+                },
+            )))
+            .child(action("load-style", "LOAD PRESET").on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.begin_load_clip();
+                    cx.notify();
+                },
+            ))),
+    );
     let Some((from, clip)) = &player.clip else {
         return block;
     };
@@ -1376,28 +1530,28 @@ fn style_block(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
             .text_color(t::text())
             .child(format!("{from}: {holds}")),
     );
-    let mut paste = row();
+    let mut apply = button_row();
     let (motion, effects) = (clip.has_motion(), effects > 0);
     for (id, label, with_motion, with_effects, offered) in [
-        ("paste-all", "PASTE ALL", true, true, motion && effects),
+        ("paste-all", "APPLY ALL", true, true, motion && effects),
         ("paste-motion", "MOVEMENT", true, false, motion),
         ("paste-effects", "EFFECTS", false, true, effects),
     ] {
         if offered {
-            paste = paste.child(button(id, label).on_click(cx.listener(move |this, _, _, cx| {
+            apply = apply.child(action(id, label).on_click(cx.listener(move |this, _, _, cx| {
                 this.paste_style(with_motion, with_effects);
                 cx.notify();
             })));
         }
     }
-    block.child(paste).child(row().child(
-        button("save-style", "SAVE AS PRESET").on_click(cx.listener(|this, _, _, cx| {
-            this.begin_save_clip();
-            cx.notify();
-        })),
-    ))
+    block.child(apply)
 }
 
+/// The content of a text layer, editable in place.
+///
+/// Every keystroke is written straight into the scene, so the canvas changes
+/// while typing rather than after a commit — that is the difference between
+/// editing a preset and looking at one.
 fn text_section(
     player: &Player,
     layer: &Layer,

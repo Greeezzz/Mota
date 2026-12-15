@@ -132,11 +132,16 @@ pub fn copy_clip(
     pastes: &[Paste],
     layer: u32,
 ) -> Result<Clip, ImportError> {
-    let events = pasted(read(xml)?, pastes)?;
-    let original = parse_scene(&write(&events)?)?;
-    let events = patch(events, &original, current, &[], &[])?;
+    let events = read(&current_xml(xml, current, pastes)?)?;
     let at = find_layer(&events, layer).ok_or_else(|| fail("that layer cannot be copied"))?;
     Ok(Clip::of(&events, at))
+}
+
+/// The XML of the project as it stands now, keeping the media it came with.
+pub fn current_xml(xml: &str, current: &Scene, pastes: &[Paste]) -> Result<String, ImportError> {
+    let events = pasted(read(xml)?, pastes)?;
+    let original = parse_scene(&write(&events)?)?;
+    write(&patch(events, &original, current, &[], &[])?)
 }
 
 /// A project ready to be zipped.
@@ -155,7 +160,7 @@ pub struct PackedFile {
     pub bytes: Vec<u8>,
 }
 
-const LAYER_TAGS: [&str; 8] = [
+pub(crate) const LAYER_TAGS: [&str; 8] = [
     "shape",
     "text",
     "group",
@@ -169,7 +174,7 @@ const CHANNELS: [&str; 7] = [
     "location", "scale", "rotation", "anchor", "opacity", "skew", "z",
 ];
 
-fn fail(message: impl std::fmt::Display) -> ImportError {
+pub(crate) fn fail(message: impl std::fmt::Display) -> ImportError {
     ImportError::Io(format!("could not save: {message}"))
 }
 
@@ -244,7 +249,7 @@ fn sha1(bytes: &[u8]) -> String {
 }
 
 /// The file name a media URI ends in.
-fn name_of(uri: &str) -> &str {
+pub(crate) fn name_of(uri: &str) -> &str {
     let last = uri.rsplit('/').next().unwrap_or(uri);
     last.split_once(':').map_or(last, |(_, name)| name)
 }
@@ -274,7 +279,7 @@ fn renames(original: &Scene, swaps: &[Swap]) -> Vec<(String, String)> {
         .collect()
 }
 
-fn read(xml: &str) -> Result<Vec<Event<'static>>, ImportError> {
+pub(crate) fn read(xml: &str) -> Result<Vec<Event<'static>>, ImportError> {
     let mut reader = Reader::from_str(xml);
     let mut events = Vec::new();
     loop {
@@ -285,7 +290,7 @@ fn read(xml: &str) -> Result<Vec<Event<'static>>, ImportError> {
     }
 }
 
-fn write(events: &[Event<'static>]) -> Result<String, ImportError> {
+pub(crate) fn write(events: &[Event<'static>]) -> Result<String, ImportError> {
     let mut writer = Writer::new(Vec::new());
     for event in events {
         writer.write_event(event.borrow()).map_err(fail)?;
@@ -293,11 +298,11 @@ fn write(events: &[Event<'static>]) -> Result<String, ImportError> {
     String::from_utf8(writer.into_inner()).map_err(fail)
 }
 
-fn tag(e: &BytesStart) -> String {
+pub(crate) fn tag(e: &BytesStart) -> String {
     String::from_utf8_lossy(e.local_name().as_ref()).into_owned()
 }
 
-fn get(e: &BytesStart, key: &str) -> Option<String> {
+pub(crate) fn get(e: &BytesStart, key: &str) -> Option<String> {
     e.try_get_attribute(key)
         .ok()
         .flatten()
@@ -306,7 +311,7 @@ fn get(e: &BytesStart, key: &str) -> Option<String> {
 
 /// The same element with attributes changed: `change` returns the new name and
 /// value, or `None` to keep one as written.
-fn with_attributes(
+pub(crate) fn with_attributes(
     e: &BytesStart,
     drop: &[&str],
     change: impl Fn(&str, &str) -> Option<(String, String)>,
@@ -346,7 +351,7 @@ fn with_attributes(
 }
 
 /// The index one past the element that starts at `start`.
-fn end_of(events: &[Event], start: usize) -> usize {
+pub(crate) fn end_of(events: &[Event], start: usize) -> usize {
     if !matches!(events[start], Event::Start(_)) {
         return start + 1;
     }
@@ -367,7 +372,7 @@ fn end_of(events: &[Event], start: usize) -> usize {
 }
 
 /// The direct children of the element at `start` that are called `name`.
-fn children(events: &[Event], start: usize, name: &str) -> Vec<(usize, usize)> {
+pub(crate) fn children(events: &[Event], start: usize, name: &str) -> Vec<(usize, usize)> {
     let end = end_of(events, start);
     let mut found = Vec::new();
     let mut i = start + 1;
@@ -388,7 +393,7 @@ fn children(events: &[Event], start: usize, name: &str) -> Vec<(usize, usize)> {
 
 /// Where the layer with this id starts, outside any precomposition: those are
 /// the layers the editor can select.
-fn find_layer(events: &[Event], id: u32) -> Option<usize> {
+pub(crate) fn find_layer(events: &[Event], id: u32) -> Option<usize> {
     let mut i = 0;
     while i < events.len() {
         match &events[i] {
@@ -413,7 +418,7 @@ fn find_layer(events: &[Event], id: u32) -> Option<usize> {
 
 /// Replaces the direct children called `name` of the element at `at` with
 /// `new`, where the first of them was.
-fn replace_children(
+pub(crate) fn replace_children(
     events: &mut Vec<Event<'static>>,
     at: usize,
     name: &str,

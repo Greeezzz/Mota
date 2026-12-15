@@ -74,7 +74,7 @@ pub fn render(player: &mut Player, cx: &mut Context<Player>) -> gpui::Div {
         .unwrap_or_default();
 
     for (depth, layer) in &rows {
-        let selected = player.selected == Some(layer.id);
+        let selected = player.is_selected(layer.id);
         let id = layer.id;
         let room = 24usize.saturating_sub(depth * 2).max(8);
         let mut name = div()
@@ -95,8 +95,9 @@ pub fn render(player: &mut Player, cx: &mut Context<Player>) -> gpui::Div {
             .border_color(t::hairline())
             .text_xs()
             .text_color(if selected { t::text() } else { t::muted() })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.selected = Some(id);
+            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                this.root_focus.focus(window);
+                this.click_layer(id, ev.modifiers().shift);
                 cx.notify();
             }))
             .child(
@@ -133,8 +134,9 @@ pub fn render(player: &mut Player, cx: &mut Context<Player>) -> gpui::Div {
             } else {
                 t::bg()
             })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.selected = Some(id);
+            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                this.root_focus.focus(window);
+                this.click_layer(id, ev.modifiers().shift);
                 cx.notify();
             }));
         for (frac, _) in &ticks {

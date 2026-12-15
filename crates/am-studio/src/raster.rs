@@ -147,6 +147,41 @@ fn parent_pose(layers: &[Layer], layer: &Layer, ctx: &Ctx, ms: f64) -> (Mat, f32
     (matrix, depth)
 }
 
+/// A move seen on screen, in project pixels, as the change it takes to a layer's
+/// own `location`: its parents, the groups around it and the camera undone.
+pub(crate) fn local_delta(scene: &Scene, id: u32, ms: f64, delta: [f32; 2]) -> Option<[f32; 2]> {
+    let ctx = Ctx {
+        canvas_w: 1,
+        canvas_h: 1,
+        scale: 1.0,
+        bg: [0.0; 4],
+        scene_center: [scene.width / 2.0, scene.height / 2.0],
+        fps: scene.fps as f64,
+    };
+    // What `draw_layers` puts above a layer's own transform.
+    fn space_of(layers: &[Layer], id: u32, ctx: &Ctx, ms: f64, above: Mat) -> Option<Mat> {
+        for layer in layers {
+            let (chain, depth) = parent_pose(layers, layer, ctx, ms);
+            let own = layer_pose(layer, ctx, ms);
+            let Some(lens) = perspective(ctx.scene_center, depth + own.z) else {
+                continue;
+            };
+            let space = lens.mul(above.mul(chain));
+            if layer.id == id {
+                return Some(space);
+            }
+            let inner = lens.mul(above.mul(chain).mul(Mat::from_transform(&own)));
+            if let Some(found) = space_of(&layer.children, id, ctx, ms, inner) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    let back = space_of(&scene.layers, id, &ctx, ms, Mat::IDENTITY)?.inverse();
+    let (from, to) = (back.apply([0.0, 0.0]), back.apply(delta));
+    Some([to[0] - from[0], to[1] - from[1]])
+}
+
 fn is_motion_blur(id: &str) -> bool {
     matches!(classify(id), EffectKind::MotionBlur)
 }

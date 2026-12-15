@@ -21,6 +21,7 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 
 pub mod package;
+pub mod edit;
 pub mod save;
 pub use package::{open_package, open_package_bytes, Package};
 
