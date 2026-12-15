@@ -21,6 +21,7 @@ mod library;
 mod project;
 mod prof;
 mod store;
+mod versions;
 mod preview;
 mod slots;
 mod effect_catalog;
@@ -243,6 +244,13 @@ struct Player {
     pub(crate) effect_menu: bool,
     /// The kind the Effect menu is narrowed to; `None` shows them all.
     pub(crate) effect_group: Option<&'static str>,
+    /// The Markers panel, and the marker (by its millisecond) being named.
+    pub(crate) markers_open: bool,
+    pub(crate) marker_editing: Option<i64>,
+    pub(crate) marker_focus: gpui::FocusHandle,
+    /// The Versions panel, with the versions it lists.
+    pub(crate) versions_open: bool,
+    pub(crate) version_list: Vec<versions::Version>,
     /// Edits at the playhead put keys on what is already animated.
     pub(crate) autokey: bool,
     /// Work finished by a worker thread, picked up by the poll loop.
@@ -838,6 +846,11 @@ impl Player {
             add_menu: false,
             effect_menu: false,
             effect_group: None,
+            markers_open: false,
+            marker_editing: None,
+            marker_focus: cx.focus_handle(),
+            versions_open: false,
+            version_list: Vec::new(),
             autokey: false,
             job: Arc::new(Mutex::new(None)),
             // `MOTA_SHEET=1` opens the import sheet at launch: a way to see it

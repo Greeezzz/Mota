@@ -49,6 +49,8 @@ pub(crate) fn clips(scene: &Scene) -> Vec<Clip> {
         .all_layers()
         .into_iter()
         .filter(|l| !l.hidden && !l.muted && l.volume > 0.001 && l.end_time > l.start_time)
+        // Sound is not stretched with the picture: footage run at another speed is silent.
+        .filter(|l| (l.speed - 1.0).abs() < 0.005)
         .filter_map(|l| match &l.fill {
             Fill::Media { uri, .. } if is_video(uri) => Some(Clip {
                 uri: uri.clone(),

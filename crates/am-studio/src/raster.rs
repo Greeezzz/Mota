@@ -274,6 +274,29 @@ fn quad_of(layer: &Layer, ctx: &Ctx, matrix: Mat, ms: f64) -> Option<[[f32; 2]; 
                 [-half[0], half[1]],
             ])
         }
+        // A drawing is as big as its strokes, with a little more than their
+        // width so a thin line can still be clicked.
+        LayerKind::Brush(brush) => {
+            let mut min = [f32::INFINITY; 2];
+            let mut max = [f32::NEG_INFINITY; 2];
+            for stroke in &brush.strokes {
+                let reach = (stroke.width * 0.5).max(8.0);
+                for p in &stroke.path.points {
+                    for i in 0..2 {
+                        min[i] = min[i].min(p[i] - reach);
+                        max[i] = max[i].max(p[i] + reach);
+                    }
+                }
+            }
+            min[0].is_finite().then(|| {
+                vec![
+                    [min[0], min[1]],
+                    [max[0], min[1]],
+                    [max[0], max[1]],
+                    [min[0], max[1]],
+                ]
+            })
+        }
         _ => layer_polygon(layer, ctx),
     }?;
     let [x0, y0, x1, y1] = bbox(&poly);
@@ -4569,6 +4592,29 @@ mod tests {
             xf.rotation,
             layer.path
         );
+    }
+
+    /// A brush layer has a box too, so a click on its ink selects it.
+    #[test]
+    fn a_brush_layer_can_be_picked_by_its_strokes() {
+        const XML: &str = r##"<scene width="100" height="100" totalTime="1000" fps="30">
+  <brush id="1" label="ink" startTime="0" endTime="1000" fillType="color">
+    <transform><location value="50,50"/></transform>
+    <fillColor value="#FFFF0000"/>
+    <brushStrokes>
+      <brushPath width="20.0">
+        <path d="M -30 0 L 30 0"/>
+      </brushPath>
+    </brushStrokes>
+  </brush>
+</scene>"##;
+        let scene = parse_scene(XML).expect("parses");
+        let quads = selection_quads(&scene, 500.0);
+        assert_eq!(quads.len(), 1, "{quads:?}");
+        let [[x0, y0], [x1, _], [_, y1], _] = quads[0].1;
+        // The stroke runs 20..80 across at y 50, ten units thick either side.
+        assert!(x0 <= 20.0 && x1 >= 80.0, "{x0} {x1}");
+        assert!(y0 <= 40.0 && y1 >= 60.0, "{y0} {y1}");
     }
 
     /// A brush stroke draws as a band of its width, not a hairline.

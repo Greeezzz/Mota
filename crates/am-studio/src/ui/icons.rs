@@ -80,6 +80,11 @@ icons! {
     "doc" => r#"<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/>"#,
     "image" => r#"<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="1.5"/><path d="M4 18l5-5 4 4 3-3 4 4"/>"#,
     "link" => r#"<path d="M10 14a4 4 0 005.7 0l3-3a4 4 0 00-5.7-5.7l-1 1M14 10a4 4 0 00-5.7 0l-3 3a4 4 0 005.7 5.7l1-1"/>"#,
+    "speed" => r#"<path d="M4 18a8 8 0 1116 0"/><path d="M12 18l4-6"/>"#,
+    "freeze" => r#"<path d="M12 3v18M4.200 7.500l15.600 9M4.200 16.500l15.600-9M9 4l3 2 3-2M9 20l3-2 3 2"/>"#,
+    "mask" => r##"<circle cx="9" cy="12" r="6"/><circle cx="15" cy="12" r="6"/><path d="M12 7.100a6 6 0 010 9.800 6 6 0 010-9.800z" fill="#000"/>"##,
+    "flag" => r#"<path d="M6 21V4M6 5h11l-2 4 2 4H6"/>"#,
+    "history" => r#"<path d="M4 12a8 8 0 108-8 8 8 0 00-6 2.700M4 4v4h4"/><path d="M12 8v4l3 2"/>"#,
     "scale" => r#"<path d="M4 20L20 4M13 4h7v7M11 20H4v-7"/>"#,
 }
 

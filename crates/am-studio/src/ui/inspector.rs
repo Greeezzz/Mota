@@ -524,6 +524,53 @@ fn blend_tool(
     } else {
         body
     };
+    // Footage — a video or a precomposition — can run faster or slower, or hold
+    // one frame.
+    let timed = video || matches!(layer.kind, LayerKind::Nested(_));
+    let body = if timed {
+        body.child(stepper(
+            "video-speed",
+            icons::glyph("speed", t::muted()).into_any_element(),
+            if layer.speed == 0.0 {
+                "frozen".to_string()
+            } else {
+                format!("{:.2}x", layer.speed)
+            },
+            "Speed  (Shift: fine)",
+            cx,
+            |p, way, fine| p.speed_selected(way * if fine { 0.05 } else { 0.25 }),
+        ))
+    } else {
+        body
+    };
+    let mask_on = layer.clipping_mask;
+    let body = body.child(
+        button_row()
+            .child(
+                action_on(
+                    "layer-mask",
+                    "mask",
+                    if mask_on {
+                        "Showing only where the layer below shows  (click to stop)"
+                    } else {
+                        "Show only where the layer below shows"
+                    },
+                    mask_on,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_clipping_mask();
+                    cx.notify();
+                })),
+            )
+            .children(timed.then(|| {
+                action("video-freeze", "freeze", "Hold the frame under the playhead").on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.freeze_selected();
+                        cx.notify();
+                    }),
+                )
+            })),
+    );
     let single = player.selection().len() == 1;
     let body = if single {
         body.child(key_row(player, &[("key-opacity", edit::Channel::Opacity, "opacity", "Opacity")], false, cx))
@@ -1136,6 +1183,17 @@ fn action(
     mark: &'static str,
     name: &'static str,
 ) -> gpui::Stateful<gpui::Div> {
+    action_on(id, mark, name, false)
+}
+
+/// An `action` that can be switched on: filled, with its mark in the on-accent
+/// colour so it stays visible.
+fn action_on(
+    id: impl Into<gpui::ElementId>,
+    mark: &'static str,
+    name: &'static str,
+    on: bool,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .flex_1()
@@ -1146,7 +1204,8 @@ fn action(
         .border_1()
         .border_color(t::accent())
         .hover(|st| st.bg(t::elevated()))
-        .child(icons::glyph(mark, t::accent()))
+        .bg(if on { t::accent_fill() } else { gpui::Hsla::transparent_black() })
+        .child(icons::glyph(mark, if on { t::on_accent() } else { t::accent() }))
         .tooltip(icons::tip(name))
 }
 
@@ -1156,7 +1215,7 @@ fn action(
 /// it to `apply`, which writes into the scene. Enter ends a single-line field
 /// rather than inserting a break, and a line break is only accepted where the
 /// value can hold one.
-fn edit_field(
+pub(super) fn edit_field(
     id: &'static str,
     focus: gpui::FocusHandle,
     value: String,

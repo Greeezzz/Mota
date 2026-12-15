@@ -10,6 +10,8 @@ pub(crate) mod library;
 mod add_menu;
 mod effect_menu;
 mod export_menu;
+mod markers_menu;
+mod versions_menu;
 mod new_project;
 mod projects;
 mod style_sheet;
@@ -94,6 +96,22 @@ pub fn render(player: &mut Player, window: &mut Window, cx: &mut Context<Player>
                 cx.notify();
                 return;
             }
+            if this.markers_open {
+                if ev.keystroke.key == "escape" {
+                    if this.marker_editing.take().is_none() {
+                        this.markers_open = false;
+                    }
+                }
+                cx.notify();
+                return;
+            }
+            if this.versions_open {
+                if ev.keystroke.key == "escape" {
+                    this.versions_open = false;
+                }
+                cx.notify();
+                return;
+            }
             if this.add_menu {
                 if ev.keystroke.key == "escape" {
                     this.add_menu = false;
@@ -140,6 +158,8 @@ pub fn render(player: &mut Player, window: &mut Window, cx: &mut Context<Player>
                 "s" if !held.control && !held.alt && !typing => this.split_selected(),
                 "b" if !held.control && !held.alt && !typing => this.toggle_bookmark(),
                 "m" if !held.control && !held.alt && !typing => this.toggle_mute(),
+                "[" if !held.control && !held.alt && !typing => this.jump_marker(false),
+                "]" if !held.control && !held.alt && !typing => this.jump_marker(true),
                 "space" => {
                     this.playing = !this.playing;
                     this.last_tick = None;
@@ -237,6 +257,8 @@ pub fn render(player: &mut Player, window: &mut Window, cx: &mut Context<Player>
         .child(export_menu::render(player, cx))
         .child(add_menu::render(player, cx))
         .child(effect_menu::render(player, cx))
+        .child(markers_menu::render(player, cx))
+        .child(versions_menu::render(player, cx))
         .child(style_sheet::render(player, cx))
         .children(held.then(|| follow_pointer(follow)))
 }
@@ -858,7 +880,27 @@ fn transport(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
         .bg(t::panel())
         .border_t_1()
         .border_color(t::border())
-        .child(side().child(undo).child(redo))
+        .child(
+            side()
+                .child(undo)
+                .child(redo)
+                .child(
+                    transport_button("markers", "flag", "Markers  (B adds one)").on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.markers_open = true;
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    transport_button("versions", "history", "Versions of this project").on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.open_versions();
+                            cx.notify();
+                        }),
+                    ),
+                ),
+        )
         .child(
             div()
                 .flex()

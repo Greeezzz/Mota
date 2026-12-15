@@ -374,6 +374,224 @@ impl Player {
         }
     }
 
+    // ------------------------------------------------------------ markers
+
+    fn marker_reach(&self) -> i64 {
+        self.loaded
+            .as_ref()
+            .map_or(60, |l| (2000.0 / l.scene.fps.max(1.0) as f64).round() as i64)
+    }
+
+    /// The bookmarks, by time, with the name each was given.
+    pub(crate) fn markers(&self) -> Vec<(i64, String)> {
+        let Some(loaded) = &self.loaded else {
+            return Vec::new();
+        };
+        let scene = &loaded.scene;
+        let mut found: Vec<(i64, String)> = scene
+            .bookmarks
+            .iter()
+            .enumerate()
+            .map(|(i, &at)| (at.round() as i64, scene.bookmark_names.get(i).cloned().unwrap_or_default()))
+            .collect();
+        found.sort_by_key(|(at, _)| *at);
+        found
+    }
+
+    /// Moves the playhead to the next or the previous bookmark.
+    pub(crate) fn jump_marker(&mut self, forward: bool) {
+        let here = self.playhead_ms;
+        let marks = self.markers();
+        let target = if forward {
+            marks.iter().find(|(at, _)| *at as f64 > here + 1.0)
+        } else {
+            marks.iter().rev().find(|(at, _)| (*at as f64) < here - 1.0)
+        };
+        match target {
+            Some((at, name)) => {
+                self.playing = false;
+                self.playhead_ms = *at as f64;
+                self.notice = Some(if name.is_empty() { "marker".into() } else { name.clone() });
+            }
+            None => self.notice = Some("no more markers that way".into()),
+        }
+    }
+
+    /// Gives the bookmark at `at` ms a name.
+    pub(crate) fn name_marker(&mut self, at: i64, name: &str) {
+        if self
+            .restructure(|xml| edit::name_bookmark(xml, at, 1, name))
+            .is_some()
+        {
+            self.commit(true);
+        }
+    }
+
+    pub(crate) fn delete_marker(&mut self, at: i64) {
+        self.commit(false);
+        if self
+            .restructure(|xml| edit::toggle_bookmark(xml, at, 1))
+            .is_some()
+        {
+            if self.marker_editing == Some(at) {
+                self.marker_editing = None;
+            }
+            self.notice = Some("marker removed".into());
+            self.commit(false);
+        }
+    }
+
+    // ------------------------------------------------------------ timing
+
+    /// The selected layers that play footage: a video, or a precomposition.
+    fn footage_selected(&self) -> Vec<u32> {
+        let Some(loaded) = &self.loaded else {
+            return Vec::new();
+        };
+        let picked = self.selection();
+        loaded
+            .scene
+            .all_layers()
+            .iter()
+            .filter(|l| picked.contains(&l.id))
+            .filter(|l| {
+                crate::mix::is_video_layer(&loaded.scene, l)
+                    || matches!(l.kind, am_core::scene::LayerKind::Nested(_))
+            })
+            .map(|l| l.id)
+            .collect()
+    }
+
+    /// Faster or slower footage, by `by` times as fast as recorded.
+    pub(crate) fn speed_selected(&mut self, by: f32) {
+        let ids = self.footage_selected();
+        let Some(&first) = ids.first() else { return };
+        let was = self
+            .loaded
+            .as_ref()
+            .and_then(|l| l.scene.all_layers().into_iter().find(|x| x.id == first).map(|x| x.speed))
+            .unwrap_or(1.0);
+        let to = (((was + by) * 100.0).round() / 100.0).clamp(0.0, 16.0);
+        self.commit(false);
+        let Some(changed) = self.restructure(|xml| edit::set_speed(xml, &ids, to)) else {
+            return;
+        };
+        self.notice = Some(if changed == 0 {
+            "that layer has a speed curve of its own".into()
+        } else if to == 0.0 {
+            "frozen".into()
+        } else {
+            format!("speed {to:.2}x")
+        });
+        self.commit(true);
+    }
+
+    /// Holds the frame under the playhead for the rest of the selected video.
+    pub(crate) fn freeze_selected(&mut self) {
+        let ids = self.footage_selected();
+        let Some(&id) = ids.first() else { return };
+        let at = self.playhead_ms.round() as i64;
+        self.commit(false);
+        if self
+            .restructure(|xml| edit::freeze_frame(xml, id, at).map(|x| (x, ())))
+            .is_some()
+        {
+            self.notice = Some("froze the frame under the playhead".into());
+            self.commit(false);
+        }
+    }
+
+    /// Makes the selected layers show only where the layer below them shows,
+    /// or lets them show everywhere again.
+    pub(crate) fn toggle_clipping_mask(&mut self) {
+        let ids = self.selection();
+        let Some(loaded) = &self.loaded else { return };
+        let on = !loaded
+            .scene
+            .all_layers()
+            .iter()
+            .find(|l| ids.contains(&l.id))
+            .is_some_and(|l| l.clipping_mask);
+        self.commit(false);
+        if self
+            .restructure(|xml| edit::set_clipping_mask(xml, &ids, on).map(|x| (x, ())))
+            .is_some()
+        {
+            self.notice = Some(
+                if on { "shows only where the layer below shows" } else { "mask off" }.into(),
+            );
+            self.commit(false);
+        }
+    }
+
+    // ---------------------------------------------------------- versions
+
+    pub(crate) fn open_versions(&mut self) {
+        self.version_list = self
+            .current
+            .as_ref()
+            .map(|e| crate::versions::list(&e.dir))
+            .unwrap_or_default();
+        self.versions_open = true;
+    }
+
+    /// Keeps the project as it is now as a version.
+    pub(crate) fn keep_version(&mut self, name: &str) -> bool {
+        let Some(dir) = self.current.as_ref().map(|e| e.dir.clone()) else {
+            self.notice = Some("open a project first".into());
+            return false;
+        };
+        let Some(loaded) = &self.loaded else { return false };
+        let kept = Self::xml_now(loaded)
+            .map_err(|e| e.to_string())
+            .and_then(|xml| crate::versions::keep(&dir, name, &xml).map_err(|e| e.to_string()));
+        match kept {
+            Ok(_) => {
+                self.version_list = crate::versions::list(&dir);
+                true
+            }
+            Err(e) => {
+                self.notice = Some(format!("could not keep a version: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Puts the project back to a version. What it was a moment ago is kept
+    /// first, and it is one undo step.
+    pub(crate) fn restore_version(&mut self, index: usize) {
+        let Some(version) = self.version_list.get(index).cloned() else {
+            return;
+        };
+        let xml = match crate::versions::read(&version) {
+            Ok(xml) => xml,
+            Err(e) => {
+                self.notice = Some(format!("could not read that version: {e}"));
+                return;
+            }
+        };
+        self.commit(false);
+        if !self.keep_version("Before restoring") {
+            return;
+        }
+        if self.restructure(|_| Ok((xml, ()))).is_some() {
+            self.versions_open = false;
+            self.notice = Some("went back to that version".into());
+            self.commit(false);
+        }
+    }
+
+    pub(crate) fn remove_version(&mut self, index: usize) {
+        if let Some(version) = self.version_list.get(index).cloned() {
+            match crate::versions::remove(&version) {
+                Ok(()) => {
+                    self.version_list.remove(index);
+                }
+                Err(e) => self.notice = Some(format!("could not remove it: {e}")),
+            }
+        }
+    }
+
     /// How close the playhead has to be to a key to count as on it: a frame.
     fn key_reach(&self) -> f64 {
         self.loaded

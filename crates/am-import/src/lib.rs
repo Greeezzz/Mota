@@ -588,6 +588,7 @@ fn scene_from_attrs(e: &BytesStart<'_>) -> Scene {
         layers: Vec::new(),
         audio: Vec::new(),
         bookmarks: Vec::new(),
+        bookmark_names: Vec::new(),
     }
 }
 
@@ -645,6 +646,10 @@ fn layer_from_attrs(e: &BytesStart<'_>, tag: &str) -> Layer {
         start_time: attr_i64(e, "startTime").unwrap_or(0),
         end_time: attr_i64(e, "endTime").unwrap_or(0),
         in_time: attr_i64(e, "inTime").unwrap_or(0),
+        speed: attr(e, "speed")
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map_or(1.0, |v| v.min(64.0)),
         kind,
         shape_ref: attr(e, "s"),
         shape_size: None,
@@ -695,6 +700,7 @@ fn push_bookmark(nesting: &mut Vec<(Scene, usize)>, scene: &mut Option<Scene>, e
     if let Some(s) = scene_target(nesting, scene) {
         if let Some(t) = attr(e, "t").and_then(|v| v.trim().parse::<f64>().ok()) {
             s.bookmarks.push(t);
+            s.bookmark_names.push(attr(e, "label").unwrap_or_default());
         }
     }
 }

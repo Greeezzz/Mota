@@ -158,6 +158,7 @@ mod tests {
             start_time: 0,
             end_time: 10_000,
             in_time: 0,
+            speed: 1.0,
             kind: LayerKind::Text(Default::default()),
             shape_ref: None,
             corner_radius: None,

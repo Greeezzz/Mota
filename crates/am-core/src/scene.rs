@@ -345,6 +345,10 @@ pub struct Layer {
     /// `inTime`: where in its own footage the layer is at `start_time`, for
     /// video and precompositions. A layer cut at the front has moved it on.
     pub in_time: i64,
+    /// `speed`: how fast the footage runs against the scene, 1.0 as recorded.
+    /// Zero holds one frame (a freeze). Only footage — video and
+    /// precompositions — reads it.
+    pub speed: f32,
     pub kind: LayerKind,
     /// Short shape reference such as `".star"`; also carries a blend-mode
     /// integer for non-shape layers, which is why it stays a string.
@@ -505,7 +509,8 @@ impl Layer {
 
     /// Milliseconds into the layer's own footage.
     pub fn source_ms(&self, scene_ms: f64) -> f64 {
-        (scene_ms - self.start_time as f64 + self.in_time as f64).max(0.0)
+        ((scene_ms - self.start_time as f64).max(0.0) * self.speed as f64 + self.in_time as f64)
+            .max(0.0)
     }
 
     /// Walks this layer and all descendants.
@@ -543,6 +548,8 @@ pub struct Scene {
     /// `<bookmark t="550"/>` in milliseconds — the beat markers the editor puts
     /// on the ruler, which is what "cut to the beat" presets are built around.
     pub bookmarks: Vec<f64>,
+    /// The name of each bookmark, in the same order; empty when it has none.
+    pub bookmark_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -572,6 +579,7 @@ impl Default for Scene {
             layers: Vec::new(),
             audio: Vec::new(),
             bookmarks: Vec::new(),
+            bookmark_names: Vec::new(),
         }
     }
 }
@@ -635,6 +643,7 @@ mod tests {
             start_time: start,
             end_time: end,
             in_time: 0,
+            speed: 1.0,
             kind: LayerKind::Shape,
             shape_ref: None,
             shape_size: None,

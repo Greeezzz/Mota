@@ -270,6 +270,126 @@ pub fn set_sound(
     write(&events)
 }
 
+/// How fast a layer's footage runs (`speed`, 1.0 when absent).
+fn speed_of(events: &Events, at: usize) -> f64 {
+    element(&events[at])
+        .and_then(|e| get(e, "speed"))
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(1.0)
+}
+
+/// Whether a layer plays footage: a video, or a precomposition.
+fn plays_footage(events: &Events, at: usize) -> bool {
+    element(&events[at]).is_some_and(|e| {
+        tag(e) == "embedScene" || get(e, "fillVideo").is_some() || get(e, "inTime").is_some()
+    })
+}
+
+/// Runs the footage of these layers at `speed` times as fast as recorded (1.0
+/// is as recorded, 0.0 holds one frame). The layer keeps its place on the
+/// timeline and the frame it starts on; it plays more or less of its footage.
+/// Layers that play no footage, and ones driven by a speed curve of their own,
+/// are left as they are. Returns the new XML and how many layers changed.
+pub fn set_speed(xml: &str, ids: &[u32], speed: f32) -> Result<(String, usize), ImportError> {
+    let mut events = read(xml)?;
+    let speed = ((speed.clamp(0.0, 64.0) * 100.0).round() / 100.0) as f64;
+    let mut changed = 0;
+    for &id in ids {
+        let Some(at) = find_layer(&events, id) else {
+            continue;
+        };
+        if !plays_footage(&events, at) || !children(&events, at, "speedMap").is_empty() {
+            continue;
+        }
+        let (start, end) = (time_of(&events, at, "startTime"), time_of(&events, at, "endTime"));
+        let in_time = time_of(&events, at, "inTime");
+        let out = in_time + (((end - start).max(1)) as f64 * speed).round() as i64;
+        let mut drop: Vec<&str> = Vec::new();
+        let mut add = vec![("outTime", out.max(in_time + 1).to_string())];
+        if (speed - 1.0).abs() < 0.005 {
+            drop.push("speed");
+        } else {
+            add.push(("speed", format!("{speed}")));
+        }
+        set_attributes(&mut events, at, &drop, &add)?;
+        changed += 1;
+    }
+    write(&events).map(|xml| (xml, changed))
+}
+
+/// Holds the frame the layer shows at `at` ms for the rest of the layer.
+pub fn freeze_frame(xml: &str, id: u32, at: i64) -> Result<String, ImportError> {
+    let events = read(xml)?;
+    let found = find_layer(&events, id).ok_or_else(|| fail("that layer is gone"))?;
+    if !plays_footage(&events, found) {
+        return Err(fail("only video can be frozen"));
+    }
+    let (start, end) = (
+        time_of(&events, found, "startTime"),
+        time_of(&events, found, "endTime"),
+    );
+    if at < start || at > end {
+        return Err(fail("the playhead is not inside that layer"));
+    }
+    let source = time_of(&events, found, "inTime")
+        + ((at - start) as f64 * speed_of(&events, found)).round() as i64;
+    let mut events = events;
+    set_attributes(
+        &mut events,
+        found,
+        &["speedMap"],
+        &[
+            ("inTime", source.to_string()),
+            ("outTime", (source + 1).to_string()),
+            ("speed", "0".to_string()),
+        ],
+    )?;
+    write(&events)
+}
+
+/// Makes these layers show only where the layer just below them shows
+/// (`clippingMask`), or lets them show everywhere again.
+pub fn set_clipping_mask(xml: &str, ids: &[u32], on: bool) -> Result<String, ImportError> {
+    let mut events = read(xml)?;
+    for &id in ids {
+        let Some(at) = find_layer(&events, id) else {
+            continue;
+        };
+        if on {
+            set_attributes(&mut events, at, &[], &[("clippingMask", "true".to_string())])?;
+        } else {
+            set_attributes(&mut events, at, &["clippingMask"], &[])?;
+        }
+    }
+    write(&events)
+}
+
+/// Names the bookmark within `reach` ms of `at` (an empty name clears it).
+/// False when there is none there.
+pub fn name_bookmark(xml: &str, at: i64, reach: i64, name: &str) -> Result<(String, bool), ImportError> {
+    let mut events = read(xml)?;
+    let scene = root(&events)?;
+    let near = children(&events, scene, "bookmark")
+        .into_iter()
+        .filter_map(|(a, _)| {
+            let t = element(&events[a]).and_then(|e| get(e, "t"))?.trim().parse::<f64>().ok()?;
+            let gap = (t - at as f64).abs();
+            (gap <= reach as f64).then_some((gap, a))
+        })
+        .min_by(|x, y| x.0.total_cmp(&y.0));
+    let Some((_, a)) = near else {
+        return write(&events).map(|xml| (xml, false));
+    };
+    let name = name.trim();
+    if name.is_empty() {
+        set_attributes(&mut events, a, &["label"], &[])?;
+    } else {
+        set_attributes(&mut events, a, &[], &[("label", name.to_string())])?;
+    }
+    write(&events).map(|xml| (xml, true))
+}
+
 /// Cuts a layer in two at `at` ms: the layer keeps the part before, a copy just
 /// above it takes the part after. Both keep every keyframe at the second it
 /// was at, and a video's second half carries on from where the first stops.
@@ -790,9 +910,10 @@ pub fn trim_layer(xml: &str, id: u32, start: i64, end: i64) -> Result<String, Im
         ("endTime", (start + length).to_string()),
     ];
     if footage {
-        let in_time = time_of(&events, at, "inTime") + (start - was_start);
+        let speed = speed_of(&events, at);
+        let in_time = time_of(&events, at, "inTime") + ((start - was_start) as f64 * speed).round() as i64;
         add.push(("inTime", in_time.to_string()));
-        add.push(("outTime", (in_time + length).to_string()));
+        add.push(("outTime", (in_time + (length as f64 * speed).round() as i64).to_string()));
     }
     set_attributes(&mut events, at, &[], &add)?;
     write(&events)
@@ -2703,6 +2824,61 @@ mod tests {
         let (xml, added) = toggle_bookmark(&xml, 1230, 60).unwrap();
         assert!(!added);
         assert_eq!(parse_scene(&xml).unwrap().bookmarks, vec![2000.0]);
+    }
+
+    #[test]
+    fn footage_speed_is_set_read_and_followed_by_a_trim() {
+        let (xml, n) = set_speed(TIMED, &[4, 1], 2.0).unwrap();
+        // Only the precomposition plays footage; the plain shape is left alone.
+        assert_eq!(n, 1);
+        let scene = parse_scene(&xml).unwrap();
+        let nested = scene.layers.iter().find(|l| l.id == 4).unwrap();
+        assert_eq!(nested.speed, 2.0);
+        assert_eq!(scene.layers[0].speed, 1.0);
+        // Twice as fast: half a second in, the footage is a whole second in.
+        assert_eq!(nested.source_ms(1500.0), 100.0 + 1000.0);
+        // Cutting the front keeps the same footage under the same scene moment.
+        let xml = trim_layer(&xml, 4, 1500, 2000).unwrap();
+        let cut = parse_scene(&xml).unwrap().layers.iter().find(|l| l.id == 4).cloned().unwrap();
+        assert_eq!(cut.in_time, 100 + 1000);
+        assert_eq!(cut.source_ms(1500.0), 1100.0);
+        assert_eq!(cut.source_ms(1700.0), 1100.0 + 400.0);
+        // Back to 1x drops the attribute.
+        let (xml, _) = set_speed(&xml, &[4], 1.0).unwrap();
+        assert!(!xml.contains("speed="), "{xml}");
+    }
+
+    #[test]
+    fn a_frozen_layer_holds_the_frame_under_the_playhead() {
+        let xml = freeze_frame(TIMED, 4, 1400).unwrap();
+        let nested = parse_scene(&xml).unwrap().layers.iter().find(|l| l.id == 4).cloned().unwrap();
+        assert_eq!(nested.speed, 0.0);
+        assert_eq!(nested.source_ms(1400.0), 500.0);
+        assert_eq!(nested.source_ms(1900.0), 500.0);
+        assert!(freeze_frame(TIMED, 4, 5000).is_err());
+        assert!(freeze_frame(TIMED, 1, 1500).is_err(), "a plain shape has no footage");
+    }
+
+    #[test]
+    fn a_clipping_mask_is_turned_on_and_off() {
+        let xml = set_clipping_mask(TIMED, &[1], true).unwrap();
+        assert!(parse_scene(&xml).unwrap().layers[0].clipping_mask);
+        let xml = set_clipping_mask(&xml, &[1], false).unwrap();
+        assert!(!parse_scene(&xml).unwrap().layers[0].clipping_mask);
+        assert!(!xml.contains("clippingMask"), "{xml}");
+    }
+
+    #[test]
+    fn a_bookmark_can_be_named_and_unnamed() {
+        let (xml, _) = toggle_bookmark(TIMED, 1200, 60).unwrap();
+        let (xml, found) = name_bookmark(&xml, 1210, 60, "drop").unwrap();
+        assert!(found);
+        let scene = parse_scene(&xml).unwrap();
+        assert_eq!((scene.bookmarks.clone(), scene.bookmark_names.clone()), (vec![1200.0], vec!["drop".to_string()]));
+        let (xml, found) = name_bookmark(&xml, 3000, 60, "nope").unwrap();
+        assert!(!found);
+        let (xml, _) = name_bookmark(&xml, 1200, 60, "  ").unwrap();
+        assert!(parse_scene(&xml).unwrap().bookmark_names[0].is_empty());
     }
 
     #[test]
