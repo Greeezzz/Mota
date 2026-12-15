@@ -6,7 +6,7 @@
 //! visible edge and leaves a dark halo, which is the classic tell of a
 //! compositor that skipped this step.
 
-use am_core::scene::{Fill, Gradient, GradientKind, Layer, LayerKind, Scene, TextContent};
+use am_core::scene::{Effect, Fill, Gradient, GradientKind, Layer, LayerKind, Scene, TextContent};
 use am_core::Color;
 use am_media::{Image, MediaStore};
 use am_render::{classify, EffectKind, Frame, Gpu, LayerBox, PixelEffect};
@@ -188,6 +188,69 @@ fn is_motion_blur(id: &str) -> bool {
 
 /// Every pixel effect on a layer, ready to run on the layer's own picture:
 /// the `locallyApplied` ones first, then the rest.
+fn is_own_tile(effect: &Effect) -> bool {
+    effect.locally_applied && matches!(classify(&effect.id), EffectKind::Tile)
+}
+
+/// The layer's own `tile`: its content repeated across the whole frame.
+///
+/// It works in the layer's coordinates, so it happens before the transform: a
+/// shaken or shrunk layer still fills the frame with more of itself. Run as a
+/// pass over the finished picture it could only repeat what was already on the
+/// canvas, and every move of the layer left a bare edge behind.
+#[derive(Debug, Clone, Copy)]
+struct Tile {
+    scale: f32,
+    phase: f32,
+    angle: f32,
+    mirror: bool,
+    vertical: bool,
+    /// The size the effect's four-pixel inset is measured in.
+    pixels: [f32; 2],
+}
+
+impl Tile {
+    fn of(layer: &Layer, t: f32, pixels: [f32; 2]) -> Option<Self> {
+        let effect = layer.effects.iter().find(|e| is_own_tile(e))?;
+        if skipped_for_debug(&effect.id) {
+            return None;
+        }
+        let float = |name: &str, default: f32| effect.float_at(name, t).unwrap_or(default);
+        Some(Self {
+            scale: float("scale", 1.0),
+            phase: float("phase", 0.0),
+            angle: float("angle", 0.0),
+            mirror: float("mirror", 0.0) > 0.5,
+            vertical: float("vertoffs", 0.0) > 0.5,
+            pixels,
+        })
+    }
+
+    /// Which point of the content shows at `at`, both as fractions of the
+    /// layer's box. The arithmetic of the effect's own shader.
+    fn source(&self, at: [f32; 2], aspect: f32) -> [f32; 2] {
+        let [mut x, mut y] = at;
+        if self.vertical {
+            if x.rem_euclid(2.0) >= 1.0 {
+                y += self.phase;
+            }
+        } else if y.rem_euclid(2.0) >= 1.0 {
+            x += self.phase;
+        }
+        let fold = |v: f32| {
+            if self.mirror {
+                ((v - 1.0).rem_euclid(2.0) - 1.0).abs()
+            } else {
+                v.rem_euclid(1.0)
+            }
+        };
+        let x = (fold(x) - 0.5) / (self.scale + 4.0 / self.pixels[0]).max(1.0e-3) * aspect;
+        let y = (fold(y) - 0.5) / (self.scale + 4.0 / self.pixels[1]).max(1.0e-3);
+        let (sin, cos) = self.angle.to_radians().sin_cos();
+        [(x * cos - y * sin) / aspect + 0.5, x * sin + y * cos + 0.5]
+    }
+}
+
 fn effect_chain(
     layer: &Layer,
     t: f32,
@@ -1290,6 +1353,10 @@ fn draw_one(
     let to_canvas = |p: [f32; 2]| canvas_mat.apply(p);
     let points: Vec<[f32; 2]> = poly.iter().map(|p| to_canvas(*p)).collect();
 
+    let tile = picture
+        .is_some()
+        .then(|| Tile::of(layer, t, [ctx.canvas_w as f32 / ctx.scale, ctx.canvas_h as f32 / ctx.scale]))
+        .flatten();
     let chain = if finish {
         effect_chain(layer, t, time_s, playhead_ms, ctx, matrix, before)
     } else {
@@ -1302,8 +1369,17 @@ fn draw_one(
             // so rotation and scale carry the texture with them. A text mask
             // arrives white and gets the layer's fill colour here, which is why
             // one cached mask serves every colour.
+            // A tiled layer repeats for as far as the frame goes, wherever
+            // the layer itself has been moved to.
+            let (w, h) = (ctx.canvas_w as f32, ctx.canvas_h as f32);
+            let everywhere = [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]];
+            let points: &[[f32; 2]] = if tile.is_some() {
+                &everywhere
+            } else {
+                &points
+            };
             draw_image(
-                frame, &points, bounds, canvas_mat, image, tint, opacity, cover,
+                frame, points, bounds, canvas_mat, image, tint, opacity, cover, tile,
             );
         }
         (None, Some(color)) => match gradient {
@@ -1379,6 +1455,7 @@ fn draw_image(
     tint: Option<[f32; 4]>,
     alpha: f32,
     cover: bool,
+    tile: Option<Tile>,
 ) {
     let [x0, y0, x1, y1] = bounds;
     let (w, h) = (x1 - x0, y1 - y0);
@@ -1402,8 +1479,12 @@ fn draw_image(
     };
     fill_polygon_with(frame, points, |sx, sy| {
         let local = inverse.apply([sx, sy]);
-        let u = 0.5 + ((local[0] - x0) / w - 0.5) * span[0];
-        let v = 0.5 + ((local[1] - y0) / h - 0.5) * span[1];
+        let mut at = [(local[0] - x0) / w, (local[1] - y0) / h];
+        if let Some(tile) = &tile {
+            at = tile.source(at, w / h);
+        }
+        let u = 0.5 + (at[0] - 0.5) * span[0];
+        let v = 0.5 + (at[1] - 0.5) * span[1];
         let mut px = image.sample(u, v);
         // A tinted sample is premultiplied, so scaling rgb and alpha by the
         // tint keeps the invariant the compositor relies on.
@@ -1733,6 +1814,8 @@ fn pixel_effects(
         .effects
         .iter()
         .filter(|effect| effect.locally_applied == local)
+        // The layer's own tile is geometry, done while drawing it: see `Tile`.
+        .filter(|effect| !is_own_tile(effect))
         // `AM_SKIP_FX=motionblur4,sharpen` drops effects by id substring. Only
         // for measuring where a render's time goes; it changes the picture, so
         // nothing in the app sets it.
@@ -3776,6 +3859,26 @@ mod tests {
     use am_core::scene::Scene;
     /// A layer's picture can be swapped for someone else's, and the next frame
     /// shows the new one — the cache in the media store is not allowed to win.
+    /// A mirrored tile carries on past the box by folding back, which is what
+    /// keeps a shaken layer filling the frame.
+    #[test]
+    fn a_mirrored_tile_folds_back_past_the_edge() {
+        let tile = Tile {
+            scale: 1.0,
+            phase: 0.0,
+            angle: 0.0,
+            mirror: true,
+            vertical: false,
+            // Large enough for the inset to vanish.
+            pixels: [1.0e9, 1.0e9],
+        };
+        for (at, shows) in [(0.3, 0.3), (-0.2, 0.2), (1.2, 0.8), (2.3, 0.3)] {
+            let [x, y] = tile.source([at, 0.5], 0.5625);
+            assert!((x - shows).abs() < 1.0e-5, "{at} shows {x}, not {shows}");
+            assert!((y - 0.5).abs() < 1.0e-5);
+        }
+    }
+
     #[test]
     fn a_layer_draws_the_picture_that_was_put_in_its_place() {
         const XML: &str = r##"<scene width="100" height="100" totalTime="1000" fps="30">

@@ -488,86 +488,89 @@ fn lerp(a: f32, b: f32, f: f32) -> f32 {
     a * (1.0 - f) + b * f
 }
 
-/// Minimal 2D simplex noise, deterministic for a given (x, y).
+/// Ken Perlin's permutation, the table Alight Motion's noise is seeded with.
+#[rustfmt::skip]
+const PERM: [u8; 256] = [
+    151, 160, 137, 91, 90, 15, 131, 13, 201, 95, 96, 53, 194, 233, 7, 225,
+    140, 36, 103, 30, 69, 142, 8, 99, 37, 240, 21, 10, 23, 190, 6, 148,
+    247, 120, 234, 75, 0, 26, 197, 62, 94, 252, 219, 203, 117, 35, 11, 32,
+    57, 177, 33, 88, 237, 149, 56, 87, 174, 20, 125, 136, 171, 168, 68, 175,
+    74, 165, 71, 134, 139, 48, 27, 166, 77, 146, 158, 231, 83, 111, 229, 122,
+    60, 211, 133, 230, 220, 105, 92, 41, 55, 46, 245, 40, 244, 102, 143, 54,
+    65, 25, 63, 161, 1, 216, 80, 73, 209, 76, 132, 187, 208, 89, 18, 169,
+    200, 196, 135, 130, 116, 188, 159, 86, 164, 100, 109, 198, 173, 186, 3, 64,
+    52, 217, 226, 250, 124, 123, 5, 202, 38, 147, 118, 126, 255, 82, 85, 212,
+    207, 206, 59, 227, 47, 16, 58, 17, 182, 189, 28, 42, 223, 183, 170, 213,
+    119, 248, 152, 2, 44, 154, 163, 70, 221, 153, 101, 155, 167, 43, 172, 9,
+    129, 22, 39, 253, 19, 98, 108, 110, 79, 113, 224, 232, 178, 185, 112, 104,
+    218, 246, 97, 228, 251, 34, 242, 193, 238, 210, 144, 12, 191, 179, 162, 241,
+    81, 51, 145, 235, 249, 14, 239, 107, 49, 192, 214, 31, 181, 199, 106, 157,
+    184, 84, 204, 176, 115, 121, 50, 45, 127, 4, 150, 254, 138, 236, 205, 93,
+    222, 114, 67, 29, 24, 72, 243, 141, 128, 195, 78, 66, 215, 61, 156, 180,
+];
+
+/// The twelve edge midpoints of a cube: the classic 3D gradient set. The 2D
+/// noise uses the first two components of the same list.
+const GRAD: [(f64, f64, f64); 12] = [
+    (1.0, 1.0, 0.0),
+    (-1.0, 1.0, 0.0),
+    (1.0, -1.0, 0.0),
+    (-1.0, -1.0, 0.0),
+    (1.0, 0.0, 1.0),
+    (-1.0, 0.0, 1.0),
+    (1.0, 0.0, -1.0),
+    (-1.0, 0.0, -1.0),
+    (0.0, 1.0, 1.0),
+    (0.0, -1.0, 1.0),
+    (0.0, 1.0, -1.0),
+    (0.0, -1.0, -1.0),
+];
+
+fn perm(i: i64) -> i64 {
+    i64::from(PERM[(i & 255) as usize])
+}
+
+fn gradient(hash: i64) -> (f64, f64, f64) {
+    GRAD[(perm(hash) % 12) as usize]
+}
+
+/// 2D simplex noise, matching `AM.simplexNoise(x, y)`.
 ///
-/// Alight Motion's JS effects call `AM.simplexNoise(x, y)`; presets only depend
-/// on it being smooth and repeatable, so this is a compatible reimplementation
-/// rather than a bit-exact clone.
+/// Presets drive shakes with it, so it has to be the app's own field and not
+/// merely a smooth one: Stefan Gustavson's public domain formulation over
+/// Perlin's permutation, which is what the app's `SimplexNoiseKt` computes.
 pub fn simplex_noise(x: f32, y: f64) -> f64 {
     const F2: f64 = 0.366_025_403_784_438_6;
     const G2: f64 = 0.211_324_865_405_187_1;
-    const GRAD: [(f64, f64); 8] = [
-        (1.0, 1.0),
-        (-1.0, 1.0),
-        (1.0, -1.0),
-        (-1.0, -1.0),
-        (1.0, 0.0),
-        (-1.0, 0.0),
-        (0.0, 1.0),
-        (0.0, -1.0),
-    ];
-    let (xf, yf) = (x as f64, y);
-    let s = (xf + yf) * F2;
-    let i = (xf + s).floor();
-    let j = (yf + s).floor();
+    let x = f64::from(x);
+    let s = (x + y) * F2;
+    let i = (x + s).floor();
+    let j = (y + s).floor();
     let t = (i + j) * G2;
-    let x0 = xf - (i - t);
-    let y0 = yf - (j - t);
-    let (i1, j1) = if x0 > y0 { (1.0, 0.0) } else { (0.0, 1.0) };
-    let x1 = x0 - i1 + G2;
-    let y1 = y0 - j1 + G2;
-    let x2 = x0 - 1.0 + 2.0 * G2;
-    let y2 = y0 - 1.0 + 2.0 * G2;
+    let x0 = x - (i - t);
+    let y0 = y - (j - t);
+    let (i1, j1) = if x0 > y0 { (1, 0) } else { (0, 1) };
+    let (ii, jj) = (i as i64, j as i64);
 
-    let hash = |a: f64, b: f64| -> usize {
-        let h = (a as i64).wrapping_mul(374_761_393)
-            ^ (b as i64).wrapping_mul(668_265_263)
-            ^ 0x5bd1_e995;
-        ((h ^ (h >> 13)) & 7) as usize
-    };
-    let corner = |xx: f64, yy: f64, gi: usize| -> f64 {
-        let mut t = 0.5 - xx * xx - yy * yy;
-        if t < 0.0 {
-            0.0
-        } else {
-            t *= t;
-            let (gx, gy) = GRAD[gi];
-            t * t * (gx * xx + gy * yy)
+    let corner = |dx: f64, dy: f64, oi: i64, oj: i64| -> f64 {
+        let u = 0.5 - dx * dx - dy * dy;
+        if u < 0.0 {
+            return 0.0;
         }
+        let (gx, gy, _) = gradient(ii + oi + perm(jj + oj));
+        u * u * u * u * (gx * dx + gy * dy)
     };
 
-    let n = corner(x0, y0, hash(i, j))
-        + corner(x1, y1, hash(i + i1, j + j1))
-        + corner(x2, y2, hash(i + 1.0, j + 1.0));
-    70.0 * n
+    70.0 * (corner(x0, y0, 0, 0)
+        + corner(x0 - f64::from(i1) + G2, y0 - f64::from(j1) + G2, i1.into(), j1.into())
+        + corner(x0 - 1.0 + 2.0 * G2, y0 - 1.0 + 2.0 * G2, 1, 1))
 }
 
-/// 3D simplex noise, the form `randomdisplace` calls.
-///
-/// The 2D version above folds the third argument away, which is fine for
-/// `shake2` (it passes a fixed seed as `y`) but not here: `randomdisplace`
-/// animates through its third argument, so a 2D approximation would make the
-/// effect stand still. Same reimplementation-not-clone rule as above — smooth
-/// and repeatable, not bit-exact.
+/// 3D simplex noise, the form `randomdisplace` calls: it animates through the
+/// third argument. Same formulation and table as [`simplex_noise`].
 pub fn simplex_noise3(x: f64, y: f64, z: f64) -> f64 {
     const F3: f64 = 1.0 / 3.0;
     const G3: f64 = 1.0 / 6.0;
-    // The twelve edge midpoints of a cube: the classic 3D gradient set.
-    const GRAD: [(f64, f64, f64); 12] = [
-        (1.0, 1.0, 0.0),
-        (-1.0, 1.0, 0.0),
-        (1.0, -1.0, 0.0),
-        (-1.0, -1.0, 0.0),
-        (1.0, 0.0, 1.0),
-        (-1.0, 0.0, 1.0),
-        (1.0, 0.0, -1.0),
-        (-1.0, 0.0, -1.0),
-        (0.0, 1.0, 1.0),
-        (0.0, -1.0, 1.0),
-        (0.0, 1.0, -1.0),
-        (0.0, -1.0, -1.0),
-    ];
-
     let s = (x + y + z) * F3;
     let i = (x + s).floor();
     let j = (y + s).floor();
@@ -577,56 +580,41 @@ pub fn simplex_noise3(x: f64, y: f64, z: f64) -> f64 {
     let y0 = y - (j - t);
     let z0 = z - (k - t);
 
-    // Which of the four tetrahedral corners this point is in.
-    let (i1, j1, k1, i2, j2, k2) = if x0 >= y0 {
+    // Which of the six tetrahedra of the cell this point is in.
+    let ((i1, j1, k1), (i2, j2, k2)) = if x0 >= y0 {
         if y0 >= z0 {
-            (1.0, 0.0, 0.0, 1.0, 1.0, 0.0)
+            ((1, 0, 0), (1, 1, 0))
         } else if x0 >= z0 {
-            (1.0, 0.0, 0.0, 1.0, 0.0, 1.0)
+            ((1, 0, 0), (1, 0, 1))
         } else {
-            (0.0, 0.0, 1.0, 1.0, 0.0, 1.0)
+            ((0, 0, 1), (1, 0, 1))
         }
     } else if y0 < z0 {
-        (0.0, 0.0, 1.0, 0.0, 1.0, 1.0)
+        ((0, 0, 1), (0, 1, 1))
     } else if x0 < z0 {
-        (0.0, 1.0, 0.0, 0.0, 1.0, 1.0)
+        ((0, 1, 0), (0, 1, 1))
     } else {
-        (0.0, 1.0, 0.0, 1.0, 1.0, 0.0)
+        ((0, 1, 0), (1, 1, 0))
     };
+    let (ii, jj, kk) = (i as i64, j as i64, k as i64);
 
-    let x1 = x0 - i1 + G3;
-    let y1 = y0 - j1 + G3;
-    let z1 = z0 - k1 + G3;
-    let x2 = x0 - i2 + 2.0 * G3;
-    let y2 = y0 - j2 + 2.0 * G3;
-    let z2 = z0 - k2 + 2.0 * G3;
-    let x3 = x0 - 1.0 + 3.0 * G3;
-    let y3 = y0 - 1.0 + 3.0 * G3;
-    let z3 = z0 - 1.0 + 3.0 * G3;
-
-    let hash = |a: f64, b: f64, c: f64| -> usize {
-        let h = (a as i64).wrapping_mul(374_761_393)
-            ^ (b as i64).wrapping_mul(668_265_263)
-            ^ (c as i64).wrapping_mul(1_274_126_177)
-            ^ 0x5bd1_e995;
-        ((h ^ (h >> 13)) & 0x7fff_ffff) as usize % 12
-    };
-    let corner = |xx: f64, yy: f64, zz: f64, gi: usize| -> f64 {
-        let mut u = 0.6 - xx * xx - yy * yy - zz * zz;
+    // `steps` is how many skews back from the cell origin the corner is.
+    let corner = |oi: i64, oj: i64, ok: i64, steps: f64| -> f64 {
+        let dx = x0 - oi as f64 + steps * G3;
+        let dy = y0 - oj as f64 + steps * G3;
+        let dz = z0 - ok as f64 + steps * G3;
+        let u = 0.6 - dx * dx - dy * dy - dz * dz;
         if u < 0.0 {
-            0.0
-        } else {
-            u *= u;
-            let (gx, gy, gz) = GRAD[gi];
-            u * u * (gx * xx + gy * yy + gz * zz)
+            return 0.0;
         }
+        let (gx, gy, gz) = gradient(ii + oi + perm(jj + oj + perm(kk + ok)));
+        u * u * u * u * (gx * dx + gy * dy + gz * dz)
     };
 
-    let n = corner(x0, y0, z0, hash(i, j, k))
-        + corner(x1, y1, z1, hash(i + i1, j + j1, k + k1))
-        + corner(x2, y2, z2, hash(i + i2, j + j2, k + k2))
-        + corner(x3, y3, z3, hash(i + 1.0, j + 1.0, k + 1.0));
-    32.0 * n
+    32.0 * (corner(0, 0, 0, 0.0)
+        + corner(i1, j1, k1, 1.0)
+        + corner(i2, j2, k2, 2.0)
+        + corner(1, 1, 1, 3.0))
 }
 
 #[cfg(test)]

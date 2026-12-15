@@ -336,6 +336,16 @@ fn shake2(effect: &Effect, xf: &mut TransformSample, env: &Env, t: f32) {
     xf.location[1] += ry as f32;
 }
 
+/// Where `randomdisplace` reads its vertical noise, along the third axis.
+///
+/// The script in the APK (5.0.273) says `7468.329` here, but a recording from
+/// the app does not move that way: measured against it, the vertical offset
+/// fits this value to the accuracy of the measurement and fits the script's
+/// not at all. The horizontal one matches the script exactly. Measured with the
+/// layer at the centre of a 1080x1920 frame and `seed` 0; why the two differ is
+/// not known. The field repeats every 768 along this axis.
+const DISPLACE_Y_PHASE: f64 = 91.337;
+
 /// `randomdisplace` — noise offsets the layer's position, sampled at its own
 /// location.
 ///
@@ -359,7 +369,7 @@ fn random_displace(effect: &Effect, xf: &mut TransformSample, t: f32) {
     let dy = simplex_noise3(
         x * scatter / 50.0,
         y * scatter / 500.0 + seed * 8723.5647,
-        evolution + 7468.329 + seed * 19337.940385,
+        evolution + DISPLACE_Y_PHASE + seed * 19337.940385,
     );
 
     xf.location[0] += (dx * mag) as f32;

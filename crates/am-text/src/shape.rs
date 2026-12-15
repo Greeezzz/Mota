@@ -219,6 +219,11 @@ pub fn layout_styled(
     // A literal newline is a forced break and takes priority over wrapping, so
     // each paragraph is wrapped on its own.
     for paragraph in text.split('\n') {
+        // An empty line is spacing the author typed: it keeps its height.
+        if paragraph.trim().is_empty() {
+            pieces.push(String::new());
+            continue;
+        }
         let chars: Vec<char> = paragraph.chars().collect();
         let mut start = 0usize;
         while start < chars.len() {
@@ -268,13 +273,21 @@ pub fn layout_styled(
         }
     }
 
-    if pieces.is_empty() {
+    if pieces.iter().all(String::is_empty) {
         return None;
     }
 
     let mut lines: Vec<(String, Shaped)> = Vec::with_capacity(pieces.len());
     for piece in pieces {
-        let shaped = shape_tracked(bytes, &piece, size_px, tracking)?;
+        let shaped = if piece.is_empty() {
+            // A space has the face's ascent and descent and nothing to draw.
+            let mut blank = shape_tracked(bytes, " ", size_px, tracking)?;
+            blank.glyphs.clear();
+            blank.width = 0.0;
+            blank
+        } else {
+            shape_tracked(bytes, &piece, size_px, tracking)?
+        };
         lines.push((piece, shaped));
     }
 
@@ -828,6 +841,14 @@ mod tests {
         ["C:/Windows/Fonts/arial.ttf", "C:/Windows/Fonts/segoeui.ttf"]
             .iter()
             .find_map(|path| std::fs::read(path).ok())
+    }
+
+    #[test]
+    fn a_blank_line_keeps_its_place() {
+        let Some(bytes) = font() else { return };
+        let block = layout(&bytes, "A\n\nB", 48.0, None, am_core::scene::TextAlign::Left).unwrap();
+        assert_eq!(block.line_texts(), ["A", "", "B"]);
+        assert!(layout(&bytes, "\n\n", 48.0, None, am_core::scene::TextAlign::Left).is_none());
     }
 
     #[test]
