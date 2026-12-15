@@ -67,6 +67,22 @@ pub fn render(player: &mut Player, window: &mut Window, cx: &mut Context<Player>
         .track_focus(&player.root_focus)
         .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
             let held = ev.keystroke.modifiers;
+            // While the export box is up the keys are its own: Esc stops it, and
+            // Esc or Enter closes it once it has finished.
+            if ev.keystroke.key == "escape" || ev.keystroke.key == "enter" {
+                if let Some(progress) = this.export.clone() {
+                    if progress.outcome().is_none() {
+                        if ev.keystroke.key == "escape" {
+                            progress.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                            this.notice = Some("stopping the export...".into());
+                        }
+                    } else {
+                        this.export = None;
+                    }
+                    cx.notify();
+                    return;
+                }
+            }
             // Mid-drag, the only key that means anything is the way out.
             if this.gesture.is_some() {
                 if ev.keystroke.key == "escape" {
@@ -804,8 +820,10 @@ fn notice_line(player: &Player) -> gpui::Div {
         .child(player.notice.clone().unwrap_or_default())
 }
 
-/// How far the export has got: a bar, the frame count and the time left, with
-/// a way to stop it. Floats over the corner so the editor stays usable.
+/// The export, front and centre: a dim backdrop, one box with the percentage,
+/// a bar, the frame count and the time left, and a way out. The editor behind
+/// it is not usable meanwhile, which is the point: nothing in it can change
+/// what is being drawn.
 fn export_card(player: &Player, cx: &mut Context<Player>) -> gpui::Stateful<gpui::Div> {
     use std::sync::atomic::Ordering;
     let Some(progress) = player.export.clone() else {
@@ -819,15 +837,25 @@ fn export_card(player: &Player, cx: &mut Context<Player>) -> gpui::Stateful<gpui
     } else {
         (done as f32 / total as f32).clamp(0.0, 1.0)
     };
-    let (title, detail, fill) = match &outcome {
-        Some(crate::export::Outcome::Saved(name)) => {
-            ("Video saved".to_string(), name.clone(), t::pick())
-        }
-        Some(crate::export::Outcome::Failed(why)) => {
-            ("Export failed".to_string(), why.clone(), t::danger())
-        }
+    let percent = (fraction * 100.0).round() as u32;
+    let saved = matches!(outcome, Some(crate::export::Outcome::Saved(_)));
+    let failed = matches!(outcome, Some(crate::export::Outcome::Failed(_)));
+    let (title, big, detail, fill) = match &outcome {
+        Some(crate::export::Outcome::Saved(name)) => (
+            "Video saved".to_string(),
+            "100%".to_string(),
+            name.clone(),
+            t::pick(),
+        ),
+        Some(crate::export::Outcome::Failed(why)) => (
+            "Export failed".to_string(),
+            "!".to_string(),
+            why.clone(),
+            t::danger(),
+        ),
         _ if total == 0 => (
             "Exporting".to_string(),
+            "0%".to_string(),
             "choose where to save, then it starts".to_string(),
             t::accent_fill(),
         ),
@@ -837,27 +865,41 @@ fn export_card(player: &Player, cx: &mut Context<Player>) -> gpui::Stateful<gpui
                 .map(|s| format!("  ·  about {} left", crate::export::short_clock(s)))
                 .unwrap_or_default();
             (
-                format!("Exporting  {}%", (fraction * 100.0).round() as u32),
+                "Exporting".to_string(),
+                format!("{percent}%"),
                 format!("frame {done} of {total}{left}"),
                 t::accent_fill(),
             )
         }
     };
     let finished = outcome.is_some();
-    let stop = {
+
+    // One button: it stops a running export and closes a finished one. It acts
+    // on the press, like the rest of the card.
+    let button = {
         let progress = progress.clone();
         div()
             .id("export-stop")
-            .size(px(24.0))
+            .h(px(36.0))
+            .px_5()
             .flex()
             .items_center()
             .justify_center()
-            .rounded_sm()
-            .hover(|st| st.bg(t::border()))
-            .child(icons::glyph("close", t::muted()))
-            .tooltip(icons::tip(if finished { "Close" } else { "Stop exporting" }))
-            // On the press, not on the click: while the preview plays the
-            // window redraws every frame and a click would never complete.
+            .rounded_md()
+            .text_sm()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .when(finished, |d| {
+                d.bg(t::accent_fill())
+                    .text_color(t::on_accent())
+                    .hover(|st| st.bg(t::accent()))
+            })
+            .when(!finished, |d| {
+                d.border_1()
+                    .border_color(t::border())
+                    .text_color(t::text())
+                    .hover(|st| st.bg(t::border()))
+            })
+            .child(if finished { "Done" } else { "Cancel export" })
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -873,91 +915,109 @@ fn export_card(player: &Player, cx: &mut Context<Player>) -> gpui::Stateful<gpui
             )
     };
 
+    let parts = progress.parts.lock().map(|p| *p).unwrap_or_default();
+    let spent = crate::prof::describe(&parts);
+    let encoder = progress.encoder();
+
     div()
         .id("export-card")
         .absolute()
-        .top(px(56.0))
-        .right(px(16.0))
-        .w(px(320.0))
-        .p_3()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .rounded_md()
-        .bg(t::elevated())
-        .border_1()
-        .border_color(t::border())
-        .shadow_lg()
+        .top(px(0.0))
+        .left(px(0.0))
+        .w_full()
+        .h_full()
         .occlude()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(gpui::Hsla::from(gpui::rgba(0x000000B8)))
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
         .child(
             div()
+                .id("export-box")
+                .w(px(440.0))
+                .p_6()
                 .flex()
+                .flex_col()
                 .items_center()
-                .justify_between()
+                .gap_4()
+                .rounded_lg()
+                .bg(t::elevated())
+                .border_1()
+                .border_color(t::border())
+                .shadow_lg()
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(icons::glyph(
-                            if matches!(outcome, Some(crate::export::Outcome::Saved(_))) {
-                                "check"
-                            } else {
-                                "export"
-                            },
-                            fill,
-                        ))
+                        .child(icons::glyph(if saved { "check" } else { "export" }, fill))
                         .child(
                             div()
                                 .text_sm()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(t::text())
+                                .text_color(t::muted())
                                 .child(title),
                         ),
                 )
-                .child(stop),
-        )
-        .child(
-            div()
-                .h(px(6.0))
-                .w_full()
-                .rounded_full()
-                .bg(t::hairline())
-                .overflow_hidden()
                 .child(
                     div()
-                        .h_full()
-                        .w(gpui::relative(if finished && !matches!(outcome, Some(crate::export::Outcome::Failed(_))) { 1.0 } else { fraction }))
+                        .text_size(px(48.0))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(if failed { t::danger() } else { t::text() })
+                        .child(big),
+                )
+                .child(
+                    div()
+                        .h(px(8.0))
+                        .w_full()
                         .rounded_full()
-                        .bg(fill),
-                ),
+                        .bg(t::hairline())
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(if saved { 1.0 } else { fraction }))
+                                .rounded_full()
+                                .bg(fill),
+                        ),
+                )
+                .child(
+                    div()
+                        .max_w_full()
+                        .text_sm()
+                        .font_family(t::MONO)
+                        .text_color(t::muted())
+                        .truncate()
+                        .child(detail),
+                )
+                .children((!spent.is_empty() && !finished).then(|| {
+                    div()
+                        .max_w_full()
+                        .text_center()
+                        .text_xs()
+                        .font_family(t::MONO)
+                        .text_color(t::faint())
+                        .child(format!("time goes to: {spent}"))
+                }))
+                .children((!encoder.is_empty() && !failed).then(|| {
+                    div()
+                        .text_xs()
+                        .font_family(t::MONO)
+                        .text_color(t::faint())
+                        .child(format!("encoding on {encoder}"))
+                }))
+                .child(button)
+                .children((!finished).then(|| {
+                    div()
+                        .text_xs()
+                        .text_color(t::faint())
+                        .child("Esc also stops it")
+                })),
         )
-        .child(
-            div()
-                .text_xs()
-                .font_family(t::MONO)
-                .text_color(t::muted())
-                .truncate()
-                .child(detail),
-        )
-        .children({
-            let parts = progress.parts.lock().map(|p| *p).unwrap_or_default();
-            let text = crate::prof::describe(&parts);
-            (!text.is_empty()).then(|| {
-                div()
-                    .text_xs()
-                    .font_family(t::MONO)
-                    .text_color(t::faint())
-                    .child(format!("time goes to: {text}"))
-            })
-        })
-        .children((!progress.encoder().is_empty()).then(|| {
-            div()
-                .text_xs()
-                .font_family(t::MONO)
-                .text_color(t::faint())
-                .child(format!("encoding on {}", progress.encoder()))
-        }))
 }
 
 /// The import-from-link sheet: a backdrop, one field, one instruction.

@@ -967,8 +967,11 @@ impl Player {
         let progress = export::Progress::new();
         self.export = Some(progress.clone());
         self.export_seen = 0;
-        // The card in the corner says what is going on.
+        // The box in the middle says what is going on; nothing behind it needs
+        // the processor for a preview nobody can see.
         self.notice = None;
+        self.playing = false;
+        self.last_tick = None;
         std::thread::spawn(move || {
             // A save dialog on the UI thread freezes the window while Explorer
             // is open, so it runs here with the rest of the work.
