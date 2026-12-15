@@ -563,6 +563,48 @@ pub fn offset_layers(xml: &str, moves: &[(u32, [f32; 2])]) -> Result<String, Imp
     write(&events)
 }
 
+/// Moves layers by so much along Z, every keyframe with them. A larger Z is
+/// further from the camera.
+pub fn push_layers(xml: &str, ids: &[u32], by: f32) -> Result<String, ImportError> {
+    let mut events = read(xml)?;
+    for &id in ids {
+        let Some(at) = find_layer(&events, id) else {
+            continue;
+        };
+        let transform = child_or_add(&mut events, at, "transform");
+        if !children(&events, transform, "z").is_empty() {
+            change_channel(&mut events, at, "z", "0", |[z, y, w]| [z + by, y, w])?;
+        } else {
+            // A flat file may write only x,y, and Z has nowhere to go until
+            // the third number is there.
+            widen_location(&mut events, transform)?;
+            change_channel(&mut events, at, "location", "0,0,0", |[x, y, z]| {
+                [x, y, z + by]
+            })?;
+        }
+    }
+    write(&events)
+}
+
+/// Gives every two-number position under `transform` its third, zero.
+fn widen_location(events: &mut Events, transform: usize) -> Result<(), ImportError> {
+    let Some(&(at, _)) = children(events, transform, "location").first() else {
+        return Ok(());
+    };
+    for i in at..end_of(events, at) {
+        let Some(e) = element(&events[i]) else {
+            continue;
+        };
+        let key = if tag(e) == "kf" { "v" } else { "value" };
+        if let Some(value) = get(e, key) {
+            if value.split(',').count() == 2 {
+                set_attributes(events, i, &[], &[(key, format!("{value},0"))])?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Makes layers larger or smaller about their own anchors.
 pub fn scale_layers(xml: &str, ids: &[u32], factor: f32) -> Result<String, ImportError> {
     let mut events = read(xml)?;
@@ -1183,5 +1225,17 @@ mod media_tests {
         let (xml, uri) = set_song(&xml, &other).unwrap();
         let audio = parse_scene(&xml).unwrap().audio;
         assert_eq!((audio.len(), audio[0].src.clone()), (1, uri));
+    }
+
+    #[test]
+    fn pushing_a_layer_back_keeps_every_key_and_adds_the_third_number() {
+        let xml = r#"<scene width="100" height="100" totalTime="1000"><shape id="1" startTime="0" endTime="1000" s=".rect"><transform><location><kf t="0" v="10,20"/><kf t="1" v="30,40,5"/></location></transform></shape><shape id="2" startTime="0" endTime="1000" s=".rect"></shape></scene>"#;
+        let next = push_layers(xml, &[1, 2], 100.0).unwrap();
+        let scene = crate::parse_scene(&next).unwrap();
+        let one = &scene.layers[0].transform;
+        assert_eq!(one.z.sample(0.0), 100.0);
+        assert_eq!(one.z.sample(1.0), 105.0);
+        assert_eq!(one.location.sample(1.0), [30.0, 40.0]);
+        assert_eq!(scene.layers[1].transform.z.sample(0.0), 100.0);
     }
 }

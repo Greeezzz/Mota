@@ -381,6 +381,32 @@ fn motion_field(layer: &Layer, t: f32, ctx: &Ctx, now: Mat, before: Mat) -> ([f3
 /// layer with only its own transform puts every child of a moved or rotated
 /// group in the wrong place, which is why this recurses instead.
 #[allow(clippy::too_many_arguments)]
+/// The order siblings are painted in: the file's, back to front, except that
+/// depth wins, as it does in Alight Motion (`sortByZ` in its renderer): a layer
+/// further from the camera goes under a nearer one.
+///
+/// Two things do not move on their own. A clipping mask travels with the layer
+/// it clips to, and an erasing layer that is top of the list stays on top.
+fn paint_order(layers: &[Layer], ctx: &Ctx, playhead_ms: f64) -> Vec<usize> {
+    let mut depths: Vec<f32> = Vec::with_capacity(layers.len());
+    for layer in layers {
+        let own = match depths.last() {
+            Some(&below) if layer.clipping_mask => below,
+            _ => {
+                parent_pose(layers, layer, ctx, playhead_ms).1
+                    + layer_pose(layer, ctx, playhead_ms).z
+            }
+        };
+        depths.push(own);
+    }
+    let pinned = layers.last().is_some_and(|l| l.blend == am_core::Blend::Erase);
+    let mut order: Vec<usize> = (0..layers.len()).collect();
+    let movable = order.len() - usize::from(pinned);
+    // Stable, so layers at the same depth keep the order they were listed in.
+    order[..movable].sort_by(|&a, &b| depths[b].total_cmp(&depths[a]));
+    order
+}
+
 fn draw_layers(
     canvas: &mut Frame,
     layers: &[Layer],
@@ -395,7 +421,8 @@ fn draw_layers(
     parent_opacity: f32,
     parts: Option<Parts>,
 ) {
-    for (index, layer) in layers.iter().enumerate() {
+    for index in paint_order(layers, ctx, playhead_ms) {
+        let layer = &layers[index];
         // `t` is a fraction of the layer's window, which is what keyframes are
         // written in; the effect scripts that count in seconds get seconds.
         let local = layer.local_time(playhead_ms);
@@ -3998,6 +4025,18 @@ mod tests {
     /// shows the new one — the cache in the media store is not allowed to win.
     /// A mirrored tile carries on past the box by folding back, which is what
     /// keeps a shaken layer filling the frame.
+    #[test]
+    fn depth_wins_over_the_listed_order_and_ties_keep_it() {
+        const XML: &str = r#"<scene width="100" height="100" totalTime="1000">
+          <shape id="1" startTime="0" endTime="1000" s=".rect"><transform><location value="50,50,0"/></transform></shape>
+          <shape id="2" startTime="0" endTime="1000" s=".rect"><transform><location value="50,50,0"/></transform></shape>
+          <shape id="3" startTime="0" endTime="1000" s=".rect"><transform><location value="50,50,200"/></transform></shape>
+        </scene>"#;
+        let scene = parse_scene(XML).expect("parses");
+        let ctx = flat_ctx();
+        assert_eq!(paint_order(&scene.layers, &ctx, 0.0), vec![2, 0, 1]);
+    }
+
     #[test]
     fn a_mirrored_tile_folds_back_past_the_edge() {
         let tile = Tile {

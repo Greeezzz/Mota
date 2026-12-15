@@ -508,11 +508,12 @@ fn badge(layer: &Layer) -> gpui::Div {
 
 // ---------------------------------------------------------------- left rail
 
-/// Every layer, depth first, with the depth it draws at — one pass, so the
-/// panel and the renderer agree on what the order means.
+/// Every layer as the lists show it: front-most first, the way Alight Motion
+/// stacks them. The file holds them back to front, so siblings are walked in
+/// reverse; a group still comes before the layers inside it.
 pub fn flatten(layers: &[Layer]) -> Vec<(usize, &Layer)> {
     fn walk<'a>(layers: &'a [Layer], depth: usize, out: &mut Vec<(usize, &'a Layer)>) {
-        for layer in layers {
+        for layer in layers.iter().rev() {
             out.push((depth, layer));
             walk(&layer.children, depth + 1, out);
         }
@@ -1081,6 +1082,7 @@ fn inspector(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
             ("X", format!("{:.1}", xf.location[0])),
             ("Y", format!("{:.1}", xf.location[1])),
         ))
+        .child(depth_row(xf.z, cx))
         .child(pair_row(
             "Scale",
             ("X", format!("{:.1}%", xf.scale[0] * 100.0)),
@@ -1222,6 +1224,38 @@ fn pair_row(label: &str, a: (&str, String), b: (&str, String)) -> gpui::Div {
         .child(value_box(a.0, a.1))
         .child(value_box(b.0, b.1))
 }
+
+/// Position Z, with the two buttons that change it: up is further away.
+fn depth_row(z: f32, cx: &mut Context<Player>) -> gpui::Div {
+    let button = |id: &'static str, mark: &'static str| {
+        div()
+            .id(id)
+            .w(px(24.0))
+            .h(px(24.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_sm()
+            .bg(t::field_colour())
+            .text_color(t::text())
+            .hover(|st| st.bg(t::elevated()))
+            .child(mark)
+    };
+    labelled("Depth")
+        .child(value_box("Z", format!("{z:.1}")))
+        .child(button("depth-less", "\u{2212}").on_click(cx.listener(|this, _, _, cx| {
+            this.push_selected(-DEPTH_STEP);
+            cx.notify();
+        })))
+        .child(button("depth-more", "+").on_click(cx.listener(|this, _, _, cx| {
+            this.push_selected(DEPTH_STEP);
+            cx.notify();
+        })))
+}
+
+/// How far one press of a depth button moves a layer, in project pixels.
+const DEPTH_STEP: f32 = 100.0;
 
 fn effect_row(effect: &am_core::scene::Effect, t_layer: f32) -> gpui::Div {
     let name = crate::support::short_name(&effect.id);

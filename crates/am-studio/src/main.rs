@@ -1635,7 +1635,7 @@ impl Player {
                 };
                 // Something has to be selected on open, or the inspector greets
                 // the user with an empty column.
-                self.selected = loaded.scene.all_layers().first().map(|layer| layer.id);
+                self.selected = ui::flatten(&loaded.scene.layers).first().map(|(_, l)| l.id);
                 // Empty slots are the first thing to deal with.
                 self.media_tab = slots::media_slots(&loaded.scene, &loaded.media)
                     .iter()

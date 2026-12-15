@@ -445,6 +445,26 @@ impl Player {
         }
     }
 
+    /// Moves the selection nearer to or further from the camera.
+    pub(crate) fn push_selected(&mut self, by: f32) {
+        if self.drag.is_some() {
+            return;
+        }
+        let ids = self.selection();
+        let Some(loaded) = &self.loaded else { return };
+        let ids = movers(&loaded.scene, &ids);
+        if ids.is_empty() {
+            return;
+        }
+        if self
+            .restructure(|xml| edit::push_layers(xml, &ids, by).map(|x| (x, ())))
+            .is_some()
+        {
+            self.notice = Some(format!("moved {} in depth", count(ids.len())));
+            self.commit(true);
+        }
+    }
+
     pub(crate) fn begin_drag(&mut self, at: Point<Pixels>) {
         let ids = self.selection();
         self.commit(false);
