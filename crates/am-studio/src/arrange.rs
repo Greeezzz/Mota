@@ -51,7 +51,35 @@ pub(crate) struct Drag {
     scene: Scene,
     ids: Vec<u32>,
     moved: bool,
+    mode: Mode,
 }
+
+/// What a drag on the preview does to the selection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mode {
+    /// Slides it.
+    Move,
+    /// A corner of its box: bigger or smaller about the box's middle. `pivot` is
+    /// that middle and `start` the pointer's first distance from it, in project
+    /// pixels.
+    Scale { pivot: [f32; 2], start: f32 },
+    /// The handle above the box: turns it about the middle.
+    Turn { pivot: [f32; 2], start: f32 },
+}
+
+/// The selection's box as it is on screen, with its handles.
+pub(crate) struct Handles {
+    /// The corners, top left first, in window pixels.
+    pub corners: [[f32; 2]; 4],
+    /// The turn handle, and where its stem leaves the box.
+    pub turn: [f32; 2],
+    pub stem: [f32; 2],
+}
+
+/// How near, in window pixels, the pointer has to be to take a handle.
+const GRAB: f32 = 11.0;
+/// How far the turn handle stands off the box.
+const STEM: f32 = 30.0;
 
 /// Every layer the list shows, with the groups it sits in and what it is
 /// parented to.
@@ -584,6 +612,7 @@ impl Player {
 
     pub(crate) fn begin_drag(&mut self, at: Point<Pixels>) {
         let ids = self.selection();
+        let mode = self.mode_at(at);
         self.commit(false);
         let Some(loaded) = &self.loaded else { return };
         let ids = movers(&loaded.scene, &ids);
@@ -601,7 +630,80 @@ impl Player {
             scene,
             ids,
             moved: false,
+            mode,
         });
+    }
+
+    /// Where the preview's picture sits in the window: the window position of
+    /// project (0, 0), and window pixels per project pixel.
+    pub(crate) fn preview_map(&self) -> Option<([f32; 2], f32)> {
+        let scene = &self.loaded.as_ref()?.scene;
+        let area = (*self.stage.borrow())?;
+        let (w, h) = (f32::from(area.size.width), f32::from(area.size.height));
+        let s = (w / scene.width.max(1.0)).min(h / scene.height.max(1.0));
+        (s > 0.0 && s.is_finite()).then(|| {
+            (
+                [
+                    f32::from(area.origin.x) + (w - scene.width * s) / 2.0,
+                    f32::from(area.origin.y) + (h - scene.height * s) / 2.0,
+                ],
+                s,
+            )
+        })
+    }
+
+    /// The box and handles of the one layer that is selected, in the window.
+    pub(crate) fn handles(&self) -> Option<Handles> {
+        let loaded = self.loaded.as_ref()?;
+        let ids = movers(&loaded.scene, &self.selection());
+        let [id] = ids[..] else { return None };
+        let quad = crate::raster::selection_quad(&loaded.scene, id, self.playhead_ms)?;
+        let (origin, s) = self.preview_map()?;
+        let corners = quad.map(|p| [origin[0] + p[0] * s, origin[1] + p[1] * s]);
+        let top = [
+            (corners[0][0] + corners[1][0]) / 2.0,
+            (corners[0][1] + corners[1][1]) / 2.0,
+        ];
+        let middle = [
+            (corners[0][0] + corners[2][0]) / 2.0,
+            (corners[0][1] + corners[2][1]) / 2.0,
+        ];
+        let out = [top[0] - middle[0], top[1] - middle[1]];
+        let length = (out[0] * out[0] + out[1] * out[1]).sqrt().max(0.001);
+        let turn = [top[0] + out[0] / length * STEM, top[1] + out[1] / length * STEM];
+        Some(Handles {
+            corners,
+            turn,
+            stem: top,
+        })
+    }
+
+    /// What a press at `at` takes hold of: a handle of the selection's box, or
+    /// else the selection itself.
+    fn mode_at(&self, at: Point<Pixels>) -> Mode {
+        let (Some(handles), Some((origin, s))) = (self.handles(), self.preview_map()) else {
+            return Mode::Move;
+        };
+        let at = [f32::from(at.x), f32::from(at.y)];
+        let near = |p: [f32; 2]| ((p[0] - at[0]).powi(2) + (p[1] - at[1]).powi(2)).sqrt() <= GRAB;
+        let to_project = |p: [f32; 2]| [(p[0] - origin[0]) / s, (p[1] - origin[1]) / s];
+        let c = handles.corners;
+        let middle = to_project([(c[0][0] + c[2][0]) / 2.0, (c[0][1] + c[2][1]) / 2.0]);
+        let here = to_project(at);
+        let (dx, dy) = (here[0] - middle[0], here[1] - middle[1]);
+        if near(handles.turn) {
+            return Mode::Turn {
+                pivot: middle,
+                start: dy.atan2(dx),
+            };
+        }
+        if c.iter().any(|&corner| near(corner)) {
+            return Mode::Scale {
+                pivot: middle,
+                start: (dx * dx + dy * dy).sqrt().max(1.0),
+            };
+        }
+        Mode::Move
     }
 
     /// Project pixels for one pixel of the window over the preview.
@@ -616,6 +718,7 @@ impl Player {
         let Some(ratio) = self.preview_ratio() else {
             return;
         };
+        let map = self.preview_map();
         let Some(drag) = self.drag.as_mut() else {
             return;
         };
@@ -626,16 +729,43 @@ impl Player {
         }
         drag.moved = true;
         self.playing = false;
-        let delta = [by[0] * ratio, by[1] * ratio];
-        let moves: Vec<(u32, [f32; 2])> = drag
-            .ids
-            .iter()
-            .filter_map(|&id| {
-                crate::raster::local_delta(&drag.scene, id, self.playhead_ms, delta)
-                    .map(|by| (id, by))
-            })
-            .collect();
-        let next = edit::offset_layers(&drag.xml, &moves);
+        let next = match drag.mode {
+            Mode::Move => {
+                let delta = [by[0] * ratio, by[1] * ratio];
+                let moves: Vec<(u32, [f32; 2])> = drag
+                    .ids
+                    .iter()
+                    .filter_map(|&id| {
+                        crate::raster::local_delta(&drag.scene, id, self.playhead_ms, delta)
+                            .map(|by| (id, by))
+                    })
+                    .collect();
+                edit::offset_layers(&drag.xml, &moves)
+            }
+            Mode::Scale { pivot, start } | Mode::Turn { pivot, start } => {
+                let Some((origin, s)) = map else { return };
+                let here = [
+                    (f32::from(to.x) - origin[0]) / s - pivot[0],
+                    (f32::from(to.y) - origin[1]) / s - pivot[1],
+                ];
+                if matches!(drag.mode, Mode::Scale { .. }) {
+                    let distance = (here[0] * here[0] + here[1] * here[1]).sqrt();
+                    let factor = (distance / start).clamp(0.02, 50.0);
+                    edit::scale_layers(&drag.xml, &drag.ids, factor)
+                } else {
+                    let mut degrees = (here[1].atan2(here[0]) - start).to_degrees();
+                    // The short way round, so crossing the back of the circle
+                    // does not spin the layer a full turn.
+                    while degrees > 180.0 {
+                        degrees -= 360.0;
+                    }
+                    while degrees < -180.0 {
+                        degrees += 360.0;
+                    }
+                    edit::turn_layers(&drag.xml, &drag.ids, degrees)
+                }
+            }
+        };
         match next.and_then(|xml| self.adopt(xml)) {
             Ok(()) => {
                 if let Some(loaded) = &self.loaded {
@@ -650,7 +780,11 @@ impl Player {
     pub(crate) fn end_drag(&mut self) {
         if let Some(drag) = self.drag.take() {
             if drag.moved {
-                self.notice = Some(format!("moved {}", count(drag.ids.len())));
+                self.notice = Some(match drag.mode {
+                    Mode::Move => format!("moved {}", count(drag.ids.len())),
+                    Mode::Scale { .. } => format!("scaled {}", count(drag.ids.len())),
+                    Mode::Turn { .. } => format!("turned {}", count(drag.ids.len())),
+                });
                 self.commit(false);
             }
         }

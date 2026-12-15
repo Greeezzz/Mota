@@ -351,7 +351,7 @@ fn move_tool(
         ("X", format!("{:.1}", xf.anchor[0])),
         ("Y", format!("{:.1}", xf.anchor[1])),
     ))
-    .child(hint("Or drag the preview to move, scroll to scale."))
+    .child(hint("Or use the box on the preview: drag inside to move, the corners to scale, the dot to turn."))
 }
 
 fn blend_tool(

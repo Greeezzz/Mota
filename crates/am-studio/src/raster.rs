@@ -239,6 +239,61 @@ pub(crate) fn local_delta(scene: &Scene, id: u32, ms: f64, delta: [f32; 2]) -> O
     Some([to[0] - from[0], to[1] - from[1]])
 }
 
+/// The four corners of a layer's box on the canvas at `ms`, in project pixels
+/// and in the order top left, top right, bottom right, bottom left of the
+/// layer's own frame, so a turned layer gives a turned box. `None` for a layer
+/// that is not on screen then or has no box (a group, a null).
+pub(crate) fn selection_quad(scene: &Scene, id: u32, ms: f64) -> Option<[[f32; 2]; 4]> {
+    let ctx = Ctx {
+        canvas_w: scene.width.round().max(1.0) as u32,
+        canvas_h: scene.height.round().max(1.0) as u32,
+        scale: 1.0,
+        bg: [0.0; 4],
+        scene_center: [scene.width / 2.0, scene.height / 2.0],
+        fps: scene.fps as f64,
+    };
+    // The layer's whole matrix, built the way `draw_layers` builds it.
+    fn find<'a>(
+        layers: &'a [Layer],
+        id: u32,
+        ctx: &Ctx,
+        ms: f64,
+        above: Mat,
+    ) -> Option<(Mat, &'a Layer)> {
+        for layer in layers {
+            let (chain, depth) = parent_pose(layers, layer, ctx, ms);
+            let own = layer_pose(layer, ctx, ms);
+            let Some(lens) = perspective(ctx.scene_center, depth + own.z) else {
+                continue;
+            };
+            let matrix = lens.mul(above.mul(chain).mul(Mat::from_transform(&own)));
+            if layer.id == id {
+                return Some((matrix, layer));
+            }
+            if let Some(found) = find(&layer.children, id, ctx, ms, matrix) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    let (matrix, layer) = find(&scene.layers, id, &ctx, ms, Mat::IDENTITY)?;
+    let t = layer.local_time(ms)?;
+    if layer.hidden {
+        return None;
+    }
+    let poly = match &layer.kind {
+        LayerKind::Text(text) => text_picture(text, t, text_style(layer, t, ms))
+            .map(|image| text_polygon(&image, &ctx))
+            .or_else(|| layer_polygon(layer, &ctx)),
+        _ => layer_polygon(layer, &ctx),
+    }?;
+    let [x0, y0, x1, y1] = bbox(&poly);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some([[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|p| matrix.apply(p)))
+}
+
 fn is_motion_blur(id: &str) -> bool {
     matches!(classify(id), EffectKind::MotionBlur)
 }
@@ -4072,6 +4127,37 @@ fn fill_color(layer: &Layer, t: f32) -> Option<Color> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_layers_box_follows_its_place_size_and_turn() {
+        let scene = am_import::parse_scene(
+            r##"<scene width="200" height="100" totalTime="1000" fps="30">
+  <shape id="1" startTime="0" endTime="1000" fillType="color">
+    <transform><location value="100,50"/><scale value="2,2"/><anchor value="0,0"/></transform>
+    <fillColor value="#FFFFFFFF"/>
+    <path d="M -10 -5L 10 -5L 10 5L -10 5Z"/>
+  </shape>
+  <shape id="2" startTime="0" endTime="1000" fillType="color">
+    <transform><location value="50,50"/><rotation value="90"/><anchor value="0,0"/></transform>
+    <fillColor value="#FFFFFFFF"/>
+    <path d="M -10 -5L 10 -5L 10 5L -10 5Z"/>
+  </shape>
+</scene>"##,
+        )
+        .expect("parses");
+        // Half-extents 10x5, doubled: 40 wide and 20 tall around (100, 50).
+        let [tl, _, br, _] = selection_quad(&scene, 1, 500.0).expect("a box");
+        assert!((tl[0] - 80.0).abs() < 0.01 && (tl[1] - 40.0).abs() < 0.01, "{tl:?}");
+        assert!((br[0] - 120.0).abs() < 0.01 && (br[1] - 60.0).abs() < 0.01, "{br:?}");
+        // A quarter turn swaps the sides: 10 wide and 20 tall around (50, 50).
+        let quad = selection_quad(&scene, 2, 500.0).expect("a box");
+        let xs: Vec<f32> = quad.iter().map(|p| p[0]).collect();
+        let ys: Vec<f32> = quad.iter().map(|p| p[1]).collect();
+        let span = |v: &[f32]| v.iter().cloned().fold(f32::MIN, f32::max) - v.iter().cloned().fold(f32::MAX, f32::min);
+        assert!((span(&xs) - 10.0).abs() < 0.01 && (span(&ys) - 20.0).abs() < 0.01, "{quad:?}");
+        // Outside its window there is nothing to hold.
+        assert!(selection_quad(&scene, 1, 5000.0).is_none());
+    }
+
     use super::*;
     use am_core::scene::Scene;
     /// A layer's picture can be swapped for someone else's, and the next frame

@@ -691,14 +691,64 @@ fn canvas(
         .flex()
         .items_center()
         .justify_center();
-    stage.child(match picture {
+    let stage = stage.child(match picture {
         Some(picture) => frame.child(img(picture).object_fit(ObjectFit::Contain).size_full()),
         None => frame.child(div().text_xs().text_color(t::muted()).child(
             player.error.clone().unwrap_or_else(|| {
                 "Drawing the preview…".to_string()
             }),
         )),
-    })
+    });
+    // The selection's box, with the handles that scale and turn it.
+    match player.handles() {
+        Some(handles) => stage.child(selection_box(handles)),
+        None => stage,
+    }
+}
+
+/// Draws the box in window pixels; it takes no clicks, the stage does.
+fn selection_box(handles: crate::arrange::Handles) -> gpui::Canvas<()> {
+    gpui::canvas(
+        |_, _, _| (),
+        move |_, _, window, _| {
+            let at = |p: [f32; 2]| gpui::point(px(p[0]), px(p[1]));
+            let line = |window: &mut gpui::Window, from: [f32; 2], to: [f32; 2], width: f32, color: gpui::Hsla| {
+                let mut path = gpui::PathBuilder::stroke(px(width));
+                path.move_to(at(from));
+                path.line_to(at(to));
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, color);
+                }
+            };
+            let accent: gpui::Hsla = gpui::rgb(0x3B82F6).into();
+            let white: gpui::Hsla = gpui::rgb(0xFFFFFF).into();
+            let c = handles.corners;
+            for i in 0..4 {
+                line(window, c[i], c[(i + 1) % 4], 1.5, accent);
+            }
+            line(window, handles.stem, handles.turn, 1.5, accent);
+            let dot = |window: &mut gpui::Window, p: [f32; 2], r: f32| {
+                let bounds = gpui::Bounds::new(
+                    gpui::point(px(p[0] - r), px(p[1] - r)),
+                    gpui::size(px(r * 2.0), px(r * 2.0)),
+                );
+                window.paint_quad(gpui::quad(
+                    bounds,
+                    px(r),
+                    white,
+                    px(1.5),
+                    accent,
+                    gpui::BorderStyle::default(),
+                ));
+            };
+            for corner in c {
+                dot(window, corner, 5.0);
+            }
+            dot(window, handles.turn, 6.0);
+        },
+    )
+    .absolute()
+    .size_full()
 }
 
 /// One square transport button.
