@@ -1,5 +1,6 @@
-//! The sheet for a project that starts empty: a name, a size, a frame rate, a
-//! length and a background, then Create.
+//! The sheet for a project that starts empty: a name, a size, a frame rate and a
+//! background, then Create. It has no length: the project starts at two seconds
+//! and grows to fit what is put in it.
 
 use gpui::{div, prelude::*, px, Context};
 
@@ -16,7 +17,6 @@ const SIZES: [(&str, u32, u32); 5] = [
     ("4:3", 1440, 1080),
 ];
 const RATES: [u32; 4] = [24, 30, 60, 120];
-const LENGTHS: [u32; 5] = [5, 10, 15, 30, 60];
 
 /// A small pick-one button.
 fn chip(id: (&'static str, usize), label: String, on: bool) -> gpui::Stateful<gpui::Div> {
@@ -147,17 +147,6 @@ pub(super) fn sheet(player: &Player, cx: &mut Context<Player>) -> gpui::Stateful
             ),
         );
     }
-    let mut lengths = div().flex().items_center().gap_2();
-    for (i, secs) in LENGTHS.into_iter().enumerate() {
-        lengths = lengths.child(
-            chip(("blank-length", i), format!("{secs} s"), blank.seconds == secs.to_string())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.blank.seconds = secs.to_string();
-                    this.blank.error = None;
-                    cx.notify();
-                })),
-        );
-    }
     let mut colours = div().flex().gap_2();
     for (i, (name, rgb)) in BACKGROUNDS.into_iter().enumerate() {
         let value = u32::from_str_radix(rgb, 16).unwrap_or(0);
@@ -277,25 +266,6 @@ pub(super) fn sheet(player: &Player, cx: &mut Context<Player>) -> gpui::Stateful
                 )
                 .child(heading("FRAME RATE"))
                 .child(rates)
-                .child(heading("LENGTH"))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(field(
-                            "blank-seconds",
-                            &player.blank_focus[3],
-                            &blank.seconds,
-                            "seconds",
-                            72.0,
-                            true,
-                            |p| &mut p.blank.seconds,
-                            cx,
-                        ))
-                        .child(div().text_xs().text_color(t::faint()).child("s"))
-                        .child(lengths),
-                )
                 .child(heading("BACKGROUND"))
                 .child(colours)
                 .child(

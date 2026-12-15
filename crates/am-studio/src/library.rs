@@ -58,6 +58,34 @@ fn read(path: &Path) -> Result<Incoming, String> {
     })
 }
 
+/// How long a photo put in as a new layer lasts.
+const PHOTO_MS: i64 = 1000;
+
+/// Where a new photo or video layer ends, starting at `start`, and how long the
+/// project then runs. A video runs as long as it is, a photo for one second;
+/// what does not fit makes the project longer, and the first video in a project
+/// with nothing in it yet sets how long the project is.
+fn media_span(
+    kind: Kind,
+    duration_us: Option<u64>,
+    start: i64,
+    total: i64,
+    empty: bool,
+) -> (i64, i64) {
+    match (kind, duration_us) {
+        (Kind::Video, Some(us)) => {
+            let end = start + ((us / 1000) as i64).max(1);
+            (end, if empty { end } else { total.max(end) })
+        }
+        // A video of unknown length stays as long as the project.
+        (Kind::Video, None) => (total.max(start + 1), total),
+        _ => {
+            let end = start + PHOTO_MS;
+            (end, total.max(end))
+        }
+    }
+}
+
 impl Player {
     pub(crate) fn refresh_library(&mut self) {
         self.library = self
@@ -252,20 +280,30 @@ impl Player {
                 return;
             }
         };
-        let Some(total) = self.loaded.as_ref().map(|l| l.scene.total_time_ms) else {
+        let Some((total, empty)) = self
+            .loaded
+            .as_ref()
+            .map(|l| (l.scene.total_time_ms, l.scene.layers.is_empty()))
+        else {
             return;
         };
         // Let go at the very end, it would never be seen.
         let start = if at_ms >= total - 100 { 0 } else { at_ms.max(0) };
-        let mut end = total;
-        if let (Kind::Video, Some(us)) = (kind, file.media.duration_us) {
-            end = end.min(start + (us / 1000) as i64);
-        }
+        // A video runs as long as it is, a photo for one second. What does not
+        // fit the project makes it longer, and the first video in a project
+        // that has nothing yet sets how long it is.
+        let (end, new_total) = media_span(kind, file.media.duration_us, start, total, empty);
         self.commit(false);
-        let span = (start, end.max(start + 1));
-        let Some((id, uri)) =
-            self.restructure(|xml| edit::add_media_layer(xml, &file.media, span))
-        else {
+        let span = (start, end);
+        let Some((id, uri)) = self.restructure(|xml| {
+            let (xml, out) = edit::add_media_layer(xml, &file.media, span)?;
+            let xml = if new_total != total {
+                edit::set_total_time(&xml, new_total)?
+            } else {
+                xml
+            };
+            Ok((xml, out))
+        }) else {
             return;
         };
         let name = short(&file.media.name);
@@ -345,5 +383,26 @@ impl Player {
         next.alias(crate::slots::file_name(uri), &file.media.hash);
         std::mem::replace(&mut loaded.media, Arc::new(next)).trim();
         self.thumbs.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_photo_lasts_a_second_and_a_video_as_long_as_it_is() {
+        // A photo in a two second project: one second, the project unchanged.
+        assert_eq!(media_span(Kind::Photo, None, 0, 2000, true), (1000, 2000));
+        // Late in the project it runs past the end, and the project grows.
+        assert_eq!(media_span(Kind::Photo, None, 1800, 2000, false), (2800, 2800));
+        // The first video sets the project's length, shorter or longer.
+        assert_eq!(media_span(Kind::Video, Some(7_500_000), 0, 2000, true), (7500, 7500));
+        assert_eq!(media_span(Kind::Video, Some(1_200_000), 0, 2000, true), (1200, 1200));
+        // Into a project that has layers, it only grows what has to.
+        assert_eq!(media_span(Kind::Video, Some(1_000_000), 500, 6000, false), (1500, 6000));
+        assert_eq!(media_span(Kind::Video, Some(9_000_000), 1000, 6000, false), (10000, 10000));
+        // A length nobody could read keeps the video as long as the project.
+        assert_eq!(media_span(Kind::Video, None, 1000, 6000, false), (6000, 6000));
     }
 }

@@ -168,7 +168,7 @@ impl Default for Blank {
             width: "1080".into(),
             height: "1920".into(),
             fps: 30,
-            seconds: "10".into(),
+            seconds: "2".into(),
             background: 0,
             error: None,
         }
@@ -474,7 +474,7 @@ mod tests {
             };
             assert!(blank.checked().is_err(), "{w}x{h} {secs}s");
         }
-        assert_eq!(Blank::default().checked(), Ok((1080, 1920, 10)));
+        assert_eq!(Blank::default().checked(), Ok((1080, 1920, 2)));
     }
 
     use super::*;

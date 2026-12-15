@@ -1044,6 +1044,14 @@ fn append_to_scene(events: &mut Events, element: Events) -> Result<(), ImportErr
     Ok(())
 }
 
+/// Sets how long the project runs, in milliseconds.
+pub fn set_total_time(xml: &str, ms: i64) -> Result<String, ImportError> {
+    let mut events = read(xml)?;
+    let at = root(&events)?;
+    set_attributes(&mut events, at, &["totalTime"], &[("totalTime", ms.max(1).to_string())])?;
+    write(&events)
+}
+
 /// A new layer on top showing this photo or video, centred and as large as
 /// fits, from `start` to `end`. Returns its id and URI.
 pub fn add_media_layer(
@@ -1227,6 +1235,13 @@ pub fn set_song(xml: &str, media: &NewMedia) -> Result<(String, String), ImportE
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_projects_length_can_be_set() {
+        let xml = r##"<scene width="1080" height="1920" fps="30" totalTime="2000" bgcolor="#FFFFFFFF"></scene>"##;
+        let xml = set_total_time(xml, 8500).unwrap();
+        assert_eq!(parse_scene(&xml).unwrap().total_time_ms, 8500);
+    }
+
     #[test]
     fn text_and_shapes_can_be_added_to_an_empty_project() {
         let xml = r##"<scene width="1080" height="1920" fps="30" totalTime="5000" bgcolor="#FFFFFFFF"></scene>"##;
