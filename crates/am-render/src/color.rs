@@ -3773,15 +3773,18 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
             }
             return mix(mid, vec4<f32>(best, 1.0) * a, clamp(u.a.y, 0.0, 1.0));
         }
-        case 26u: {                                                      // motionblur4 (position)
+        case 26u: {                                                      // motionblur4
             // The original takes one sample per pixel of travel and averages
             // across the middle of that span, which is what makes it a smear
-            // rather than a doubled image.
-            let n = i32(clamp(u.a.z, 1.01, 101.0));
+            // rather than a doubled image. Travel differs from pixel to pixel
+            // when the layer zooms or spins.
+            let travel = vec2<f32>(dot(u.a.xy, v.uv) + u.a.z, dot(u.b.xy, v.uv) + u.b.z);
+            let pixels = length(travel * vec2<f32>(textureDimensions(t_input)));
+            let n = i32(clamp(pixels, 1.01, 101.0));
             var acc = mid;
             for (var i = 1; i < n; i = i + 1) {
                 let f = f32(i) / f32(n - 1) - 0.5;
-                let sc = v.uv + u.a.xy * f;
+                let sc = v.uv + travel * f;
                 let inside = step(0.0, sc.x) * step(sc.x, 1.0)
                     * step(0.0, sc.y) * step(sc.y, 1.0);
                 acc += textureSampleLevel(t_input, samp, sc, 0.0) * inside;
@@ -7725,12 +7728,12 @@ mod tests {
         }
         let input = gpu.upload(&src);
 
-        let soft = |offset: f32, samples: f32| -> usize {
+        let soft = |offset: f32| -> usize {
             let out = gpu.read(&apply_color(
                 gpu,
                 &input,
                 ColorKind::MotionBlur,
-                ColorParams::new([offset, 0.0, samples, 0.0]),
+                ColorParams::new([0.0, 0.0, offset, 0.0]),
                 None,
             ));
             (0..n)
@@ -7741,9 +7744,9 @@ mod tests {
                 .count()
         };
 
-        // A single tap must return the input untouched.
-        assert_eq!(soft(0.0, 1.0), 0, "one sample is a pass-through");
-        let smeared = soft(0.25, 16.0);
+        // No travel must return the input untouched.
+        assert_eq!(soft(0.0), 0, "a still layer is a pass-through");
+        let smeared = soft(0.25);
         assert!(
             smeared >= 8,
             "a quarter-width smear should leave a wide gradient, got {smeared} pixels"

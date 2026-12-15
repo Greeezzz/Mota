@@ -218,8 +218,8 @@ pub fn build_project<'a>(
 pub fn write_package(xml_name: &str, project: &Project) -> Result<Vec<u8>, ImportError> {
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     // Pictures, video and sound are already compressed.
-    let stored = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Stored);
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     let packed = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
     let mut manifest = Vec::new();
@@ -231,12 +231,16 @@ pub fn write_package(xml_name: &str, project: &Project) -> Result<Vec<u8>, Impor
     zip.start_file(xml_name, packed).map_err(fail)?;
     zip.write_all(project.xml.as_bytes()).map_err(fail)?;
     zip.start_file("manifest.txt", packed).map_err(fail)?;
-    zip.write_all(manifest.join("\n").as_bytes()).map_err(fail)?;
+    zip.write_all(manifest.join("\n").as_bytes())
+        .map_err(fail)?;
     Ok(zip.finish().map_err(fail)?.into_inner())
 }
 
 fn sha1(bytes: &[u8]) -> String {
-    sha1_smol::Sha1::from(bytes).digest().to_string().to_uppercase()
+    sha1_smol::Sha1::from(bytes)
+        .digest()
+        .to_string()
+        .to_uppercase()
 }
 
 /// The file name a media URI ends in.
@@ -391,7 +395,7 @@ fn find_layer(events: &[Event], id: u32) -> Option<usize> {
             Event::Start(e) | Event::Empty(e) => {
                 let name = tag(e);
                 if LAYER_TAGS.contains(&name.as_str())
-                    && get(e, "id").and_then(|v| v.parse::<u32>().ok()) == Some(id)
+                    && get(e, "id").and_then(|v| am_core::scene::layer_id(&v)) == Some(id)
                 {
                     return Some(i);
                 }
@@ -546,10 +550,7 @@ fn rekey(
     Ok(out)
 }
 
-fn swap_attributes(
-    swap: &Swap,
-    uri: &str,
-) -> Vec<(&'static str, String)> {
+fn swap_attributes(swap: &Swap, uri: &str) -> Vec<(&'static str, String)> {
     let name = name_of(uri).to_string();
     let mut add = vec![
         ("uri", uri.to_string()),
@@ -583,7 +584,9 @@ fn patch(
     in_file_order(&original.layers, &mut before);
     in_file_order(&current.layers, &mut now);
     if before.len() != now.len() || before.iter().zip(&now).any(|(a, b)| a.id != b.id) {
-        return Err(fail("layers were added or removed, which cannot be saved yet"));
+        return Err(fail(
+            "layers were added or removed, which cannot be saved yet",
+        ));
     }
 
     // Slots that had no `<media>` entry, as in a preset shared as bare XML.
@@ -637,7 +640,8 @@ fn patch(
         // Replaced by the copies written right after the layer's opening tag.
         if let Some(n) = parent {
             let recoloured = before[n].fill != now[n].fill && matches!(now[n].fill, Fill::Color(_));
-            let retyped = text_of(before[n]).map(|t| &t.content) != text_of(now[n]).map(|t| &t.content);
+            let retyped =
+                text_of(before[n]).map(|t| &t.content) != text_of(now[n]).map(|t| &t.content);
             if (name == "fillColor" && recoloured) || (name == "content" && retyped) {
                 i = end_of(&events, i);
                 continue;
@@ -657,7 +661,12 @@ fn patch(
         if name == "media" {
             let uri = get(e, "uri").unwrap_or_default();
             let element = match renames.iter().position(|(old, _)| *old == uri) {
-                Some(n) => with_attributes(e, &STALE, |_, _| None, &swap_attributes(&swaps[n], &renames[n].1))?,
+                Some(n) => with_attributes(
+                    e,
+                    &STALE,
+                    |_, _| None,
+                    &swap_attributes(&swaps[n], &renames[n].1),
+                )?,
                 None => e.clone(),
             };
             out.push(if empty {
@@ -680,7 +689,12 @@ fn patch(
         if let Some(n) = layer {
             if let (Some(was), Some(is)) = (text_of(before[n]), text_of(now[n])) {
                 if was.size != is.size {
-                    element = with_attributes(&element, &[], |_, _| None, &[("size", is.size.sample(0.0).to_string())])?;
+                    element = with_attributes(
+                        &element,
+                        &[],
+                        |_, _| None,
+                        &[("size", is.size.sample(0.0).to_string())],
+                    )?;
                 }
                 if was.content != is.content {
                     inside.push(Event::Start(BytesStart::new("content")));
@@ -712,7 +726,8 @@ fn patch(
         if empty && inside.is_empty() {
             out.push(Event::Empty(element));
         } else {
-            let close = BytesEnd::new(String::from_utf8_lossy(element.name().as_ref()).into_owned());
+            let close =
+                BytesEnd::new(String::from_utf8_lossy(element.name().as_ref()).into_owned());
             out.push(Event::Start(element));
             out.extend(inside);
             if empty {
@@ -758,7 +773,10 @@ mod tests {
         let saved = build_project(XML, &scene, &[], &[], |_| Some(&[7u8][..])).expect("saves");
         assert_eq!(saved.xml, XML);
         assert_eq!(saved.files.len(), 1);
-        assert_eq!((saved.files[0].name.as_str(), saved.files[0].hash.as_str()), ("a.png", "AA"));
+        assert_eq!(
+            (saved.files[0].name.as_str(), saved.files[0].hash.as_str()),
+            ("a.png", "AA")
+        );
     }
 
     #[test]
@@ -769,7 +787,10 @@ mod tests {
         t.z.keyframes_mut().expect("keyed").remove(1);
         let saved = build_project(XML, &scene, &[], &[], |_| None).expect("saves");
         let back = parse_scene(&saved.xml).expect("reads");
-        assert_eq!(back.layers[0].transform.location, scene.layers[0].transform.location);
+        assert_eq!(
+            back.layers[0].transform.location,
+            scene.layers[0].transform.location
+        );
         // Depth that is zero everywhere reads back as a plain zero.
         assert_eq!(back.layers[0].transform.z.sample(0.5), 0.0);
     }
@@ -829,7 +850,11 @@ mod tests {
 
         assert!(package.missing.is_empty(), "{:?}", package.missing);
         assert!(saved.xml.contains(r#"unknownThing="keep &amp; me""#));
-        assert!(saved.xml.contains(r#"fillVideo="amproj:my_ clip.mp4""#), "{}", saved.xml);
+        assert!(
+            saved.xml.contains(r#"fillVideo="amproj:my_ clip.mp4""#),
+            "{}",
+            saved.xml
+        );
         assert_eq!(back.media[0].mime.as_deref(), Some("video/mp4"));
         assert_eq!(package.media_for(&back.media[0]), Some(&[1u8, 2, 3][..]));
         assert_eq!(back.layers[0].transform, scene.layers[0].transform);

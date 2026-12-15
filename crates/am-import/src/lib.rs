@@ -134,7 +134,8 @@ pub fn parse_scene(xml: &str) -> Result<Scene, ImportError> {
                     // presets are timed against.
                     "audio" => push_audio(&mut nesting, &mut scene, &e),
                     "bookmark" => push_bookmark(&mut nesting, &mut scene, &e),
-                    "shape" | "text" | "group" | "brush" | "solid" | "image" | "embedScene" | "nullobj" => {
+                    "shape" | "text" | "group" | "brush" | "solid" | "image" | "embedScene"
+                    | "nullobj" => {
                         stack.push(layer_from_attrs(&e, &name));
                     }
                     "location" | "scale" | "rotation" | "anchor" | "opacity" | "skew" | "z" => {
@@ -331,7 +332,8 @@ pub fn parse_scene(xml: &str) -> Result<Scene, ImportError> {
                             apply_keyframe(&mut stack, sink, k);
                         }
                     }
-                    "shape" | "text" | "group" | "brush" | "solid" | "image" | "embedScene" | "nullobj" => {
+                    "shape" | "text" | "group" | "brush" | "solid" | "image" | "embedScene"
+                    | "nullobj" => {
                         // A self-closing layer (`<shape ... />`) has no children.
                         let layer = layer_from_attrs(&e, &name);
                         attach_layer(&mut stack, &mut scene, &mut nesting, layer);
@@ -358,7 +360,8 @@ pub fn parse_scene(xml: &str) -> Result<Scene, ImportError> {
                         in_text_content = false;
                     }
                     "effect" => in_effect = false,
-                    "shape" | "text" | "group" | "brush" | "solid" | "image" | "embedScene" | "nullobj" => {
+                    "shape" | "text" | "group" | "brush" | "solid" | "image" | "embedScene"
+                    | "nullobj" => {
                         if let Some(done) = stack.pop() {
                             attach_layer(&mut stack, &mut scene, &mut nesting, done);
                         }
@@ -527,8 +530,10 @@ fn layer_from_attrs(e: &BytesStart<'_>, tag: &str) -> Layer {
     };
 
     Layer {
-        parent: attr(e, "parent").and_then(|v| v.parse().ok()),
-        id: attr_i64(e, "id").unwrap_or(0) as u32,
+        parent: attr(e, "parent").and_then(|v| am_core::scene::layer_id(&v)),
+        id: attr(e, "id")
+            .and_then(|v| am_core::scene::layer_id(&v))
+            .unwrap_or(0),
         label: attr(e, "label").unwrap_or_default(),
         start_time: attr_i64(e, "startTime").unwrap_or(0),
         end_time: attr_i64(e, "endTime").unwrap_or(0),
@@ -1281,6 +1286,20 @@ mod tests {
         let t = s.layers[0].transform.sample(0.5);
         assert!((t.location[0] - 50.0).abs() < 1e-3);
         assert!((t.location[1] - 100.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_thirteen_digit_parent_is_still_found() {
+        let scene = parse_scene(
+            r#"<scene width="100" height="100" totalTime="1000">
+                 <nullobj id="9971397251102" startTime="0" endTime="1000"></nullobj>
+                 <shape id="9971397251096" parent="9971397251102" startTime="0" endTime="1000"></shape>
+               </scene>"#,
+        )
+        .expect("parses");
+        let chain = am_core::scene::parent_chain(&scene.layers, &scene.layers[1]);
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0].id, scene.layers[0].id);
     }
 
     #[test]

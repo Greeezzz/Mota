@@ -14,6 +14,7 @@ mod raster;
 mod history;
 mod preview;
 mod slots;
+mod support;
 mod ui;
 
 use std::path::PathBuf;
@@ -144,7 +145,9 @@ fn audio_temp_for(
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("m4a");
-    let path = std::env::temp_dir().join(format!("mota-audio-{}.{ext}", std::process::id()));
+    // A name of its own: the project being closed removes its soundtrack after
+    // this one is written, and a shared name would take the new file with it.
+    let path = temp_file("mota-audio", ext);
     std::fs::write(&path, bytes).ok()?;
     Some(export::Audio {
         path,
@@ -1475,6 +1478,9 @@ impl Player {
                 for font in &loaded.missing_fonts {
                     println!("missing font: {font}  (am-cli fonts get \"{font}\")");
                 }
+                for (id, layers) in support::unhandled(&loaded.scene) {
+                    println!("effect not supported: {id}  ({layers} layers)");
+                }
                 println!(
                     "loaded {}: {} layers, {:.2}s, {} fps, {} effect kinds, {} keyframes",
                     path.display(),
@@ -1697,6 +1703,10 @@ impl Player {
         }
         if !l.missing_fonts.is_empty() {
             missing.push_str(&format!("  ·  {} font missing", l.missing_fonts.len()));
+        }
+        let unread = support::unhandled(&l.scene).len();
+        if unread > 0 {
+            missing.push_str(&format!("  ·  {unread} effects not supported"));
         }
         format!(
             "{:.0} / {:.0} ms  ·  {:.0} fps  ·  {}/{} layers visible  ·  {} effect kinds  ·  {}{}",
@@ -2047,5 +2057,32 @@ mod tests {
         assert_eq!(frame.get(180, 50)[0..3], [0, 0, 255], "right half is blue");
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Opening a second project removes the first one's soundtrack after the
+    /// new one has been unpacked, so the two must never be the same file.
+    #[test]
+    fn each_loaded_soundtrack_gets_its_own_file() {
+        let scene = parse_scene(
+            r##"<scene width="10" height="10" totalTime="1000" fps="30">
+  <media uri="amproj:song.mp4" filename="song.mp4" sig="ABC"/>
+  <audio id="1" startTime="0" endTime="1000" src="amproj:song.mp4"/>
+</scene>"##,
+        )
+        .expect("parses");
+        let pkg = am_import::Package {
+            scene,
+            xml: String::new(),
+            xml_name: String::new(),
+            media: [("ABC".to_string(), b"not really a song".to_vec())].into(),
+            missing: Vec::new(),
+            entries: Vec::new(),
+        };
+        let first = audio_temp_for(&pkg.scene, &pkg).expect("unpacks").path;
+        let second = audio_temp_for(&pkg.scene, &pkg).expect("unpacks").path;
+        assert_ne!(first, second);
+        std::fs::remove_file(&first).unwrap();
+        assert!(second.exists(), "closing the first keeps the second");
+        std::fs::remove_file(&second).unwrap();
     }
 }

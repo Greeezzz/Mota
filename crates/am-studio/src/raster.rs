@@ -83,12 +83,24 @@ pub fn render_sized(
         gpu,
         media,
         Mat::IDENTITY,
+        Mat::IDENTITY,
         1.0,
         None,
     );
 
     unpremultiply(&mut canvas);
     canvas
+}
+
+impl Ctx {
+    /// Scene units to canvas pixels: the preview's scale and centring.
+    fn view(&self) -> Mat {
+        Mat::translate([
+            self.canvas_w as f32 / 2.0 - self.scene_center[0] * self.scale,
+            self.canvas_h as f32 / 2.0 - self.scene_center[1] * self.scale,
+        ])
+        .mul(Mat::scale([self.scale, self.scale]))
+    }
 }
 
 struct Ctx {
@@ -100,6 +112,111 @@ struct Ctx {
     bg: [f32; 4],
     scene_center: [f32; 2],
     fps: f64,
+}
+
+/// Where a layer's own keyframes and transform effects put it at `ms`.
+fn layer_pose(layer: &Layer, ctx: &Ctx, ms: f64) -> am_core::TransformSample {
+    let t = layer.held_time(ms);
+    let mut xf = layer.transform.sample(t);
+    // Transform effects move the layer before it is drawn, so they need the
+    // same debug switch the pixel chain has.
+    let effects: Vec<am_core::scene::Effect> = layer
+        .effects
+        .iter()
+        .filter(|effect| !skipped_for_debug(&effect.id))
+        .cloned()
+        .collect();
+    let env = am_core::Env::new(layer.local_seconds(ms), layer_duration_secs(layer), ctx.fps);
+    am_core::apply_transform_effects(&effects, &mut xf, &env, t);
+    // The path effects are the same kind of thing, but they need the layer's
+    // own geometry, which the scripts do not get handed.
+    move_along_path(layer, &mut xf, t);
+    xf
+}
+
+/// The transform and depth a layer gets from its parents at `ms`. A parent's
+/// effects move its children too: shaking a null is how presets shake a group.
+fn parent_pose(layers: &[Layer], layer: &Layer, ctx: &Ctx, ms: f64) -> (Mat, f32) {
+    let mut matrix = Mat::IDENTITY;
+    let mut depth = 0.0;
+    for link in am_core::scene::parent_chain(layers, layer) {
+        let pose = layer_pose(link, ctx, ms);
+        matrix = matrix.mul(Mat::from_transform(&pose));
+        depth += pose.z;
+    }
+    (matrix, depth)
+}
+
+fn is_motion_blur(id: &str) -> bool {
+    matches!(classify(id), EffectKind::MotionBlur)
+}
+
+/// Every pixel effect on a layer, ready to run on the layer's own picture:
+/// the `locallyApplied` ones first, then the rest.
+fn effect_chain(
+    layer: &Layer,
+    t: f32,
+    time_s: f64,
+    playhead_ms: f64,
+    ctx: &Ctx,
+    matrix: Mat,
+    before: Mat,
+) -> Vec<PixelEffect> {
+    let pixels = [ctx.canvas_w as f32, ctx.canvas_h as f32];
+    let mut chain = pixel_effects(layer, t, true, time_s, pixels);
+    chain.extend(pixel_effects(layer, t, false, playhead_ms / 1000.0, pixels));
+    for effect in &mut chain {
+        match effect {
+            // The radius is in pixels of the project, not of the preview.
+            PixelEffect::Sharpen { radius, .. } => *radius *= ctx.scale,
+            PixelEffect::MotionBlur { motion_x, motion_y } => {
+                (*motion_x, *motion_y) = motion_field(layer, t, ctx, matrix, before);
+            }
+            _ => {}
+        }
+    }
+    chain
+}
+
+/// One frame of the layer's travel at every canvas point, in UV, for the parts
+/// of the motion the effect is switched on for.
+fn motion_field(layer: &Layer, t: f32, ctx: &Ctx, now: Mat, before: Mat) -> ([f32; 3], [f32; 3]) {
+    let Some(effect) = layer.effects.iter().find(|e| is_motion_blur(&e.id)) else {
+        return ([0.0; 3], [0.0; 3]);
+    };
+    let tune = effect.float_at("tune", t).unwrap_or(1.0);
+    let on = |name: &str| effect.float_at(name, t).unwrap_or(1.0) > 0.5;
+    let (use_pos, use_scale, use_angle) = (on("usePos"), on("useScale"), on("useAngle"));
+    let before = if use_pos && use_scale && use_angle {
+        before
+    } else {
+        // Take from the other frame only what is switched on. Shear, which only
+        // a stretched parent with a turned child makes, is left out.
+        let anchor = layer.transform.sample(t).anchor;
+        let parts = |m: Mat| {
+            let [a, b, c, d, ..] = m.0;
+            let sx = a.hypot(b).max(1.0e-6);
+            (
+                m.apply(anchor),
+                [sx, (a * d - b * c) / sx],
+                b.atan2(a).to_degrees(),
+            )
+        };
+        let (here, there) = (parts(now), parts(before));
+        Mat::translate(if use_pos { there.0 } else { here.0 })
+            .mul(Mat::rotate(if use_angle { there.2 } else { here.2 }))
+            .mul(Mat::scale(if use_scale { there.1 } else { here.1 }))
+            .mul(Mat::translate([-anchor[0], -anchor[1]]))
+    };
+
+    // Where the point now at `x` was: through the layer, on the canvas.
+    let view = ctx.view();
+    let [a, b, c, d, e, f] = view.mul(before).mul(view.mul(now).inverse()).0;
+    let (w, h) = (ctx.canvas_w as f32, ctx.canvas_h as f32);
+    (
+        [(1.0 - a) * tune, -c * h / w * tune, -e / w * tune],
+        [-b * w / h * tune, (1.0 - d) * tune, -f / h * tune],
+    )
 }
 
 /// Walks the layer tree, carrying the parent's transform and opacity down.
@@ -118,103 +235,80 @@ fn draw_layers(
     gpu: Option<&Gpu>,
     media: Option<&MediaStore>,
     parent: Mat,
+    // Where `parent` was one frame away, for motion blur.
+    parent_before: Mat,
     parent_opacity: f32,
     parts: Option<Parts>,
 ) {
     for (index, layer) in layers.iter().enumerate() {
         // `t` is a fraction of the layer's window, which is what keyframes are
         // written in; the effect scripts that count in seconds get seconds.
-        // A parented layer's transform is relative to its parent's, which may
-        // itself be parented. This shadows `parent` for the whole iteration.
-        let mut parent = parent;
-        let mut depth = 0.0;
-        for link in am_core::scene::parent_chain(layers, layer) {
-            let pose = link.transform.sample(link.held_time(playhead_ms));
-            parent = parent.mul(Mat::from_transform(&pose));
-            depth += pose.z;
-        }
         let local = layer.local_time(playhead_ms);
         let t = local.unwrap_or(0.0);
         let seconds = layer.local_seconds(playhead_ms);
 
-        // Transform effects act on the layer's own transform before it is drawn,
-        // so they have to be applied here rather than as a pixel pass.
-        let mut xf = layer.transform.sample(t);
-        let env = am_core::Env::new(seconds, layer_duration_secs(layer), ctx.fps);
-        // Transform effects move the layer before it is drawn, so they need the
-        // same debug switch the pixel chain has — otherwise "turn this effect
-        // off and see what changes" silently does nothing for `shake2`, `fade`
-        // and friends and reads as "this effect has no effect".
-        let transform_effects: Vec<am_core::scene::Effect> = layer
-            .effects
-            .iter()
-            .filter(|effect| !skipped_for_debug(&effect.id))
-            .cloned()
-            .collect();
-        am_core::apply_transform_effects(&transform_effects, &mut xf, &env, t);
+        // A parented layer's transform is relative to its parent's, which may
+        // itself be parented. This shadows `parent` for the whole iteration.
+        let (chain, mut depth) = parent_pose(layers, layer, ctx, playhead_ms);
+        let parent = parent.mul(chain);
+
+        let mut xf = layer_pose(layer, ctx, playhead_ms);
         // A group's parts effects reach its children, not the group.
         if let Some(parts) = &parts {
             apply_parts(parts, index, layers.len(), &mut xf);
         }
-        // The path effects are the same kind of thing, but they need the
-        // layer's own geometry, which the scripts do not get handed.
-        move_along_path(layer, &mut xf, t);
 
         // Depth adds up along the parent chain, then the camera turns it into
         // size. A layer at or behind the camera is not drawn.
-        let Some(lens) = perspective(ctx.scene_center, depth + xf.z) else {
+        depth += xf.z;
+        let Some(lens) = perspective(ctx.scene_center, depth) else {
             continue;
         };
         let matrix = lens.mul(parent.mul(Mat::from_transform(&xf)));
 
-        // Non-local effects act on the composite, so they run last. The ones
-        // that read the backdrop (`lift`) need the canvas as it was *before*
-        // this layer touched it, so it is snapshotted here.
-        //
+        // Motion blur is the one effect whose parameters are not in the file: it
+        // blurs by how far the layer moved in one frame, so the same placement
+        // is worked out again a frame away. The blur is centred, so which side
+        // that frame is on does not matter.
+        let frame_ms = 1000.0 / if ctx.fps > 0.0 { ctx.fps } else { 30.0 };
+        let other_ms = if playhead_ms - frame_ms >= layer.start_time as f64 {
+            playhead_ms - frame_ms
+        } else {
+            playhead_ms + frame_ms
+        };
+        let before = if layer.effects.iter().any(|e| is_motion_blur(&e.id)) {
+            let (chain, depth_before) = parent_pose(layers, layer, ctx, other_ms);
+            let mut xf_before = layer_pose(layer, ctx, other_ms);
+            if let Some(parts) = &parts {
+                apply_parts(parts, index, layers.len(), &mut xf_before);
+            }
+            match perspective(ctx.scene_center, depth_before + xf_before.z) {
+                Some(lens) => lens
+                    .mul(parent_before.mul(chain))
+                    .mul(Mat::from_transform(&xf_before)),
+                None => matrix,
+            }
+        } else {
+            matrix
+        };
+
         // A hidden layer, or one outside its time window, has no business
-        // touching the canvas at all — and this is not cosmetic: the sample
-        // preset puts fifteen `exposure` effects on layers that are simply not
-        // on screen yet, and running them brightened the composite until the
-        // whole frame went white.
+        // touching the canvas at all.
         let on_screen = local.is_some() && !layer.hidden;
-        let mut stack = if on_screen {
-            pixel_effects(
-                layer,
-                t,
-                false,
-                playhead_ms / 1000.0,
-                [ctx.canvas_w as f32, ctx.canvas_h as f32],
-            )
+
+        // A group's effects belong to everything inside it, so the group and its
+        // children are drawn aside together and finished as one picture.
+        let grouped = if on_screen && !layer.children.is_empty() && gpu.is_some() {
+            effect_chain(layer, t, seconds, playhead_ms, ctx, matrix, before)
         } else {
             Vec::new()
         };
-        // Motion blur is the one effect whose parameters are not in the file: it
-        // blurs by how far the layer moved since the previous frame, so the
-        // renderer measures that here and hands it over in UV.
-        if stack
-            .iter()
-            .any(|e| matches!(e, am_render::PixelEffect::MotionBlur { .. }))
-        {
-            let velocity = transform_velocity(layer, t, ctx.fps, layer_duration_secs(layer) as f32);
-            let travel_px = (velocity[0] * ctx.scale).hypot(velocity[1] * ctx.scale);
-            let tune = layer
-                .effect("com.alightcreative.effects.motionblur4")
-                .and_then(|e| e.float_at("tune", t))
-                .unwrap_or(1.0);
-            for effect in stack.iter_mut() {
-                if let am_render::PixelEffect::MotionBlur { offset_uv, samples } = effect {
-                    // One tap per pixel of travel, centred on the frame — the
-                    // sample count the original clamps to 1.01 .. 100.01.
-                    *samples = (travel_px * tune).clamp(1.01, 100.01);
-                    *offset_uv = [
-                        velocity[0] * ctx.scale / ctx.canvas_w as f32 * tune,
-                        velocity[1] * ctx.scale / ctx.canvas_h as f32 * tune,
-                    ];
-                }
-            }
-        }
-        let backdrop =
-            (gpu.is_some() && stack.iter().any(am_render::needs_backdrop)).then(|| canvas.clone());
+        let mut aside = (!grouped.is_empty()).then(|| Frame::new(ctx.canvas_w, ctx.canvas_h));
+        let below_group: &mut Frame = canvas;
+        let target: &mut Frame = match aside.as_mut() {
+            Some(frame) => frame,
+            None => below_group,
+        };
 
         if local.is_some() && !layer.hidden {
             // Video starts at the layer's own start, like the original: a layer
@@ -232,10 +326,14 @@ fn draw_layers(
                     let copy = rep.copy(&xf, i);
                     let lag = rep.lag_ms * i as f64;
                     draw_one(
-                        canvas,
+                        target,
                         layer,
                         ctx,
                         parent.mul(Mat::from_transform(&copy)),
+                        parent
+                            .mul(Mat::from_transform(&copy))
+                            .mul(matrix.inverse().mul(before)),
+                        grouped.is_empty(),
                         &copy,
                         t,
                         (time_s - lag / 1000.0).max(0.0),
@@ -263,6 +361,7 @@ fn draw_layers(
                             gpu,
                             media,
                             parent,
+                            parent_before,
                             parent_opacity,
                             parts,
                         );
@@ -272,6 +371,8 @@ fn draw_layers(
                             layer,
                             ctx,
                             matrix,
+                            before,
+                            grouped.is_empty(),
                             &xf,
                             t,
                             time_s,
@@ -281,13 +382,15 @@ fn draw_layers(
                             media,
                         );
                         clip_by_alpha(&mut own, &mask);
-                        composite(canvas, &own, layer.blend, ctx.bg);
+                        composite(target, &own, layer.blend, ctx.bg);
                     }
                     _ => draw_one(
-                        canvas,
+                        target,
                         layer,
                         ctx,
                         matrix,
+                        before,
+                        grouped.is_empty(),
                         &xf,
                         t,
                         time_s,
@@ -310,7 +413,7 @@ fn draw_layers(
             let child_parts =
                 (child_parts.shake.is_some() || child_parts.grow.is_some()).then_some(child_parts);
             draw_layers(
-                canvas,
+                target,
                 &layer.children,
                 ctx,
                 scene,
@@ -318,24 +421,27 @@ fn draw_layers(
                 gpu,
                 media,
                 matrix,
+                before,
                 opacity,
                 child_parts,
             );
         }
 
-        // Non-local effects act on the composite, so they run last: after the
-        // layer and its children are down, and over the whole canvas.
-        if !stack.is_empty() {
-            if let Some(gpu) = gpu {
-                let comp = backdrop.as_ref().map(|frame| gpu.upload(frame));
-                let src = gpu.upload(canvas);
-                let out =
-                    am_render::apply_chain(gpu, src, &stack, LayerBox::default(), comp.as_ref());
-                *canvas = gpu.read(&out);
-            }
+        if let (Some(gpu), Some(frame)) = (gpu, aside) {
+            let comp = grouped
+                .iter()
+                .any(am_render::needs_backdrop)
+                .then(|| gpu.upload(canvas));
+            let out = am_render::apply_chain(
+                gpu,
+                gpu.upload(&frame),
+                &grouped,
+                LayerBox::default(),
+                comp.as_ref(),
+            );
+            composite(canvas, &gpu.read(&out), layer.blend, ctx.bg);
         }
     }
-    let _ = scene;
 }
 
 /// The font store every text layer draws from.
@@ -404,6 +510,11 @@ fn text_cache(
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+/// Project pixels per unit of a text layer's `size`. The app writes type sizes
+/// in this smaller unit (18 is its default, and draws 54 pixels tall) while
+/// `wrapWidth` is already in pixels.
+const TEXT_UNIT: f32 = 3.0;
+
 /// Shapes, lays out and rasterises a text layer into a picture, so it can go
 /// through exactly the same path as a media layer.
 ///
@@ -415,7 +526,7 @@ fn text_cache(
 /// Cached by everything that changes the result, since re-rasterising every
 /// frame would cost more than the compositing it feeds.
 fn text_picture(text: &TextContent, t: f32, style: TextStyle) -> Option<std::sync::Arc<Image>> {
-    let size = text.size.sample(t);
+    let size = text.size.sample(t) * TEXT_UNIT;
     let source = style.content.as_deref().unwrap_or(&text.content);
     if size.is_nan() || size <= 0.5 || source.trim().is_empty() {
         return None;
@@ -456,9 +567,16 @@ fn text_picture(text: &TextContent, t: f32, style: TextStyle) -> Option<std::syn
     let bytes = {
         let store = fonts();
         store.resolve(&spec).or_else(|| {
-            ["Roboto", "Segoe UI", "Arial", "Helvetica", "DejaVu Sans", "Liberation Sans"]
-                .iter()
-                .find_map(|name| store.resolve(&am_text::FontSpec::parse(name)))
+            [
+                "Roboto",
+                "Segoe UI",
+                "Arial",
+                "Helvetica",
+                "DejaVu Sans",
+                "Liberation Sans",
+            ]
+            .iter()
+            .find_map(|name| store.resolve(&am_text::FontSpec::parse(name)))
         })
     }?;
     let align = text.align;
@@ -980,6 +1098,7 @@ fn nested_picture(
         gpu,
         media,
         Mat::IDENTITY,
+        Mat::IDENTITY,
         1.0,
         None,
     );
@@ -1010,6 +1129,10 @@ fn draw_one(
     layer: &Layer,
     ctx: &Ctx,
     matrix: Mat,
+    // `matrix` a frame away, and whether this layer's effects are applied here
+    // (a group's are applied by the caller, over its children too).
+    before: Mat,
+    finish: bool,
     xf: &am_core::TransformSample,
     t: f32,
     time_s: f64,
@@ -1078,7 +1201,13 @@ fn draw_one(
         }
     }
     if let LayerKind::Text(text) = &layer.kind {
-        if let Some(image) = text_picture(text, t, text_style(layer, t, playhead_ms)) {
+        let style = text_style(layer, t, playhead_ms);
+        // Nothing to say is nothing to draw, not the placeholder box.
+        let said = style.content.as_deref().unwrap_or(&text.content);
+        if said.trim().is_empty() {
+            return;
+        }
+        if let Some(image) = text_picture(text, t, style) {
             if let Some(color) = fill_color(layer, t) {
                 // The mask is white; the preset's `fillColor` colours it.
                 tint = Some([color.r, color.g, color.b, color.a]);
@@ -1116,29 +1245,21 @@ fn draw_one(
         return;
     }
 
-    let half = [ctx.canvas_w as f32 / 2.0, ctx.canvas_h as f32 / 2.0];
     // Layer-local to canvas pixels as one matrix — the transform's scene units,
     // then the preview's own scale and centring. It has to be a matrix and not
     // just a mapping for the polygon: the picture is sampled by inverting it,
     // and inverting the *unscaled* transform is only right at 1:1. At a
     // 720-pixel preview that mistake drew every photo about a third of its
     // size, which reads as a washed-out frame, not as a geometry bug.
-    let canvas_mat = Mat::translate([
-        half[0] - ctx.scene_center[0] * ctx.scale,
-        half[1] - ctx.scene_center[1] * ctx.scale,
-    ])
-    .mul(Mat::scale([ctx.scale, ctx.scale]))
-    .mul(matrix);
+    let canvas_mat = ctx.view().mul(matrix);
     let to_canvas = |p: [f32; 2]| canvas_mat.apply(p);
     let points: Vec<[f32; 2]> = poly.iter().map(|p| to_canvas(*p)).collect();
 
-    let chain = pixel_effects(
-        layer,
-        t,
-        true,
-        time_s,
-        [ctx.canvas_w as f32, ctx.canvas_h as f32],
-    );
+    let chain = if finish {
+        effect_chain(layer, t, time_s, playhead_ms, ctx, matrix, before)
+    } else {
+        Vec::new()
+    };
     let bounds = bbox(&poly);
     let draw = |frame: &mut Frame| match (&picture, color) {
         (Some(image), _) => {
@@ -1159,8 +1280,8 @@ fn draw_one(
 
     match gpu {
         Some(gpu) if !chain.is_empty() => {
-            // Effects are layer-local, so they run on the layer's own pixels
-            // before it is stacked: a blur must not smear what is underneath.
+            // Effects run on the layer's own pixels before it is stacked: a
+            // blur must not smear what is underneath.
             let mut layer_frame = Frame::new(ctx.canvas_w, ctx.canvas_h);
             draw(&mut layer_frame);
             let bounds = layer_box(&poly, to_canvas, ctx.canvas_w, ctx.canvas_h);
@@ -1188,26 +1309,6 @@ fn draw_one(
             composite(canvas, &layer_frame, layer.blend, ctx.bg);
         }
         _ => draw(canvas),
-    }
-}
-
-/// How far the layer's position moved in one frame, in scene units.
-///
-/// Measured by sampling the transform one frame back rather than differentiating
-/// the curves: the keyframes are already interpolated, and a one-frame step is
-/// exactly what the motion blur is meant to cover. At the very start of a layer
-/// there is no previous frame, so the step is taken forwards and negated.
-fn transform_velocity(layer: &Layer, t: f32, fps: f64, window_secs: f32) -> [f32; 2] {
-    // `t` is a fraction of the window, so one frame is 1/(fps * window) of it.
-    let fps = if fps > 0.0 { fps as f32 } else { 30.0 };
-    let step = 1.0 / (fps * window_secs.max(1e-3));
-    let now = layer.transform.sample(t).location;
-    if t >= step {
-        let before = layer.transform.sample(t - step).location;
-        [now[0] - before[0], now[1] - before[1]]
-    } else {
-        let after = layer.transform.sample(t + step).location;
-        [now[0] - after[0], now[1] - after[1]]
     }
 }
 
@@ -1452,7 +1553,7 @@ impl Repeat {
 
 /// The ids the layer iterator answers to. They are not pixel passes, so they are
 /// listed here rather than in `classify`.
-const REPEAT_IDS: [&str; 7] = [
+pub(crate) const REPEAT_IDS: [&str; 7] = [
     "com.alightcreative.effects.repeat",
     "com.alightcreative.effects.repeat.echokf",
     "com.alightcreative.effects.repeat.grid",
@@ -1629,8 +1730,8 @@ fn pixel_effects(
                     // A zero tune switches the effect off, the way the original
                     // short-circuits.
                     (float("tune", 1.0) > 0.001).then_some(PixelEffect::MotionBlur {
-                        offset_uv: [0.0, 0.0],
-                        samples: 1.0,
+                        motion_x: [0.0; 3],
+                        motion_y: [0.0; 3],
                     })?
                 }
                 EffectKind::Noise => {
@@ -3554,7 +3655,9 @@ fn layer_polygon(layer: &Layer, ctx: &Ctx) -> Option<Vec<[f32; 2]>> {
             // out as a path.
             _ => [scene_w * 0.09, scene_h * 0.09],
         },
-        LayerKind::Group | LayerKind::Null | LayerKind::Brush(_) | LayerKind::Nested(_) => return None,
+        LayerKind::Group | LayerKind::Null | LayerKind::Brush(_) | LayerKind::Nested(_) => {
+            return None
+        }
     };
     Some(vec![
         [-half[0], -half[1]],
@@ -4078,37 +4181,154 @@ mod tests {
         );
     }
 
-    /// Motion blur is driven by the layer's own travel. The keyframes here run
-    /// 0 .. 600 over a 2 s window, so 300 units a second, 5 a frame at 60 fps.
-    #[test]
-    fn velocity_is_the_distance_covered_in_one_frame() {
-        const XML: &str = r##"<scene width="100" height="100" totalTime="2000" fps="60">
-  <shape id="1" label="mover" startTime="0" endTime="2000" fillType="color" s=".rect">
-    <transform>
-      <location>
-        <kf t="0.0" v="0,0"/>
-        <kf t="1.0" v="600,0"/>
-      </location>
-    </transform>
+    fn flat_ctx() -> Ctx {
+        Ctx {
+            canvas_w: 100,
+            canvas_h: 100,
+            scale: 1.0,
+            bg: [0.0; 4],
+            scene_center: [50.0, 50.0],
+            fps: 60.0,
+        }
+    }
+
+    /// The layer's blur travel at canvas point (u, v), in pixels of a 100x100
+    /// canvas, one 60 fps frame back from the middle of a 2 s scene.
+    fn travel(xml: &str, id: u32, u: f32, v: f32) -> [f32; 2] {
+        let scene = parse_scene(xml).expect("parses");
+        let layer = scene.layers.iter().find(|l| l.id == id).expect("layer");
+        let ctx = flat_ctx();
+        let place = |ms: f64| {
+            let (chain, _) = parent_pose(&scene.layers, layer, &ctx, ms);
+            chain.mul(Mat::from_transform(&layer_pose(layer, &ctx, ms)))
+        };
+        let (x, y) = motion_field(
+            layer,
+            0.5,
+            &ctx,
+            place(1000.0),
+            place(1000.0 - 1000.0 / 60.0),
+        );
+        [
+            (x[0] * u + x[1] * v + x[2]) * 100.0,
+            (y[0] * u + y[1] * v + y[2]) * 100.0,
+        ]
+    }
+
+    fn mover(transform: &str, flags: &str) -> String {
+        format!(
+            r##"<scene width="100" height="100" totalTime="2000" fps="60">
+  <shape id="1" startTime="0" endTime="2000" fillType="color" s=".rect">
+    <transform>{transform}</transform>
     <fillColor value="#FFFFFFFF"/>
     <property name="size" type="vec2" value="10,10"/>
+    <effect id="com.alightcreative.effects.motionblur4">{flags}</effect>
+  </shape>
+</scene>"##
+        )
+    }
+
+    /// The keyframes run 0 .. 600 over 2 s, so 5 units a frame at 60 fps.
+    #[test]
+    fn motion_blur_covers_one_frame_of_travel() {
+        let xml = mover(
+            r#"<location><kf t="0.0" v="0,0"/><kf t="1.0" v="600,0"/></location>"#,
+            "",
+        );
+        let [x, y] = travel(&xml, 1, 0.5, 0.5);
+        assert!((x.abs() - 5.0).abs() < 0.1, "got {x}");
+        assert!(y.abs() < 1e-3, "no vertical travel here");
+    }
+
+    /// A zoom moves the edges and leaves the pivot where it is; switching
+    /// `useScale` off leaves nothing to blur.
+    #[test]
+    fn motion_blur_follows_a_zoom() {
+        let zoom =
+            r#"<location value="50,50"/><scale><kf t="0.0" v="1,1"/><kf t="1.0" v="3,3"/></scale>"#;
+        let xml = mover(zoom, "");
+        assert!(
+            travel(&xml, 1, 0.5, 0.5)[0].abs() < 1e-3,
+            "pivot holds still"
+        );
+        assert!(travel(&xml, 1, 0.7, 0.5)[0].abs() > 0.1, "edge travels");
+        let off = mover(
+            zoom,
+            r#"<property name="useScale" type="bool" value="false"/>"#,
+        );
+        assert!(travel(&off, 1, 0.7, 0.5)[0].abs() < 1e-3);
+    }
+
+    /// Shaking a null is how presets shake what is parented to it.
+    #[test]
+    fn a_parents_transform_effect_moves_the_child() {
+        const XML: &str = r##"<scene width="100" height="100" totalTime="2000" fps="60">
+  <nullobj id="7" startTime="0" endTime="2000">
+    <transform><location value="50,50"/></transform>
+    <effect id="com.alightcreative.effects.oscillate3">
+      <property name="mag" type="float" value="40"/>
+      <property name="freq" type="float" value="3"/>
+      <property name="angle" type="float" value="0"/>
+    </effect>
+  </nullobj>
+  <shape id="1" parent="7" startTime="0" endTime="2000" fillType="color" s=".rect">
+    <transform/>
   </shape>
 </scene>"##;
         let scene = parse_scene(XML).expect("parses");
-        let layer = &scene.layers[0];
-        let v = transform_velocity(layer, 0.5, 60.0, 2.0);
+        let child = &scene.layers[1];
+        let ctx = flat_ctx();
+        let at = |ms: f64| {
+            parent_pose(&scene.layers, child, &ctx, ms)
+                .0
+                .apply([0.0, 0.0])
+        };
+        let (a, b) = (at(100.0), at(200.0));
+        assert!((a[0] - b[0]).hypot(a[1] - b[1]) > 1.0, "{a:?} {b:?}");
+    }
+
+    /// A layer's effects work on that layer's picture, not on what is below it.
+    #[test]
+    fn a_layers_effect_leaves_the_backdrop_alone() {
+        const XML: &str = r##"<scene width="100" height="100" totalTime="1000" fps="30">
+  <shape id="1" startTime="0" endTime="1000" fillType="color" s=".rect">
+    <transform><location value="50,50"/></transform>
+    <fillColor value="#FF404040"/>
+    <property name="size" type="vec2" value="50,50"/>
+  </shape>
+  <shape id="2" startTime="0" endTime="1000" fillType="color" s=".rect">
+    <transform><location value="10,10"/></transform>
+    <fillColor value="#FF404040"/>
+    <property name="size" type="vec2" value="10,10"/>
+    <effect id="com.alightcreative.effects.exposure" locallyApplied="false">
+      <property name="exposure" type="float" value="1.0"/>
+    </effect>
+  </shape>
+</scene>"##;
+        let scene = parse_scene(XML).expect("parses");
+        let frame = render_with(&scene, 500.0, Some(gpu()), None);
+        let w = frame.width as usize;
+        let red = |x: usize, y: usize| frame.data[(y * w + x) * 4];
+        assert!(red(w / 10, w / 10) > 100, "the layer itself is brighter");
         assert!(
-            (v[0] - 5.0).abs() < 0.5,
-            "600 units across 2 s at 60 fps is 5 a frame, got {v:?}"
+            red(w / 2, w / 2).abs_diff(0x40) <= 2,
+            "what is below is not: {}",
+            red(w / 2, w / 2)
         );
-        assert!(v[1].abs() < 1e-6, "no vertical travel here");
-        // Before the first frame there is nothing behind, so the step looks
-        // forwards instead of reporting zero.
-        let start = transform_velocity(layer, 0.0, 60.0, 2.0);
-        assert!(
-            start[0].abs() > 1.0,
-            "a layer at its first frame still moves"
-        );
+    }
+
+    #[test]
+    fn a_text_layer_with_no_words_draws_nothing() {
+        const XML: &str = r##"<scene width="100" height="100" totalTime="1000" fps="30">
+  <text id="1" startTime="0" endTime="1000" fillType="color" size="18">
+    <transform><location value="50,50"/></transform>
+    <fillColor value="#FFFFFFFF"/>
+    <content></content>
+  </text>
+</scene>"##;
+        let scene = parse_scene(XML).expect("parses");
+        let frame = render_with(&scene, 500.0, None, None);
+        assert!(frame.data.chunks_exact(4).all(|p| p[..3] == [0, 0, 0]));
     }
 
     #[test]
@@ -5090,7 +5310,7 @@ mod tests {
     /// layers that are still off screen; running them washed the frame out to
     /// white, which is how this was found.
     #[test]
-    fn a_stack_effect_on_a_layer_that_is_not_on_screen_does_nothing() {
+    fn a_stack_effect_runs_only_while_its_layer_is_on_screen() {
         let scene = |extra: &str| {
             format!(
                 r##"<scene title="off" width="100" height="100" totalTime="1000" fps="30">
@@ -5102,7 +5322,8 @@ mod tests {
   <shape id="2" label="ghost" startTime="0" endTime="1000" fillType="color"{extra}>
     <transform><location value="50,50"/></transform>
     <fillColor value="#FF000000"/>
-    <path d="M -5 -5L 5 -5L 5 5L -5 5L -5 -5Z"/>
+    <path d="M -50 -50L 50 -50L 50 50L -50 50L -50 -50Z"/>
+    <effect id="com.alightcreative.effects.lift" locallyApplied="false"/>
     <effect id="com.alightcreative.effects.exposure" locallyApplied="false">
       <property name="exposure" type="float" value="3.0"/>
     </effect>
@@ -5124,8 +5345,8 @@ mod tests {
             hidden[0]
         );
 
-        // The same layer, visible, is what proves the effect is otherwise live.
-        // Far from the little black square, so only the exposure is measured.
+        // The same layer, visible, is what proves the effect is otherwise live:
+        // `lift` copies the backdrop into it, the way adjustment layers do.
         let shown = render_with(
             &parse_scene(&scene("")).expect("parses"),
             100.0,
@@ -5135,7 +5356,7 @@ mod tests {
         .get(80, 80);
         assert!(
             shown[0] > 200,
-            "a visible layer's exposure should brighten the composite, got {}",
+            "a visible adjustment layer should brighten what it lifted, got {}",
             shown[0]
         );
     }

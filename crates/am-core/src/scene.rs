@@ -130,6 +130,15 @@ pub fn parent_chain<'a>(siblings: &'a [Layer], layer: &Layer) -> Vec<&'a Layer> 
     chain
 }
 
+/// A layer's `id` or `parent` attribute as the number layers are known by.
+///
+/// Newer versions of the app write 13-digit ids. Only the low 32 bits are kept,
+/// and every reader has to cut them the same way or a child cannot find its
+/// parent.
+pub fn layer_id(text: &str) -> Option<u32> {
+    text.trim().parse::<i64>().ok().map(|id| id as u32)
+}
+
 /// A transform flattened to concrete numbers at one instant.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TransformSample {
@@ -247,8 +256,9 @@ impl PropValue {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Effect {
     pub id: String,
-    /// `locallyApplied="true"` means the effect acts on the layer's own
-    /// content; `false` means it acts on the composited stack below it.
+    /// The attribute as the file has it. Either way the effect works on the
+    /// layer's own picture, never on what is below (that takes `lift` or a
+    /// blend effect); the `true` ones run first.
     pub locally_applied: bool,
     pub properties: Vec<(String, PropValue)>,
 }

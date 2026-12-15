@@ -156,6 +156,12 @@ fn header(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
         .map(|l| l.missing_fonts.clone())
         .unwrap_or_default();
 
+    let unread = player
+        .loaded
+        .as_ref()
+        .map(|l| crate::support::unhandled(&l.scene))
+        .unwrap_or_default();
+
     let video_blocked = player.loaded.as_ref().is_some_and(|l| {
         l.scene.media.iter().any(|m| {
             m.filename.as_deref().is_some_and(|name| {
@@ -191,6 +197,24 @@ fn header(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
         let said = match fonts_missing.as_slice() {
             [one] => format!("missing font: {}", shorten(one, 28)),
             many => format!("{} fonts missing", many.len()),
+        };
+        left = left.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(warn_mark())
+                .child(div().text_xs().text_color(t::danger()).child(said)),
+        );
+    }
+
+    if !unread.is_empty() {
+        let said = match unread.as_slice() {
+            [(one, _)] => format!(
+                "effect not supported: {}",
+                crate::support::short_name(one)
+            ),
+            many => format!("{} effects not supported", many.len()),
         };
         left = left.child(
             div()
@@ -500,7 +524,9 @@ fn layers_panel(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
         if layer.hidden {
             row = row.child(div().text_size(px(10.0)).text_color(t::faint()).child("hidden"));
         }
-        if font_missing(missing, layer) {
+        if font_missing(missing, layer)
+            || layer.effects.iter().any(|e| !crate::support::handled(&e.id))
+        {
             row = row.child(warn_mark());
         }
         list = list.child(row);
@@ -1075,12 +1101,8 @@ fn pair_row(label: &str, a: (&str, String), b: (&str, String)) -> gpui::Div {
 }
 
 fn effect_row(effect: &am_core::scene::Effect, t_layer: f32) -> gpui::Div {
-    let name = effect
-        .id
-        .rsplit('.')
-        .next()
-        .unwrap_or(&effect.id)
-        .replace('-', " ");
+    let name = crate::support::short_name(&effect.id);
+    let handled = crate::support::handled(&effect.id);
     let mut params = Vec::new();
     for (key, value) in effect.properties.iter().take(3) {
         use am_core::scene::PropValue;
@@ -1107,8 +1129,18 @@ fn effect_row(effect: &am_core::scene::Effect, t_layer: f32) -> gpui::Div {
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(div().w(px(8.0)).h(px(8.0)).bg(t::accent()))
-                .child(div().text_xs().text_color(t::text()).child(name)),
+                .child(if handled {
+                    div().w(px(8.0)).h(px(8.0)).bg(t::accent())
+                } else {
+                    warn_mark()
+                })
+                .child(div().text_xs().text_color(t::text()).child(name))
+                .children((!handled).then(|| {
+                    div()
+                        .text_xs()
+                        .text_color(t::danger())
+                        .child("not supported")
+                })),
         )
         .child(
             div()

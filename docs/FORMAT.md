@@ -180,9 +180,12 @@ Parameter element types, by frequency: `spinner` 1279, `texture` 384,
 `orient` 24, `float` 3. Texture `srcType` is `content`, `comp` or `buffer`
 (buffers take a `downsample` factor).
 
-`locallyApplied` on an instance decides whether the effect acts on the layer's
-own content or on the composite stack beneath it — presets use both, and
-`locallyApplied="false"` is common for transitions.
+`locallyApplied` does not choose what an effect works on: with either value it
+acts on the layer's own picture. A layer reaches what is beneath it only through
+`lift` (copy background) or a blend effect. Mota runs the `true` ones first.
+
+A text layer's `size` is in units of 3 project pixels; `wrapWidth` is in project
+pixels.
 
 ## Share links
 

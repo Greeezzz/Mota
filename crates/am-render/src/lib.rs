@@ -1708,12 +1708,13 @@ pub enum PixelEffect {
     Lift {
         fill: f32,
     },
-    /// `offset_uv` is one frame of travel in UV; `samples` is how many taps to
-    /// take across it. A zero offset with one sample is a pass-through, which is
-    /// what a still layer gets.
+    /// One frame of travel in UV at any point of the picture:
+    /// `(motion_x · (u, v, 1), motion_y · (u, v, 1))`. A field rather than one
+    /// offset, so that moving, zooming and spinning all blur in the same pass.
+    /// All zeroes is a pass-through, which is what a still layer gets.
     MotionBlur {
-        offset_uv: [f32; 2],
-        samples: f32,
+        motion_x: [f32; 3],
+        motion_y: [f32; 3],
     },
     Pixelate2 {
         size: f32,
@@ -3631,11 +3632,16 @@ pub fn apply_one(
                 .with_layer(layer),
             comp,
         ),
-        PixelEffect::MotionBlur { offset_uv, samples } => apply_color(
+        PixelEffect::MotionBlur { motion_x, motion_y } => apply_color(
             gpu,
             input,
             ColorKind::MotionBlur,
-            ColorParams::new([offset_uv[0], offset_uv[1], samples, 0.0]),
+            ColorParams::new([motion_x[0], motion_x[1], motion_x[2], 0.0]).with_b([
+                motion_y[0],
+                motion_y[1],
+                motion_y[2],
+                0.0,
+            ]),
             None,
         ),
         PixelEffect::Lift { fill } => apply_color(
