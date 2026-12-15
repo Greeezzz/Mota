@@ -1015,7 +1015,11 @@ fn export_card(player: &Player, cx: &mut Context<Player>) -> gpui::Stateful<gpui
                     .text_color(t::text())
                     .hover(|st| st.bg(t::border()))
             })
-            .child(if finished { "Done" } else { "Cancel export" })
+            .tooltip(icons::tip(if finished { "Done" } else { "Cancel the export" }))
+            .child(icons::glyph(
+                if finished { "check" } else { "close" },
+                if finished { t::on_accent() } else { t::text() },
+            ))
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {

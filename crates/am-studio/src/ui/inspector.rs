@@ -362,9 +362,9 @@ fn move_tool(
     .child(key_row(
         player,
         &[
-            ("key-pos", edit::Channel::Position, "Position"),
-            ("key-size", edit::Channel::Size, "Size"),
-            ("key-turn", edit::Channel::Turn, "Turn"),
+            ("key-pos", edit::Channel::Position, "move", "Position"),
+            ("key-size", edit::Channel::Size, "scale", "Size"),
+            ("key-turn", edit::Channel::Turn, "turn", "Turn"),
         ],
         true,
         cx,
@@ -376,7 +376,7 @@ fn move_tool(
 /// the switches for recording and for the curve into the key.
 fn key_row(
     player: &Player,
-    channels: &[(&'static str, edit::Channel, &'static str)],
+    channels: &[(&'static str, edit::Channel, &'static str, &'static str)],
     extras: bool,
     cx: &mut Context<Player>,
 ) -> gpui::Div {
@@ -384,10 +384,10 @@ fn key_row(
         div()
             .text_size(px(10.0))
             .text_color(t::faint())
-            .child("KEYS AT THE PLAYHEAD"),
+            .child(icons::glyph("key", t::faint()).size(px(12.0))),
     );
     let mut diamonds = div().flex().gap_1();
-    for &(id, channel, name) in channels {
+    for &(id, channel, picture_name, name) in channels {
         let state = player.key_state_of(channel).unwrap_or(edit::KeyState::Still);
         let (mark, colour, said) = match state {
             edit::KeyState::Keyed => ("key-on", t::accent(), format!("{name}: take the key off")),
@@ -407,8 +407,8 @@ fn key_row(
                 .bg(t::elevated())
                 .hover(|st| st.bg(t::row_selected()))
                 .tooltip(icons::tip_text(said))
+                .child(icons::glyph(picture_name, t::muted()))
                 .child(icons::glyph(mark, colour))
-                .child(div().text_xs().text_color(t::muted()).child(name))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.toggle_key_on(channel);
                     cx.notify();
@@ -437,9 +437,9 @@ fn key_row(
                         .text_xs()
                         .text_color(t::text())
                         .tooltip(icons::tip(
-                            "Record: moving, scaling or turning something that is animated puts a key at the playhead, not a shift of every key",
+                            "Record (off / on): moving, scaling or turning something that is animated puts a key at the playhead, not a shift of every key",
                         ))
-                        .child(if on { "Record: on" } else { "Record: off" })
+                        .child(icons::glyph(if on { "record-on" } else { "record" }, if on { t::text() } else { t::muted() }))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.autokey = !this.autokey;
                             cx.notify();
@@ -461,7 +461,7 @@ fn key_row(
                         .tooltip(icons::tip(
                             "Change the curve into the key at the playhead: linear, ease in, ease out, ease in and out",
                         ))
-                        .child("Curve")
+                        .child(icons::glyph("curve", t::text()))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.step_easing_selected();
                             cx.notify();
@@ -526,7 +526,7 @@ fn blend_tool(
     };
     let single = player.selection().len() == 1;
     let body = if single {
-        body.child(key_row(player, &[("key-opacity", edit::Channel::Opacity, "Opacity")], false, cx))
+        body.child(key_row(player, &[("key-opacity", edit::Channel::Opacity, "opacity", "Opacity")], false, cx))
     } else {
         body
     };
@@ -636,6 +636,22 @@ fn fill_tool(
                 })),
         );
         body = body.child(tiles);
+    }
+
+    if matches!(layer.kind, LayerKind::Text(_)) && player.selection().len() == 1 {
+        body = body.child(
+            button_row().child(
+                action(
+                    "text-to-shapes",
+                    "shape",
+                    "Turn the letters into shapes: they no longer need the font, and each one can be moved. The words can no longer be edited",
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.text_to_shapes();
+                    cx.notify();
+                })),
+            ),
+        );
     }
 
     let colour = match &layer.fill {

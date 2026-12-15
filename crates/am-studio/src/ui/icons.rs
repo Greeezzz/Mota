@@ -73,6 +73,12 @@ icons! {
     "opacity" => r##"<circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 010 16z" fill="#000"/>"##,
     "key" => r#"<path d="M12 3l8 9-8 9-8-9z"/>"#,
     "key-on" => r#"<path d="M12 3l8 9-8 9-8-9z" fill="currentColor"/>"#,
+    "move" => r#"<path d="M12 3v18M3 12h18M12 3l-3 3M12 3l3 3M12 21l-3-3M12 21l3-3M3 12l3-3M3 12l3 3M21 12l-3-3M21 12l-3 3"/>"#,
+    "record" => r#"<circle cx="12" cy="12" r="7"/>"#,
+    "record-on" => r#"<circle cx="12" cy="12" r="7" fill="currentColor"/>"#,
+    "curve" => r#"<path d="M3 19C11 19 13 5 21 5"/>"#,
+    "doc" => r#"<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/>"#,
+    "image" => r#"<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="1.5"/><path d="M4 18l5-5 4 4 3-3 4 4"/>"#,
     "link" => r#"<path d="M10 14a4 4 0 005.7 0l3-3a4 4 0 00-5.7-5.7l-1 1M14 10a4 4 0 00-5.7 0l-3 3a4 4 0 005.7 5.7l1-1"/>"#,
     "scale" => r#"<path d="M4 20L20 4M13 4h7v7M11 20H4v-7"/>"#,
 }

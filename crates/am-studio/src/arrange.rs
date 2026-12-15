@@ -477,6 +477,25 @@ impl Player {
         }
     }
 
+    /// The selected text layer's letters as shapes in a group.
+    pub(crate) fn text_to_shapes(&mut self) {
+        let Some(id) = self.only_selected() else { return };
+        let Some(loaded) = &self.loaded else { return };
+        let Some(layer) = loaded.scene.all_layers().into_iter().find(|l| l.id == id) else {
+            return;
+        };
+        let Some(pieces) = crate::raster::text_outlines(layer, self.playhead_ms) else {
+            self.notice = Some("pick a text layer with words in it".into());
+            return;
+        };
+        self.commit(false);
+        if let Some(n) = self.restructure(|xml| edit::text_to_shapes(xml, id, &pieces)) {
+            self.select(id);
+            self.notice = Some(format!("the letters are shapes now: {n} pieces"));
+            self.commit(false);
+        }
+    }
+
     /// The one selected layer's id, when exactly one is.
     fn only_selected(&self) -> Option<u32> {
         match self.selection()[..] {

@@ -80,7 +80,7 @@ fn buzz_face(bytes: &[u8]) -> Option<BuzzFace<'_>> {
     Some(face)
 }
 
-fn outline_face(bytes: &[u8]) -> Option<OutlineFace<'_>> {
+pub(crate) fn outline_face(bytes: &[u8]) -> Option<OutlineFace<'_>> {
     let mut face = OutlineFace::parse(bytes, 0).ok()?;
     let (_, value) = weight_axis();
     face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), value);
@@ -714,14 +714,14 @@ impl CharStyle {
 
 /// Flattens quadratic and cubic segments into short lines as it goes, so the
 /// filler only ever sees polygons.
-struct PathBuilder<'a, F: Fn(f32, f32) -> (f32, f32)> {
-    polys: &'a mut Vec<Vec<(f32, f32)>>,
-    current: Vec<(f32, f32)>,
-    map: F,
+pub(crate) struct PathBuilder<'a, F: Fn(f32, f32) -> (f32, f32)> {
+    pub(crate) polys: &'a mut Vec<Vec<(f32, f32)>>,
+    pub(crate) current: Vec<(f32, f32)>,
+    pub(crate) map: F,
 }
 
 impl<F: Fn(f32, f32) -> (f32, f32)> PathBuilder<'_, F> {
-    fn flush(&mut self) {
+    pub(crate) fn flush(&mut self) {
         if self.current.len() >= 3 {
             self.polys.push(std::mem::take(&mut self.current));
         } else {

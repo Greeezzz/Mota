@@ -12,6 +12,7 @@
 //! when the wifi does. The CLI does the fetching, into the same cache this
 //! reads.
 
+pub mod outline;
 pub mod shape;
 
 pub use shape::{

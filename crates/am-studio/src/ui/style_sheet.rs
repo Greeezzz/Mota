@@ -113,7 +113,7 @@ pub fn render(player: &Player, cx: &mut Context<Player>) -> gpui::Stateful<gpui:
         list = list.child(row);
     }
 
-    let button = |id: &'static str, label: &'static str| {
+    let button = |id: &'static str, mark: &'static str, label: &'static str| {
         div()
             .id(id)
             .flex_1()
@@ -126,20 +126,21 @@ pub fn render(player: &Player, cx: &mut Context<Player>) -> gpui::Stateful<gpui:
             .text_xs()
             .text_color(t::accent())
             .hover(|st| st.bg(t::elevated()))
-            .child(label)
+            .tooltip(super::icons::tip(label))
+            .child(super::icons::glyph(mark, t::accent()))
     };
     list = list.child(
         div()
             .flex()
             .gap_2()
             .pt_2()
-            .child(button("style-apply", "PASTE  (Enter)").on_click(cx.listener(
+            .child(button("style-apply", "check", "Paste  (Enter)").on_click(cx.listener(
                 |this, _, _, cx| {
                     this.apply_style();
                     cx.notify();
                 },
             )))
-            .child(button("style-cancel", "CANCEL  (Esc)").on_click(cx.listener(
+            .child(button("style-cancel", "close", "Cancel  (Esc)").on_click(cx.listener(
                 |this, _, _, cx| {
                     this.style_open = false;
                     cx.notify();

@@ -6,6 +6,15 @@ use super::theme as t;
 use crate::export::Format;
 use crate::Player;
 
+fn format_mark(format: Format) -> &'static str {
+    match format {
+        Format::Mp4 | Format::Mov | Format::Mkv | Format::Webm | Format::Gif => "video",
+        Format::Png => "image",
+        Format::Mp3 => "sound",
+        Format::Xml => "doc",
+    }
+}
+
 pub fn render(player: &Player, cx: &mut Context<Player>) -> gpui::Stateful<gpui::Div> {
     if !player.export_menu {
         return div().id("export-menu-closed");
@@ -46,6 +55,7 @@ pub fn render(player: &Player, cx: &mut Context<Player>) -> gpui::Stateful<gpui:
                     .rounded_sm()
                     .cursor_pointer()
                     .hover(|st| st.bg(t::elevated()))
+                    .child(super::icons::glyph(format_mark(format), t::muted()))
                     .child(
                         div()
                             .w(px(48.0))

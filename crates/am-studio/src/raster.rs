@@ -846,6 +846,75 @@ const TEXT_UNIT: f32 = 3.0;
 ///
 /// Cached by everything that changes the result, since re-rasterising every
 /// frame would cost more than the compositing it feeds.
+/// The bytes of the font a text layer asks for, or of a stand-in, with the
+/// spec it asked for.
+fn text_font(text: &TextContent) -> Option<(Vec<u8>, am_text::FontSpec)> {
+    // A layer that names no font gets the app's own default, which falls back
+    // like any other font that is not on this machine.
+    let spec = am_text::FontSpec::parse(text.font.as_deref().unwrap_or("Roboto"));
+    // A font that is not here still draws, in a stand-in, so the words and
+    // their place can be read. The UI marks the layer as missing its font.
+    // One lock for the whole chain: taking it twice in a statement deadlocks.
+    let bytes = {
+        let store = fonts();
+        store.resolve(&spec).or_else(|| {
+            [
+                "Roboto",
+                "Segoe UI",
+                "Arial",
+                "Helvetica",
+                "DejaVu Sans",
+                "Liberation Sans",
+            ]
+            .iter()
+            // The stand-in is as heavy and as slanted as the one wanted.
+            .find_map(|name| {
+                store.resolve(&am_text::FontSpec {
+                    weight: spec.weight,
+                    italic: spec.italic,
+                    ..am_text::FontSpec::parse(name)
+                })
+            })
+        })
+    }?;
+    Some((bytes, spec))
+}
+
+/// A text layer's letters as outlines in the layer's own space, centred the way
+/// the picture of them is, for turning the layer into shapes.
+pub(crate) fn text_outlines(layer: &Layer, playhead_ms: f64) -> Option<Vec<Vec<[f32; 2]>>> {
+    let LayerKind::Text(text) = &layer.kind else {
+        return None;
+    };
+    let t = layer.local_time(playhead_ms).unwrap_or(0.0);
+    let style = text_style(layer, t, playhead_ms);
+    let size = text.size.sample(t) * TEXT_UNIT;
+    let source = style.content.as_deref().unwrap_or(&text.content);
+    if size.is_nan() || size <= 0.5 || source.trim().is_empty() {
+        return None;
+    }
+    let (bytes, spec) = text_font(text)?;
+    let _weight = am_text::at_weight(spec.weight);
+    let wrap = text.wrap_width.filter(|w| *w > 0.5);
+    let block = am_text::layout_styled(
+        &bytes,
+        source,
+        size,
+        wrap,
+        text.align,
+        size * style.tracking,
+        style.line_spacing,
+    )?;
+    let out = am_text::outline::glyph_polygons(&bytes, &block, 2)?;
+    let half = [out.width / 2.0, out.height / 2.0];
+    Some(
+        out.polygons
+            .into_iter()
+            .map(|poly| poly.into_iter().map(|[x, y]| [x - half[0], y - half[1]]).collect())
+            .collect(),
+    )
+}
+
 fn text_picture(text: &TextContent, t: f32, style: TextStyle) -> Option<std::sync::Arc<Image>> {
     let _timed = crate::prof::span(crate::prof::Part::Text);
     let size = text.size.sample(t) * TEXT_UNIT;
@@ -882,34 +951,7 @@ fn text_picture(text: &TextContent, t: f32, style: TextStyle) -> Option<std::syn
         return Some(hit.clone());
     }
 
-    // A layer that names no font gets the app's own default, which falls back
-    // like any other font that is not on this machine.
-    let spec = am_text::FontSpec::parse(text.font.as_deref().unwrap_or("Roboto"));
-    // A font that is not here still draws, in a stand-in, so the words and
-    // their place can be read. The UI marks the layer as missing its font.
-    // One lock for the whole chain: taking it twice in a statement deadlocks.
-    let bytes = {
-        let store = fonts();
-        store.resolve(&spec).or_else(|| {
-            [
-                "Roboto",
-                "Segoe UI",
-                "Arial",
-                "Helvetica",
-                "DejaVu Sans",
-                "Liberation Sans",
-            ]
-            .iter()
-            // The stand-in is as heavy and as slanted as the one wanted.
-            .find_map(|name| {
-                store.resolve(&am_text::FontSpec {
-                    weight: spec.weight,
-                    italic: spec.italic,
-                    ..am_text::FontSpec::parse(name)
-                })
-            })
-        })
-    }?;
+    let (bytes, spec) = text_font(text)?;
     let _weight = am_text::at_weight(spec.weight);
     let align = text.align;
     // The original leaves `wrapWidth` at 0 when the preset does not wrap.
@@ -6415,6 +6457,38 @@ mod tests {
             (x0, y0, x1, y1)
         };
         assert!(differing < 40, "{differing} bytes differ after taking the group apart: {:?} vs {:?}\n{apart}", bbox(&with_group), bbox(&without));
+    }
+
+    /// A text layer turned into shapes puts its letters where the words were,
+    /// with the same ink, and holes stay open (the `o` of "Hello").
+    #[test]
+    fn text_as_shapes_looks_like_the_text() {
+        let scene = text_scene("Arial", "#FFFFFFFF", "");
+        let xml = r##"<scene title="t" width="400" height="200" totalTime="1000" fps="30">
+  <text id="1" label="cap" startTime="0" endTime="1000" fillType="color"
+        size="40.000000" font="Arial" wrapWidth="0" align="center">
+    <transform><location value="200.000000,100.000000"/></transform>
+    <fillColor value="#FFFFFFFF"/>
+    <content>Hello</content>
+  </text>
+</scene>"##;
+        let layer = scene.layers[0].clone();
+        let pieces = text_outlines(&layer, 500.0).expect("letters");
+        assert!(pieces.len() >= 5, "{} pieces", pieces.len());
+        let (shapes, n) = am_import::edit::text_to_shapes(xml, 1, &pieces).unwrap();
+        assert_eq!(n, pieces.len());
+        let converted = am_import::parse_scene(&shapes).unwrap();
+        assert!(matches!(converted.layers[0].kind, LayerKind::Group));
+        assert_eq!(converted.layers[0].children.len(), n);
+        let a = render_with(&scene, 500.0, None, None);
+        let b = render_with(&converted, 500.0, None, None);
+        let lit = |f: &Frame| -> Vec<bool> { f.data.as_chunks::<4>().0.iter().map(|p| p[0] > 128).collect() };
+        let (la, lb) = (lit(&a), lit(&b));
+        let both = la.iter().zip(&lb).filter(|(x, y)| **x && **y).count();
+        let either = la.iter().zip(&lb).filter(|(x, y)| **x || **y).count();
+        assert!(either > 200, "no ink at all");
+        let overlap = both as f32 / either as f32;
+        assert!(overlap > 0.85, "the shapes cover {:.0}% of what the text did", overlap * 100.0);
     }
 
     /// A single `<media>` layer must show its picture, not a tint. The test

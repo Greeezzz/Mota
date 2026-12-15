@@ -1785,6 +1785,80 @@ pub fn ungroup_layer(xml: &str, id: u32) -> Result<(String, Vec<u32>), ImportErr
     Ok((write(&events)?, ids))
 }
 
+/// Turns a text layer into a group with a shape for every piece of ink in it.
+/// `pieces` are the letters' outlines in the layer's own space. The group keeps
+/// the layer's id, place, time, parent and effects; each shape takes its fill.
+/// What stays behind is the words themselves: they are now drawings.
+pub fn text_to_shapes(xml: &str, id: u32, pieces: &[Vec<[f32; 2]>]) -> Result<(String, usize), ImportError> {
+    let pieces: Vec<&Vec<[f32; 2]>> = pieces.iter().filter(|p| p.len() >= 3).collect();
+    if pieces.is_empty() {
+        return Err(fail("there are no letters to turn into shapes"));
+    }
+    let mut events = read(xml)?;
+    let at = find_layer(&events, id).ok_or_else(|| fail("that layer is gone"))?;
+    let Some(text) = element(&events[at]).filter(|e| tag(e) == "text").cloned() else {
+        return Err(fail("that is not a text layer"));
+    };
+    let end = end_of(&events, at);
+    let first = unused_id(&events);
+
+    // What the group takes from the text layer, and what the shapes do.
+    let mut group = BytesStart::new("group").into_owned();
+    for attribute in text.attributes().flatten() {
+        let key = String::from_utf8_lossy(attribute.key.as_ref()).into_owned();
+        if ["font", "size", "wrapWidth", "align", "fillType", "s"].contains(&key.as_str()) {
+            continue;
+        }
+        group.push_attribute((key.as_str(), String::from_utf8_lossy(&attribute.value).as_ref()));
+    }
+    let fill_type = get(&text, "fillType").unwrap_or_else(|| "color".into());
+    let (start, finish) = (get(&text, "startTime").unwrap_or_default(), get(&text, "endTime").unwrap_or_default());
+
+    let mut keep: Events = Vec::new();
+    let mut fills: Events = Vec::new();
+    let mut i = at + 1;
+    while i + 1 < end {
+        let next = end_of(&events, i);
+        let name = element(&events[i]).map(tag).unwrap_or_default();
+        match name.as_str() {
+            "content" => {}
+            "fillColor" | "gradient" => fills.extend(events[i..next].iter().cloned()),
+            _ => keep.extend(events[i..next].iter().cloned()),
+        }
+        i = next;
+    }
+    let mut body: Events = vec![Event::Start(group)];
+    body.extend(keep);
+    let mut used = first;
+    for piece in &pieces {
+        let mut shape = BytesStart::new("shape").into_owned();
+        for (k, v) in [
+            ("id", used.to_string()),
+            ("label", "Letter".to_string()),
+            ("startTime", start.clone()),
+            ("endTime", finish.clone()),
+            ("fillType", fill_type.clone()),
+        ] {
+            shape.push_attribute((k, v.as_str()));
+        }
+        let mut d = String::new();
+        for (n, p) in piece.iter().enumerate() {
+            d.push_str(&format!("{}{:.2} {:.2}", if n == 0 { "M " } else { "L " }, p[0], p[1]));
+        }
+        d.push('Z');
+        let mut path = BytesStart::new("path").into_owned();
+        path.push_attribute(("d", d.as_str()));
+        body.push(Event::Start(shape));
+        body.extend(fills.iter().cloned());
+        body.push(Event::Empty(path));
+        body.push(Event::End(BytesEnd::new("shape")));
+        used += 1;
+    }
+    body.push(Event::End(BytesEnd::new("group")));
+    events.splice(at..end, body);
+    Ok((write(&events)?, pieces.len()))
+}
+
 /// What a new layer can be.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NewLayer {

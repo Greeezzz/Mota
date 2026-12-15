@@ -296,7 +296,8 @@ pub(super) fn sheet(player: &Player, cx: &mut Context<Player>) -> gpui::Stateful
                                         .text_xs()
                                         .text_color(t::muted())
                                         .hover(|st| st.bg(t::elevated()))
-                                        .child("Cancel")
+                                        .tooltip(super::icons::tip("Cancel"))
+                                        .child(super::icons::glyph("close", t::muted()))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.blank.open = false;
                                             cx.notify();
@@ -315,7 +316,8 @@ pub(super) fn sheet(player: &Player, cx: &mut Context<Player>) -> gpui::Stateful
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .hover(|st| st.bg(t::accent()))
-                                        .child("Create")
+                                        .tooltip(super::icons::tip("Create the project"))
+                                        .child(super::icons::glyph("check", t::on_accent()))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.create_blank_project();
                                             cx.notify();
