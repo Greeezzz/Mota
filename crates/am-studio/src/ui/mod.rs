@@ -10,6 +10,7 @@ pub(crate) mod library;
 mod add_menu;
 mod effect_menu;
 mod export_menu;
+mod import_card;
 mod markers_menu;
 mod versions_menu;
 mod new_project;
@@ -253,6 +254,7 @@ pub fn render(player: &mut Player, window: &mut Window, cx: &mut Context<Player>
         )
         .child(timeline::render(player, cx))
         .child(import_sheet(player, window, cx))
+        .child(import_card::render(player))
         .child(export_card(player, cx))
         .child(export_menu::render(player, cx))
         .child(add_menu::render(player, cx))

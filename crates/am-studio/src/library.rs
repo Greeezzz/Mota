@@ -230,7 +230,7 @@ impl Player {
                 .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "alight" | "xml"))
         });
         if let Some(project) = project {
-            self.import(&project.clone());
+            self.begin_import(project.clone());
             return;
         }
         let items = self.add_to_library(paths);

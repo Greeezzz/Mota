@@ -20,6 +20,49 @@ const SETTLE: Duration = Duration::from_millis(1200);
 /// Long side of a project's thumbnail.
 const THUMB_SIDE: f32 = 360.0;
 
+/// A file kept as a project and read in, on its way to the editor.
+pub(crate) struct Opened {
+    entry: Entry,
+    known: bool,
+    loaded: Result<crate::Loaded, String>,
+}
+
+/// Where an import has got to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImportStep {
+    /// A link is being fetched.
+    Download,
+    /// The file is being kept and read.
+    Open,
+}
+
+/// An import in flight, for the card that shows it.
+pub(crate) struct Importing {
+    pub(crate) step: ImportStep,
+    /// The host of the link, or the name of the file.
+    pub(crate) label: String,
+    pub(crate) started: Instant,
+    pub(crate) step_started: Instant,
+    /// Where the download lands, so its growing size can be read.
+    pub(crate) file: Option<PathBuf>,
+    /// Size and time of a download that has finished.
+    pub(crate) downloaded: Option<(u64, Duration)>,
+}
+
+impl Importing {
+    pub(crate) fn new(step: ImportStep, label: String, file: Option<PathBuf>) -> Self {
+        let now = Instant::now();
+        Self {
+            step,
+            label,
+            started: now,
+            step_started: now,
+            file,
+            downloaded: None,
+        }
+    }
+}
+
 /// Everything saving needs, copied out so that a worker can do it.
 struct SaveJob {
     xml: Arc<String>,
@@ -299,34 +342,82 @@ impl Player {
         }
     }
 
-    /// Opens a file from outside: it is kept as a project first.
-    pub(crate) fn import(&mut self, path: &Path) {
-        match keep(&store::data_dir(), path) {
-            Ok((entry, known)) => {
-                let name = entry.meta.name.clone();
-                if self.open_project(entry) {
-                    self.url_open = false;
-                    self.url_text.clear();
-                    self.url_error = None;
-                    self.notice = Some(if known {
-                        format!("{name} is already in your projects")
-                    } else {
-                        format!("added {name} to your projects")
-                    });
+    /// Opens a file from outside: it is kept as a project and read on a worker,
+    /// so the screen keeps moving while a big preset comes apart.
+    pub(crate) fn begin_import(&mut self, path: PathBuf) {
+        let label = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "the file".into());
+        let now = Instant::now();
+        let step_was_download = self.importing.as_ref().is_some_and(|i| i.step == ImportStep::Download);
+        let mut state = match self.importing.take() {
+            Some(state) if step_was_download => state,
+            _ => Importing::new(ImportStep::Open, label, None),
+        };
+        if step_was_download {
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            state.downloaded = Some((size, state.step_started.elapsed()));
+        }
+        state.step = ImportStep::Open;
+        state.step_started = now;
+        state.file = None;
+        self.importing = Some(state);
+        self.url_error = None;
+        let job = self.job.clone();
+        std::thread::Builder::new()
+            .name("import".into())
+            .spawn(move || {
+                let outcome = match keep(&store::data_dir(), &path) {
+                    Ok((entry, known)) => {
+                        let loaded = crate::read_loaded(&entry.project());
+                        Ok(crate::Work::Opened(Box::new(Opened { entry, known, loaded })))
+                    }
+                    Err(e) => {
+                        println!("failed to import {}: {e}", path.display());
+                        Err(e)
+                    }
+                };
+                if let Ok(mut slot) = job.lock() {
+                    *slot = Some(outcome);
                 }
-            }
-            Err(e) => {
-                println!("failed to import {}: {e}", path.display());
-                self.notice = Some(e.clone());
-                self.url_error = Some(e);
-            }
+            })
+            .ok();
+    }
+
+    /// The worker is done: open what it made.
+    pub(crate) fn finish_import(&mut self, opened: Opened) {
+        let Opened { entry, known, loaded } = opened;
+        let name = entry.meta.name.clone();
+        self.importing = None;
+        if self.open_project_with(entry, loaded) {
+            self.url_open = false;
+            self.url_text.clear();
+            self.url_error = None;
+            self.notice = Some(if known {
+                format!("{name} is already in your projects")
+            } else {
+                format!("added {name} to your projects")
+            });
+        } else {
+            self.url_error = self.notice.clone();
         }
     }
 
-    pub(crate) fn open_project(&mut self, mut entry: Entry) -> bool {
+    pub(crate) fn open_project(&mut self, entry: Entry) -> bool {
+        let loaded = crate::read_loaded(&entry.project());
+        self.open_project_with(entry, loaded)
+    }
+
+    /// Opens a project whose file has already been read (by a worker).
+    pub(crate) fn open_project_with(
+        &mut self,
+        mut entry: Entry,
+        loaded: Result<crate::Loaded, String>,
+    ) -> bool {
         self.flush();
         let before = self.opened;
-        self.load(&entry.project());
+        self.take_loaded(&entry.project(), loaded);
         if self.opened == before {
             self.notice = self.error.clone();
             return false;

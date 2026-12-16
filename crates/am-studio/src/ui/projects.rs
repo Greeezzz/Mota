@@ -103,18 +103,22 @@ pub(super) fn render(
                 .flex_col()
                 .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(t::panel()))
                 .on_drop(cx.listener(|this, files: &ExternalPaths, _, cx| {
-                    for path in files.paths() {
-                        this.import(path);
-                        // One project opens; the rest wait for another drop.
-                        if this.loaded.is_some() {
-                            break;
-                        }
+                    // One project opens; the rest wait for another drop.
+                    let is_project = |p: &&std::path::PathBuf| {
+                        p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                            matches!(e.to_ascii_lowercase().as_str(), "alight" | "xml")
+                        })
+                    };
+                    let first = files.paths().iter().find(is_project).or(files.paths().first());
+                    if let Some(path) = first {
+                        this.begin_import(path.clone());
                     }
                     cx.notify();
                 }))
                 .child(grid),
         )
         .child(super::import_sheet(player, window, cx))
+        .child(super::import_card::render(player))
         .child(super::new_project::sheet(player, cx))
 }
 

@@ -44,11 +44,22 @@ use gpui::{
     Window, WindowBounds, WindowOptions,
 };
 
+impl std::fmt::Debug for Work {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Work::Load(_) => "Work::Load",
+            Work::Opened(_) => "Work::Opened",
+            _ => "Work",
+        })
+    }
+}
+
 /// Something that had to run off the UI thread: a download, or a file picker.
-#[derive(Debug)]
 pub(crate) enum Work {
-    /// Open this project.
+    /// Read this file in as a project and open it.
     Load(PathBuf),
+    /// A file kept as a project and read, ready to open.
+    Opened(Box<project::Opened>),
     /// Put these files in the library.
     Add(Vec<PathBuf>),
     /// Put these files in the library, the first as a new layer too.
@@ -259,6 +270,8 @@ struct Player {
     pub(crate) url_open: bool,
     pub(crate) url_text: String,
     pub(crate) url_error: Option<String>,
+    /// A link being fetched or a file being read, for the progress card.
+    pub(crate) importing: Option<project::Importing>,
     url_focus: gpui::FocusHandle,
     /// The new-project sheet: its choices and the fields that take typing.
     pub(crate) blank: project::Blank,
@@ -336,6 +349,29 @@ fn share_package_url(link: &str) -> Option<String> {
     ))
 }
 
+/// Where a link is downloaded to: the same name every time, by kind.
+pub(crate) fn download_path(url: &str) -> PathBuf {
+    let trimmed = url.trim();
+    let trimmed = share_package_url(trimmed).unwrap_or_else(|| trimmed.to_string());
+    let ext = if trimmed.to_lowercase().contains(".xml") {
+        "xml"
+    } else {
+        "alight"
+    };
+    std::env::temp_dir().join(format!("mota-import.{ext}"))
+}
+
+/// The part of a link worth showing: its host.
+fn link_label(url: &str) -> String {
+    url.trim()
+        .split("://")
+        .nth(1)
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .filter(|host| !host.is_empty())
+        .unwrap_or("the link")
+        .to_string()
+}
+
 pub(crate) fn fetch_project(url: &str) -> Result<PathBuf, String> {
     let trimmed = url.trim();
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
@@ -346,12 +382,7 @@ pub(crate) fn fetch_project(url: &str) -> Result<PathBuf, String> {
     // is - and that name needs no token.
     let trimmed = share_package_url(trimmed).unwrap_or_else(|| trimmed.to_string());
     let trimmed = trimmed.as_str();
-    let ext = if trimmed.to_lowercase().contains(".xml") {
-        "xml"
-    } else {
-        "alight"
-    };
-    let out = std::env::temp_dir().join(format!("mota-import.{ext}"));
+    let out = download_path(trimmed);
     let output = am_media::quiet("curl")
         .args(["-L", "--fail", "-sS", "-o"])
         .arg(&out)
@@ -800,7 +831,7 @@ impl Player {
         let mut player = Self {
             loaded: None,
             playhead_ms: 0.0,
-            playing: true,
+            playing: false,
             last_tick: None,
             error: None,
             preview: preview::Preview::new(gpu.clone()),
@@ -858,6 +889,7 @@ impl Player {
             url_open: std::env::var("MOTA_SHEET").is_ok(),
             url_text: String::new(),
             url_error: None,
+            importing: None,
             url_focus: cx.focus_handle(),
             // `MOTA_NEW=1` opens the new-project sheet at launch, like `MOTA_SHEET`.
             blank: project::Blank {
@@ -880,7 +912,7 @@ impl Player {
         player.adopt_last_download();
         player.refresh_projects();
         if let Some(p) = source {
-            player.import(&p);
+            player.begin_import(p);
         }
         player
     }
@@ -901,7 +933,8 @@ impl Player {
                     let saved = this.autosave();
                     let exporting = this.poll_export();
                     let mixed = this.tick_mix();
-                    if this.poll_job() || fresh || saved || exporting || mixed {
+                    let importing = this.importing.is_some();
+                    if this.poll_job() || fresh || saved || exporting || mixed || importing {
                         cx.notify();
                     }
                 })
@@ -930,7 +963,8 @@ impl Player {
         let job = self.job.lock().ok().and_then(|mut slot| slot.take());
         let Some(job) = job else { return false };
         match job {
-            Ok(Work::Load(path)) => self.import(&path),
+            Ok(Work::Load(path)) => self.begin_import(path),
+            Ok(Work::Opened(opened)) => self.finish_import(*opened),
             Ok(Work::Add(paths)) => self.drop_files(&paths, None),
             Ok(Work::AddLayer(paths)) => {
                 let at_ms = self.playhead_ms as i64;
@@ -972,6 +1006,7 @@ impl Player {
                 ));
             }
             Err(message) => {
+                self.importing = None;
                 self.notice = Some(message.clone());
                 self.url_error = Some(message);
             }
@@ -987,7 +1022,15 @@ impl Player {
         let url = self.url_text.trim().to_string();
         let job = self.job.clone();
         self.url_error = None;
-        self.notice = Some("downloading...".into());
+        self.notice = None;
+        let target = download_path(&url);
+        // A leftover from an earlier link would otherwise read as progress.
+        let _ = std::fs::remove_file(&target);
+        self.importing = Some(project::Importing::new(
+            project::ImportStep::Download,
+            link_label(&url),
+            Some(target),
+        ));
         std::thread::spawn(move || {
             let outcome = match fetch_project(&url) {
                 Ok(path) => Ok(Work::Load(path)),
@@ -1809,69 +1852,11 @@ impl Player {
     }
 
     fn load(&mut self, path: &std::path::Path) {
-        let is_xml = path.extension().and_then(|e| e.to_str()) == Some("xml");
-        let result = if is_xml {
-            std::fs::read_to_string(path)
-                .map_err(|e| e.to_string())
-                .and_then(|xml| {
-                    let scene = parse_scene(&xml).map_err(|e| e.to_string())?;
-                    Ok((xml, scene))
-                })
-                .map(|(xml, scene)| {
-                    let missing_fonts = missing_fonts_in(&scene);
-                    Loaded {
-                        scene,
-                        source: path.to_path_buf(),
-                        // A bare XML has no package to take bytes from, so media
-                        // layers fall back to their placeholder tint.
-                        missing_media: 0,
-                        media: Arc::new(MediaStore::new()),
-                        missing_fonts,
-                        soundtrack: None,
-                        soundtrack_delay_ms: 0,
-                        replaced: Default::default(),
-                        xml: Arc::new(xml),
-                        serial: 0,
-                        xml_name: path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned(),
-                        pastes: Vec::new(),
-                    }
-                })
-        } else {
-            open_package(&path.to_string_lossy())
-                .map(|pkg| {
-                    let mut media = media_store_for(&pkg);
-                    media.set_video_side(Some(PREVIEW_VIDEO_SIDE));
-                    // A preset may point at font bytes it carries
-                    // (`am-internal:///<sha1>`) instead of a Google family;
-                    // those have to be in the store before the missing list is
-                    // worked out, or a font that is right there reads as absent.
-                    install_package_fonts(&pkg);
-                    let missing_fonts = missing_fonts_in(&pkg.scene);
-                    let sound = audio_temp_for(&pkg.scene, &pkg);
-                    let soundtrack_delay_ms = sound.as_ref().map_or(0, |a| a.delay_ms);
-                    let soundtrack = sound.map(|a| a.path);
-                    Loaded {
-                        scene: pkg.scene,
-                        source: path.to_path_buf(),
-                        missing_media: pkg.missing.len(),
-                        media: Arc::new(media),
-                        missing_fonts,
-                        soundtrack,
-                        soundtrack_delay_ms,
-                        replaced: Default::default(),
-                        xml: Arc::new(pkg.xml),
-                        serial: 0,
-                        xml_name: pkg.xml_name,
-                        pastes: Vec::new(),
-                    }
-                })
-                .map_err(|e| e.to_string())
-        };
+        self.take_loaded(path, read_loaded(path));
+    }
 
+    /// Takes what `read_loaded` made as the open project.
+    pub(crate) fn take_loaded(&mut self, path: &std::path::Path, result: Result<Loaded, String>) {
         match result {
             Ok(mut loaded) => {
                 self.opened += 1;
@@ -1944,6 +1929,9 @@ impl Player {
                 self.thumbs.clear();
                 self.loaded = Some(loaded);
                 self.playhead_ms = 0.0;
+                // A project opens paused, on its first frame; play is the person's call.
+                self.playing = false;
+                self.last_tick = None;
                 self.mark = None;
                 self.error = None;
             }
@@ -2040,6 +2028,73 @@ fn mime_of(path: &std::path::Path) -> Option<&'static str> {
         "wav" => "audio/wav",
         _ => return None,
     })
+}
+
+/// Reads a project file into what the editor holds. Touches no UI state, so a
+/// worker thread can do it while the screen keeps moving.
+fn read_loaded(path: &std::path::Path) -> Result<Loaded, String> {
+        let is_xml = path.extension().and_then(|e| e.to_str()) == Some("xml");
+        if is_xml {
+            std::fs::read_to_string(path)
+                .map_err(|e| e.to_string())
+                .and_then(|xml| {
+                    let scene = parse_scene(&xml).map_err(|e| e.to_string())?;
+                    Ok((xml, scene))
+                })
+                .map(|(xml, scene)| {
+                    let missing_fonts = missing_fonts_in(&scene);
+                    Loaded {
+                        scene,
+                        source: path.to_path_buf(),
+                        // A bare XML has no package to take bytes from, so media
+                        // layers fall back to their placeholder tint.
+                        missing_media: 0,
+                        media: Arc::new(MediaStore::new()),
+                        missing_fonts,
+                        soundtrack: None,
+                        soundtrack_delay_ms: 0,
+                        replaced: Default::default(),
+                        xml: Arc::new(xml),
+                        serial: 0,
+                        xml_name: path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned(),
+                        pastes: Vec::new(),
+                    }
+                })
+        } else {
+            open_package(&path.to_string_lossy())
+                .map(|pkg| {
+                    let mut media = media_store_for(&pkg);
+                    media.set_video_side(Some(PREVIEW_VIDEO_SIDE));
+                    // A preset may point at font bytes it carries
+                    // (`am-internal:///<sha1>`) instead of a Google family;
+                    // those have to be in the store before the missing list is
+                    // worked out, or a font that is right there reads as absent.
+                    install_package_fonts(&pkg);
+                    let missing_fonts = missing_fonts_in(&pkg.scene);
+                    let sound = audio_temp_for(&pkg.scene, &pkg);
+                    let soundtrack_delay_ms = sound.as_ref().map_or(0, |a| a.delay_ms);
+                    let soundtrack = sound.map(|a| a.path);
+                    Loaded {
+                        scene: pkg.scene,
+                        source: path.to_path_buf(),
+                        missing_media: pkg.missing.len(),
+                        media: Arc::new(media),
+                        missing_fonts,
+                        soundtrack,
+                        soundtrack_delay_ms,
+                        replaced: Default::default(),
+                        xml: Arc::new(pkg.xml),
+                        serial: 0,
+                        xml_name: pkg.xml_name,
+                        pastes: Vec::new(),
+                    }
+                })
+                .map_err(|e| e.to_string())
+        }
 }
 
 /// A temp file nobody else is using.
