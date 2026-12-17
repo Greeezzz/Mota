@@ -30,15 +30,16 @@ is in [`docs/ROADMAP.md`](docs/ROADMAP.md).
 | Effect parameter catalogue (315 effects, 2862 params) | generated |
 | Headless CLI | done |
 | Group/nested transforms | done, tested |
-| GPU effect renderer (wgpu) | 49 of 257 shader effects, tested |
-| Transform effects (shake2, swing2, oscillate3, scaleassist) | 4 of 25, tested |
+| GPU effect renderer (wgpu) | pixel effects are covered across the catalogue, tested |
+| Transform effects (shake2, swing2, oscillate3, scaleassist, …) | 17 transcribed natively, tested |
 | Backdrop effects | all 24 `blend-*`, plus `locallyApplied="false"` stack passes |
-| Remaining effects | not started |
+| Effect coverage | 269 of the 282 user-facing catalogue effects are acted on; the other 13 are the legacy v1 ids (`motionblur`, `oscillate`, `shake`, `spin`, `swing`, `zoomblur`), `star`, and the app's own test effects |
 | Gradient fills (linear, radial, sweep) | done, tested |
 | Clipping masks (`clippingMask`) | done, tested |
 | Text (fonts, shaping, layout, drawn into the layer) | done, tested |
 | Media decoding | images in-process, video frames through ffmpeg |
-| Export | not started |
+| Export | mp4, mov, mkv, webm, gif, png, mp3 and the scene XML |
+| Editor | selection and handles, snapping, undo/redo, versions, keyframes, speed/freeze, clipping masks, markers, replace media, batch variants |
 
 ## Fonts
 
@@ -196,11 +197,13 @@ Time semantics that are easy to get wrong and are handled here:
 
 ## Not implemented
 
-* Rendering most of the 310 remaining effects. Their GLSL is proprietary; the
-  approach is to reimplement the popular ones in WGSL against the parameter
-  catalogue in `data/`, which is what produced the four colour effects above.
-* The 38 JS-scripted effects (`AM.simplexNoise`, `AM.log`, `AM.triangle`), which
-  would need a small script host.
+* Exact fidelity for every effect. Coverage is not the same as a match: some are
+  approximations (the `boxblur` family runs on the gaussian, `palette-map`'s four
+  custom palettes are left untouched), and the legacy v1 ids plus `star` have no
+  renderer. `tools/effect_score.py` measures where a render departs from the
+  app's own recording.
+* A script host for the JS effects. The ones that matter (shake, swing,
+  oscillate, …) are transcribed natively instead.
 * Alight Cloud share-link resolution. The share page only exposes a thumbnail;
   the package itself requires the app's authenticated API, so the workflow is
   "download the package, then open it here".

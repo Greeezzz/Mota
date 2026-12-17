@@ -15,15 +15,15 @@ the 315 effect definitions shipped in the app — not estimates. Re-run
 | Easing | done — the app's own 9 curves, including its bezier solver |
 | Timeline semantics | done — keyframe `t` is a fraction of the layer's window, ms/fps handling |
 | Player | done — GPUI window, play/pause, frame step |
-| Transform effects | 6 of 25 — `shake2`, `swing2`, `oscillate3`, `scaleassist`, `fade`, `randomdisplace` |
-| Pixel effects | 43 of 257 — 7 earlier ones, 24 `blend-*`, 10 colour, 2 UV remaps |
+| Transform effects | 17 transcribed natively, including `shake2`, `swing2`, `oscillate3`, `scaleassist`, `fade`, `randomdisplace` |
+| Pixel effects | 269 of the 282 user-facing catalogue effects are acted on; missing are the legacy v1 ids (`motionblur`, `oscillate`, `shake`, `spin`, `swing`, `zoomblur`), `star` and the app's own test effects. Coverage is not fidelity: see the measurement section |
 | Media decode | done — images in-process, video frames through ffmpeg |
 | Backdrop (`comp`) effects | done — 24 `blend-*`, plus `locallyApplied="false"` stack passes |
 | Text | font resolution, shaping, layout, rasterising, and drawn into the layer, so effects apply to it |
-| Export | done — `am-studio <file> --export out.mp4`, frames piped straight into ffmpeg |
-| Editor UI | not started — the window is a player, not an editor |
+| Export | done — mp4, mov, mkv, webm, gif, png, mp3 and the scene XML, from the window or `am-studio <file> --export out.mp4` |
+| Editor UI | done in the main — selection and handles, snapping, undo/redo, versions, keyframes, speed/freeze, clipping masks, markers, replace media, batch variants |
 
-187 tests, `cargo fmt --check` clean.
+459 tests passing.
 
 ## The effect catalogue, measured
 
