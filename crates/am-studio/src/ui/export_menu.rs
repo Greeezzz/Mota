@@ -80,6 +80,48 @@ pub fn render(player: &Player, cx: &mut Context<Player>) -> gpui::Stateful<gpui:
             );
         }
     }
+    list = list
+        .child(
+            div()
+                .pt_2()
+                .text_size(px(10.0))
+                .text_color(t::faint())
+                .child("BATCH"),
+        )
+        .child(
+            div()
+                .id("export-variants")
+                .h(px(36.0))
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_3()
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(|st| st.bg(t::elevated()))
+                .child(super::icons::glyph("video", t::muted()))
+                .child(
+                    div()
+                        .w(px(48.0))
+                        .flex_shrink_0()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(t::text())
+                        .child("Many"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(t::muted())
+                        .child("One video per photo: swap, export, repeat"),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_variants();
+                    cx.notify();
+                })),
+        );
     list = list.child(
         div()
             .pt_2()

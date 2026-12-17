@@ -60,6 +60,7 @@ icons! {
     "check" => r#"<path d="M5 12l5 5 9-10" stroke-width="3"/>"#,
     "close" => r#"<path d="M6 6l12 12M18 6L6 18"/>"#,
     "duplicate" => r#"<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 4H6a2 2 0 00-2 2v10M14 11v6M11 14h6"/>"#,
+    "folder" => r#"<path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z"/>"#,
     "video" => r#"<rect x="3" y="6" width="13" height="12" rx="2"/><path d="M16 10l5-3v10l-5-3z"/>"#,
     "sound" => r#"<path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/>"#,
     "text" => r#"<path d="M5 6V4h14v2M12 4v16M9 20h6"/>"#,

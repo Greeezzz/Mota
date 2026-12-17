@@ -488,6 +488,10 @@ impl Player {
 
     /// Writes an edit that has settled. Returns whether there is news to show.
     pub(crate) fn autosave(&mut self) -> bool {
+        // A batch has photos in the project that are not the person's edit.
+        if self.variant_run.is_some() {
+            return false;
+        }
         if self.saving.as_ref().is_some_and(|s| s.is_finished()) {
             let done = self.saving.take().and_then(|s| s.join().ok());
             if let Some(Err(e)) = done {

@@ -21,6 +21,7 @@ mod library;
 mod project;
 mod prof;
 mod store;
+mod variants;
 mod versions;
 mod preview;
 mod slots;
@@ -78,6 +79,10 @@ pub(crate) enum Work {
     FramePng(PathBuf),
     /// Something else written whole, said in words, and where.
     Written(String, PathBuf),
+    /// Photos picked for a batch.
+    VariantFiles(Vec<PathBuf>),
+    /// Where a batch's videos go.
+    VariantFolder(PathBuf),
     /// A font file the user picked, and its bytes.
     Font(PathBuf, Vec<u8>),
 }
@@ -262,6 +267,12 @@ struct Player {
     /// The Versions panel, with the versions it lists.
     pub(crate) versions_open: bool,
     pub(crate) version_list: Vec<versions::Version>,
+    /// The Variants panel: what a batch will do, the batch under way, and how
+    /// the last one ended.
+    pub(crate) variants_open: bool,
+    pub(crate) variant_plan: variants::Plan,
+    pub(crate) variant_run: Option<variants::Run>,
+    pub(crate) variant_report: Option<variants::Report>,
     /// Edits at the playhead put keys on what is already animated.
     pub(crate) autokey: bool,
     /// Work finished by a worker thread, picked up by the poll loop.
@@ -882,6 +893,10 @@ impl Player {
             marker_focus: cx.focus_handle(),
             versions_open: false,
             version_list: Vec::new(),
+            variants_open: false,
+            variant_plan: variants::Plan::default(),
+            variant_run: None,
+            variant_report: None,
             autokey: false,
             job: Arc::new(Mutex::new(None)),
             // `MOTA_SHEET=1` opens the import sheet at launch: a way to see it
@@ -971,6 +986,8 @@ impl Player {
                 self.drop_files(&paths, Some(library::Onto::New { at_ms }));
             }
             Ok(Work::Replace(uri, path)) => self.replace_media(&uri, &path),
+            Ok(Work::VariantFiles(files)) => self.add_variant_files(files),
+            Ok(Work::VariantFolder(folder)) => self.variant_plan.folder = Some(folder),
             Ok(Work::SaveClip(path)) => {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 self.notice = Some(match self.save_clip(&path) {
@@ -1004,6 +1021,11 @@ impl Player {
                     "wrote {frames} frames to {}",
                     path.file_name().unwrap_or_default().to_string_lossy()
                 ));
+                self.variant_step(Ok(()));
+            }
+            Err(message) if self.variant_run.is_some() && message.starts_with("export ") => {
+                self.notice = Some(message.clone());
+                self.variant_step(Err(message));
             }
             Err(message) => {
                 self.importing = None;
@@ -1140,6 +1162,12 @@ impl Player {
     /// The worker gets a copy of the scene and media as they are now, so what
     /// was replaced and retyped is what comes out.
     fn begin_export_video(&mut self, format: export::Format) {
+        self.begin_export_video_to(format, None);
+    }
+
+    /// As `begin_export_video`, to a file already named when `to` is given,
+    /// with no dialog.
+    pub(crate) fn begin_export_video_to(&mut self, format: export::Format, to: Option<PathBuf>) {
         if self
             .export
             .as_ref()
@@ -1185,8 +1213,8 @@ impl Player {
             // is open, so it runs here with the rest of the work.
             // `MOTA_EXPORT_FILE` names the file up front: a way to run an
             // export without a pointer, and to prove the progress card paints.
-            let picked = std::env::var_os("MOTA_EXPORT_FILE")
-                .map(PathBuf::from)
+            let picked = to
+                .or_else(|| std::env::var_os("MOTA_EXPORT_FILE").map(PathBuf::from))
                 .or_else(|| {
                     rfd::FileDialog::new()
                         .set_file_name(&suggested)
@@ -1686,32 +1714,41 @@ impl Player {
     }
 
     fn replace_media(&mut self, uri: &str, path: &std::path::Path) {
+        self.put_media(uri, path, true);
+    }
+
+    /// Puts this file where the media of `uri` was. `keep` also adds it to the
+    /// library and says so; a batch does neither. False when it did not go in.
+    pub(crate) fn put_media(&mut self, uri: &str, path: &std::path::Path, keep: bool) -> bool {
         let Some(loaded) = self.loaded.as_mut() else {
-            return;
+            return false;
         };
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(e) => {
                 self.notice = Some(format!("could not read {name}: {e}"));
-                return;
+                return false;
             }
         };
         let is_sound = loaded.scene.audio.iter().any(|clip| clip.src == uri);
         let mut next = loaded.media.snapshot();
         if !next.replace(uri, mime_of(path), bytes) {
             self.notice = Some("that slot cannot take a file".into());
-            return;
+            return false;
         }
         // The old store stays in the history; its decoded frames need not.
         std::mem::replace(&mut loaded.media, Arc::new(next)).trim();
         loaded.replaced.insert(uri.to_string(), path.to_path_buf());
         self.thumbs.remove(uri);
-        self.add_to_library(&[path.to_path_buf()]);
-        self.notice = Some(format!("put in {}", ui::shorten(&name, 22)));
+        if keep {
+            self.add_to_library(&[path.to_path_buf()]);
+            self.notice = Some(format!("put in {}", ui::shorten(&name, 22)));
+        }
         if is_sound {
             self.reload_soundtrack(uri, path);
         }
+        true
     }
 
     /// The preview and the export both read the sound from a file of our own,

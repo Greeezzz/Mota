@@ -12,6 +12,7 @@ mod effect_menu;
 mod export_menu;
 mod import_card;
 mod markers_menu;
+mod variants_menu;
 mod versions_menu;
 mod new_project;
 mod projects;
@@ -109,6 +110,13 @@ pub fn render(player: &mut Player, window: &mut Window, cx: &mut Context<Player>
             if this.versions_open {
                 if ev.keystroke.key == "escape" {
                     this.versions_open = false;
+                }
+                cx.notify();
+                return;
+            }
+            if this.variants_open {
+                if ev.keystroke.key == "escape" {
+                    this.variants_open = false;
                 }
                 cx.notify();
                 return;
@@ -261,6 +269,7 @@ pub fn render(player: &mut Player, window: &mut Window, cx: &mut Context<Player>
         .child(effect_menu::render(player, cx))
         .child(markers_menu::render(player, cx))
         .child(versions_menu::render(player, cx))
+        .child(variants_menu::render(player, cx))
         .child(style_sheet::render(player, cx))
         .children(held.then(|| follow_pointer(follow)))
 }
@@ -1113,6 +1122,20 @@ fn export_card(player: &Player, cx: &mut Context<Player>) -> gpui::Stateful<gpui
                 .border_1()
                 .border_color(t::border())
                 .shadow_lg()
+                .children(player.variant_run.as_ref().map(|run| {
+                    div()
+                        .max_w_full()
+                        .text_xs()
+                        .font_family(t::MONO)
+                        .text_color(t::accent())
+                        .truncate()
+                        .child(format!(
+                            "VIDEO {} OF {}  ·  {}",
+                            run.next + 1,
+                            run.total(),
+                            run.current
+                        ))
+                }))
                 .child(
                     div()
                         .flex()
