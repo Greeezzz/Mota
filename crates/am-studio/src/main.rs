@@ -21,6 +21,7 @@ mod library;
 mod project;
 mod prof;
 mod store;
+mod range;
 mod variants;
 mod versions;
 mod preview;
@@ -256,6 +257,9 @@ struct Player {
     export_seen: u32,
     /// The list of formats to take the project out as is open.
     pub(crate) export_menu: bool,
+    /// The part of the project an export is cut to: the serial of the project
+    /// it was set in, and the in and out times. Another project ignores it.
+    pub(crate) export_range: Option<(u64, f64, f64)>,
     pub(crate) add_menu: bool,
     pub(crate) effect_menu: bool,
     /// The kind the Effect menu is narrowed to; `None` shows them all.
@@ -885,6 +889,7 @@ impl Player {
             export: None,
             export_seen: 0,
             export_menu: false,
+            export_range: None,
             add_menu: false,
             effect_menu: false,
             effect_group: None,
@@ -1198,6 +1203,7 @@ impl Player {
                 delay_ms,
             })
         });
+        let window = self.export_window();
         let suggested = format!("{}.{}", self.file_stem_for(&source), format.ext());
         let job = self.job.clone();
         let progress = export::Progress::new();
@@ -1236,8 +1242,8 @@ impl Player {
                 out: out.to_string_lossy().to_string(),
                 fps: None,
                 long_side: None,
-                from_ms: None,
-                to_ms: None,
+                from_ms: window.map(|(from, _)| from),
+                to_ms: window.map(|(_, to)| to),
             };
             let gpu = Gpu::new();
             let result = export::run(

@@ -56,7 +56,8 @@ pub(crate) struct Hold {
 }
 
 pub(crate) enum Gesture {
-    Scrub,
+    /// The playhead follows the pointer; the time it has caught on, if any.
+    Scrub(Option<i64>),
     Hold(Box<Hold>),
 }
 
@@ -67,6 +68,16 @@ pub(crate) struct Track {
     pub(crate) ruler: Rc<RefCell<Option<Bounds<Pixels>>>>,
     /// The column of rows, scrolled as it is on screen.
     pub(crate) rows: Rc<RefCell<Option<Bounds<Pixels>>>>,
+}
+
+/// The marker nearest `ms`, if one is within `reach` milliseconds.
+fn nearest_mark(ms: f64, marks: &[f64], reach: f64) -> Option<i64> {
+    marks
+        .iter()
+        .copied()
+        .filter(|m| (m - ms).abs() <= reach)
+        .min_by(|a, b| (a - ms).abs().total_cmp(&(b - ms).abs()))
+        .map(|m| m.round() as i64)
 }
 
 /// The change to a drag of `by` that puts one of `edges` exactly on one of
@@ -120,16 +131,31 @@ impl Player {
         })
     }
 
-    fn scrub_to(&mut self, at: Point<Pixels>) {
-        if let Some(ms) = self.time_at(at.x) {
-            self.playing = false;
-            self.playhead_ms = ms;
-        }
+    /// Runs the playhead to the pointer, catching on a marker, the start or the
+    /// end when one is within reach. Returns the time it caught on.
+    fn scrub_to(&mut self, at: Point<Pixels>) -> Option<i64> {
+        let ms = self.time_at(at.x)?;
+        self.playing = false;
+        let width = (*self.track.ruler.borrow())
+            .map_or(0.0, |area| f64::from(f32::from(area.size.width)));
+        let reach = if width > 0.0 {
+            f64::from(REACH) * self.duration_ms() / width
+        } else {
+            0.0
+        };
+        let marks = self
+            .loaded
+            .as_ref()
+            .map(|l| l.scene.bookmarks.clone())
+            .unwrap_or_default();
+        let caught = nearest_mark(ms, &marks, reach);
+        self.playhead_ms = caught.map_or(ms, |m| m as f64);
+        caught
     }
 
     pub(crate) fn begin_scrub(&mut self, at: Point<Pixels>) {
-        self.gesture = Some(Gesture::Scrub);
-        self.scrub_to(at);
+        let caught = self.scrub_to(at);
+        self.gesture = Some(Gesture::Scrub(caught));
     }
 
     /// A press on a layer's bar, one of its ends, or its row.
@@ -195,9 +221,9 @@ impl Player {
     pub(crate) fn gesture_to(&mut self, at: Point<Pixels>) {
         let mut hold = match self.gesture.take() {
             None => return,
-            Some(Gesture::Scrub) => {
-                self.scrub_to(at);
-                self.gesture = Some(Gesture::Scrub);
+            Some(Gesture::Scrub(_)) => {
+                let caught = self.scrub_to(at);
+                self.gesture = Some(Gesture::Scrub(caught));
                 return;
             }
             Some(Gesture::Hold(hold)) => hold,
@@ -401,5 +427,14 @@ mod tests {
         assert_eq!(neighbour(&homes, 3, 4), Some(4));
         // And one inside the group cannot leave it.
         assert_eq!(neighbour(&homes, 3, 1), None);
+    }
+
+    #[test]
+    fn the_playhead_catches_the_nearest_marker_within_reach() {
+        let marks = [500.0, 620.0, 2000.0];
+        assert_eq!(nearest_mark(590.0, &marks, 40.0), Some(620));
+        assert_eq!(nearest_mark(560.0, &marks, 40.0), None);
+        assert_eq!(nearest_mark(1990.0, &marks, 40.0), Some(2000));
+        assert_eq!(nearest_mark(100.0, &[], 40.0), None);
     }
 }

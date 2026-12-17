@@ -503,7 +503,7 @@ fn run_with(
     if let Some(audio) = audio {
         // The frames must stay input 0: `-map 0:v:0` below is what keeps the
         // soundtrack from being dropped when two files are muxed.
-        cmd.args(audio_input(audio));
+        cmd.args(audio_input(audio, from));
     }
     if container == Container::Video {
         cmd.args(encoder.args());
@@ -693,13 +693,22 @@ fn frame_workers(media: &MediaStore) -> u32 {
 }
 
 /// The arguments that put a soundtrack in front of the video input.
-fn audio_input(audio: &Audio) -> Vec<String> {
+fn audio_input(audio: &Audio, from_ms: f64) -> Vec<String> {
     let mut args = Vec::new();
-    if audio.delay_ms > 0 {
+    // The picture starts at `from_ms`, so the sound is cut to start there too:
+    // a clip that begins before it is skipped into, one that begins after it
+    // is still waited for.
+    let skip = (from_ms - audio.delay_ms as f64).max(0.0);
+    let wait = (audio.delay_ms as f64 - from_ms).max(0.0);
+    if skip > 0.0 {
+        args.push("-ss".into());
+        args.push(format!("{:.3}", skip / 1000.0));
+    }
+    if wait > 0.0 {
         // `-itsoffset` pushes the stream later, so a clip that starts at 500 ms
         // is not heard over the first half second of picture.
         args.push("-itsoffset".into());
-        args.push(format!("{:.3}", audio.delay_ms as f64 / 1000.0));
+        args.push(format!("{:.3}", wait / 1000.0));
     }
     args.push("-i".into());
     args.push(audio.path.to_string_lossy().to_string());
@@ -757,14 +766,28 @@ mod tests {
             delay_ms: 500,
         };
         assert_eq!(
-            audio_input(&audio),
+            audio_input(&audio, 0.0),
             vec!["-itsoffset", "0.500", "-i", "song.mp4"]
+        );
+        // Starting the picture at 2 s skips into the clip, and one that begins
+        // after that is waited for less.
+        assert_eq!(
+            audio_input(&audio, 2000.0),
+            vec!["-ss", "1.500", "-i", "song.mp4"]
+        );
+        assert_eq!(
+            audio_input(&audio, 200.0),
+            vec!["-itsoffset", "0.300", "-i", "song.mp4"]
         );
         let at_zero = Audio {
             path: PathBuf::from("song.mp4"),
             delay_ms: 0,
         };
-        assert_eq!(audio_input(&at_zero), vec!["-i", "song.mp4"]);
+        assert_eq!(audio_input(&at_zero, 0.0), vec!["-i", "song.mp4"]);
+        assert_eq!(
+            audio_input(&at_zero, 1000.0),
+            vec!["-ss", "1.000", "-i", "song.mp4"]
+        );
     }
 
     #[test]

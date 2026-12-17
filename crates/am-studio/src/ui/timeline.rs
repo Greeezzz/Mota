@@ -151,6 +151,7 @@ pub fn render(player: &mut Player, cx: &mut Context<Player>) -> gpui::Div {
             hold.restacking.then_some(hold.over).flatten(),
             hold.caught,
         ),
+        Some(Gesture::Scrub(caught)) => (None, *caught),
         _ => (None, None),
     };
 
@@ -509,6 +510,19 @@ pub fn render(player: &mut Player, cx: &mut Context<Player>) -> gpui::Div {
         .left(px(LABELS))
         .right(px(0.0))
         .child(playhead(player.playhead_ms / total));
+    // What an export leaves out, dimmed: before the in point and after the out.
+    if let Some((from, to)) = player.export_window() {
+        let shade = |left: f64, right: f64| {
+            div()
+                .absolute()
+                .top(px(0.0))
+                .bottom(px(0.0))
+                .left(relative((left / total).clamp(0.0, 1.0) as f32))
+                .w(relative(((right - left) / total).clamp(0.0, 1.0) as f32))
+                .bg(gpui::Hsla::from(gpui::rgba(0x0C0D1099)))
+        };
+        over_all = over_all.child(shade(0.0, from)).child(shade(to, total));
+    }
     if let Some(at) = caught {
         over_all = over_all.child(
             div()

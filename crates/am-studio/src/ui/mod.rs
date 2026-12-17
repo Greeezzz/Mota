@@ -166,6 +166,8 @@ pub fn render(player: &mut Player, window: &mut Window, cx: &mut Context<Player>
                 "h" if !held.control && !typing => this.toggle_hidden(),
                 "s" if !held.control && !held.alt && !typing => this.split_selected(),
                 "b" if !held.control && !held.alt && !typing => this.toggle_bookmark(),
+                "i" if !held.control && !held.alt && !typing => this.set_range_in(),
+                "o" if !held.control && !held.alt && !typing => this.set_range_out(),
                 "m" if !held.control && !held.alt && !typing => this.toggle_mute(),
                 "[" if !held.control && !held.alt && !typing => this.jump_marker(false),
                 "]" if !held.control && !held.alt && !typing => this.jump_marker(true),

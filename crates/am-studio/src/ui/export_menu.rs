@@ -80,6 +80,65 @@ pub fn render(player: &Player, cx: &mut Context<Player>) -> gpui::Stateful<gpui:
             );
         }
     }
+    let ranged = player.export_window().is_some();
+    let chip = |id: &'static str, label: &'static str| {
+        div()
+            .id(id)
+            .h(px(26.0))
+            .px_3()
+            .flex()
+            .items_center()
+            .rounded_md()
+            .border_1()
+            .border_color(t::border())
+            .text_xs()
+            .text_color(t::muted())
+            .cursor_pointer()
+            .hover(|st| st.bg(t::elevated()).text_color(t::text()))
+            .child(label)
+    };
+    list = list
+        .child(
+            div()
+                .pt_2()
+                .text_size(px(10.0))
+                .text_color(t::faint())
+                .child("RANGE  ·  video formats, from the playhead"),
+        )
+        .child(
+            div()
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .font_family(t::MONO)
+                        .text_color(if ranged { t::accent() } else { t::muted() })
+                        .child(player.range_label()),
+                )
+                .child(chip("range-in", "In  (I)").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.set_range_in();
+                        cx.notify();
+                    },
+                )))
+                .child(chip("range-out", "Out  (O)").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.set_range_out();
+                        cx.notify();
+                    },
+                )))
+                .children(ranged.then(|| {
+                    chip("range-clear", "Clear").on_click(cx.listener(|this, _, _, cx| {
+                        this.clear_range();
+                        cx.notify();
+                    }))
+                })),
+        );
     list = list
         .child(
             div()
