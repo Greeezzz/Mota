@@ -95,6 +95,37 @@ pub fn hash(bytes: &[u8]) -> String {
     sha1_smol::Sha1::from(bytes).digest().to_string()
 }
 
+/// One remembered choice, from `settings.txt` in the data folder.
+pub fn setting(name: &str) -> Option<String> {
+    read_setting(&data_dir(), name)
+}
+
+/// Remembers a choice, keeping the others.
+pub fn set_setting(name: &str, value: &str) -> std::io::Result<()> {
+    write_setting(&data_dir(), name, value)
+}
+
+fn read_setting(dir: &Path, name: &str) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join("settings.txt")).ok()?;
+    text.lines()
+        .filter_map(|line| line.split_once('='))
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| value.trim().to_string())
+}
+
+fn write_setting(dir: &Path, name: &str, value: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join("settings.txt");
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut text: String = old
+        .lines()
+        .filter(|line| line.split_once('=').is_some_and(|(key, _)| key != name))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    text.push_str(&format!("{name}={}\n", value.replace(['\r', '\n'], " ")));
+    write_whole(&path, text.as_bytes())
+}
+
 /// Writes beside and moves into place, so a failure half way leaves the old
 /// file as it was.
 pub fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -103,6 +134,25 @@ pub fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let part = PathBuf::from(part);
     std::fs::write(&part, bytes)?;
     std::fs::rename(&part, path)
+}
+
+const LOCK: &str = "open.lock";
+
+/// Notes that this run has the project open. Returns true when an earlier run
+/// left its note behind, which means it never got to close the project.
+pub fn session_open(dir: &Path) -> bool {
+    let lock = dir.join(LOCK);
+    let mine = std::process::id().to_string();
+    let earlier = std::fs::read_to_string(&lock)
+        .ok()
+        .is_some_and(|text| text.trim() != mine);
+    let _ = write_whole(&lock, mine.as_bytes());
+    earlier
+}
+
+/// Takes the note away: the project was closed the proper way.
+pub fn session_close(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(LOCK));
 }
 
 fn read_meta(dir: &Path) -> Option<Meta> {
@@ -295,5 +345,36 @@ mod tests {
         assert_eq!(items.len(), 3);
         assert_eq!(items.last().unwrap().kind, Kind::Sound);
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_setting_is_kept_and_changed_without_touching_the_others() {
+        let dir = std::env::temp_dir().join(format!("mota-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(read_setting(&dir, "preview"), None);
+        write_setting(&dir, "preview", "light").unwrap();
+        write_setting(&dir, "other", "x").unwrap();
+        write_setting(&dir, "preview", "sharp").unwrap();
+        assert_eq!(read_setting(&dir, "preview").as_deref(), Some("sharp"));
+        assert_eq!(read_setting(&dir, "other").as_deref(), Some("x"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_project_left_open_is_noticed_the_next_time() {
+        let dir = std::env::temp_dir().join(format!("mota-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A first run opens it and closes it properly.
+        assert!(!session_open(&dir));
+        session_close(&dir);
+        assert!(!session_open(&dir), "closed the proper way, nothing to report");
+        // Opening it again in the same run is not a crash.
+        assert!(!session_open(&dir));
+        // Another run's note, never taken away, is.
+        std::fs::write(dir.join(LOCK), "1").unwrap();
+        assert!(session_open(&dir));
+        session_close(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

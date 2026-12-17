@@ -15,12 +15,75 @@ use am_media::MediaStore;
 use am_render::Gpu;
 use gpui::RenderImage;
 
-/// Long side of the frames that are cached and played.
-const PLAY_SIDE: u32 = 540;
-/// Long side of the one frame shown while paused.
-const SHARP_SIDE: u32 = 720;
-/// The preview's own frame rate; a 60 fps project is shown at half of it.
-const MAX_FPS: f64 = 30.0;
+/// How much the preview spends on a picture. A slow machine keeps up at
+/// `Light`; a fast one can afford `Sharp`. Export is never affected.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Quality {
+    Light,
+    #[default]
+    Normal,
+    Sharp,
+}
+
+impl Quality {
+    pub const ALL: [Quality; 3] = [Quality::Light, Quality::Normal, Quality::Sharp];
+
+    /// Long side of the frames that are cached and played.
+    fn play_side(self) -> u32 {
+        match self {
+            Quality::Light => 320,
+            Quality::Normal => 540,
+            Quality::Sharp => 720,
+        }
+    }
+
+    /// Long side of the one frame shown while paused.
+    fn sharp_side(self) -> u32 {
+        match self {
+            Quality::Light => 540,
+            Quality::Normal => 720,
+            Quality::Sharp => 1080,
+        }
+    }
+
+    /// The preview's own frame rate; a 60 fps project is shown at a part of it.
+    fn max_fps(self) -> f64 {
+        match self {
+            Quality::Light => 20.0,
+            Quality::Normal | Quality::Sharp => 30.0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Quality::Light => "Light",
+            Quality::Normal => "Normal",
+            Quality::Sharp => "Sharp",
+        }
+    }
+
+    /// The next one round the circle, for a button that cycles.
+    pub fn next(self) -> Quality {
+        match self {
+            Quality::Light => Quality::Normal,
+            Quality::Normal => Quality::Sharp,
+            Quality::Sharp => Quality::Light,
+        }
+    }
+
+    /// The name it is kept under in the settings file.
+    pub fn key(self) -> &'static str {
+        match self {
+            Quality::Light => "light",
+            Quality::Normal => "normal",
+            Quality::Sharp => "sharp",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Quality> {
+        Quality::ALL.into_iter().find(|q| q.key() == key.trim())
+    }
+}
 /// Finished frames kept, in bytes.
 const BUDGET: usize = 256 << 20;
 
@@ -43,6 +106,7 @@ struct State {
     sharp: Option<(f64, Arc<RenderImage>)>,
     /// The newest picture drawn, shown when the wanted one is not ready.
     latest: Option<Arc<RenderImage>>,
+    quality: Quality,
     /// How long a draft frame has been taking.
     cost: Duration,
     /// Goes up whenever a picture arrives.
@@ -61,18 +125,18 @@ pub struct Preview {
     version: u64,
 }
 
-fn step_ms(scene: &Scene) -> f64 {
-    1000.0 / (scene.fps as f64).clamp(1.0, MAX_FPS)
+fn step_ms(scene: &Scene, quality: Quality) -> f64 {
+    1000.0 / (scene.fps as f64).clamp(1.0, quality.max_fps())
 }
 
-fn frame_count(scene: &Scene) -> u32 {
-    ((scene.total_time_ms as f64 / step_ms(scene)).ceil() as u32).max(1)
+fn frame_count(scene: &Scene, quality: Quality) -> u32 {
+    ((scene.total_time_ms as f64 / step_ms(scene, quality)).ceil() as u32).max(1)
 }
 
 /// The frame on screen at `ms`. The nudge keeps 500 ms at 30 fps on frame 15
 /// rather than a hair below it.
-fn index_at(scene: &Scene, ms: f64) -> u32 {
-    ((ms / step_ms(scene) + 1e-6) as u32).min(frame_count(scene) - 1)
+fn index_at(scene: &Scene, quality: Quality, ms: f64) -> u32 {
+    ((ms / step_ms(scene, quality) + 1e-6) as u32).min(frame_count(scene, quality) - 1)
 }
 
 fn sized(scene: &Scene, long_side: u32) -> (u32, u32) {
@@ -85,8 +149,8 @@ fn sized(scene: &Scene, long_side: u32) -> (u32, u32) {
 }
 
 /// How many draft frames fit in the budget.
-fn capacity(scene: &Scene) -> u32 {
-    let (w, h) = sized(scene, PLAY_SIDE);
+fn capacity(scene: &Scene, quality: Quality) -> u32 {
+    let (w, h) = sized(scene, quality.play_side());
     (BUDGET / (w as usize * h as usize * 4).max(1)).max(2) as u32
 }
 
@@ -99,10 +163,11 @@ enum Job {
 /// What is most worth drawing now.
 fn next_job(state: &State) -> Option<Job> {
     let scene = &state.source.as_ref()?.scene;
-    let total = frame_count(scene);
-    let step = step_ms(scene);
-    let here = index_at(scene, state.playhead_ms);
-    let window = capacity(scene).min(total);
+    let quality = state.quality;
+    let total = frame_count(scene, quality);
+    let step = step_ms(scene, quality);
+    let here = index_at(scene, quality, state.playhead_ms);
+    let window = capacity(scene, quality).min(total);
     let lead = if state.playing {
         // Enough ahead that the frame is done when the playhead gets there.
         let behind = !state.frames.contains_key(&here);
@@ -129,10 +194,11 @@ fn next_job(state: &State) -> Option<Job> {
 
 /// Makes room, dropping the frame the playhead will reach last.
 fn keep(state: &mut State, scene: &Scene, index: u32, image: Arc<RenderImage>) {
-    let total = frame_count(scene);
-    let here = index_at(scene, state.playhead_ms);
+    let quality = state.quality;
+    let total = frame_count(scene, quality);
+    let here = index_at(scene, quality, state.playhead_ms);
     state.frames.insert(index, image);
-    while state.frames.len() > capacity(scene) as usize {
+    while state.frames.len() > capacity(scene, quality) as usize {
         let Some(&far) = state
             .frames
             .keys()
@@ -153,7 +219,7 @@ fn blank() -> Arc<RenderImage> {
 
 fn run(shared: Arc<Shared>, gpu: Option<Arc<Gpu>>) {
     loop {
-        let (source, job) = {
+        let (source, job, quality) = {
             let Ok(mut state) = shared.state.lock() else {
                 return;
             };
@@ -162,7 +228,7 @@ fn run(shared: Arc<Shared>, gpu: Option<Arc<Gpu>>) {
                     return;
                 }
                 if let (Some(job), Some(source)) = (next_job(&state), state.source.clone()) {
-                    break (source, job);
+                    break (source, job, state.quality);
                 }
                 state = match shared.wake.wait(state) {
                     Ok(state) => state,
@@ -171,8 +237,11 @@ fn run(shared: Arc<Shared>, gpu: Option<Arc<Gpu>>) {
             }
         };
         let (ms, side) = match job {
-            Job::Draft(i) => (i as f64 * step_ms(&source.scene), PLAY_SIDE),
-            Job::Sharp(ms) => (ms, SHARP_SIDE),
+            Job::Draft(i) => (
+                i as f64 * step_ms(&source.scene, quality),
+                quality.play_side(),
+            ),
+            Job::Sharp(ms) => (ms, quality.sharp_side()),
         };
         let (w, h) = sized(&source.scene, side);
         let started = Instant::now();
@@ -198,7 +267,8 @@ fn run(shared: Arc<Shared>, gpu: Option<Arc<Gpu>>) {
         let current = state
             .source
             .as_ref()
-            .is_some_and(|s| s.version == source.version);
+            .is_some_and(|s| s.version == source.version)
+            && state.quality == quality;
         state.latest = Some(image.clone());
         state.revision += 1;
         if current {
@@ -251,6 +321,23 @@ impl Preview {
         self.shared.wake.notify_one();
     }
 
+    /// Draws at another quality from now on. What was drawn at the old one is
+    /// the wrong size, so it goes.
+    pub fn set_quality(&mut self, quality: Quality) {
+        self.with(|state| {
+            if state.quality != quality {
+                state.quality = quality;
+                state.frames.clear();
+                state.sharp = None;
+            }
+        });
+        self.shared.wake.notify_one();
+    }
+
+    pub fn quality(&self) -> Quality {
+        self.with(|state| state.quality).unwrap_or_default()
+    }
+
     /// For another project: nothing of the last one is worth showing.
     pub fn forget(&mut self) {
         self.with(|state| {
@@ -275,10 +362,11 @@ impl Preview {
             let moved = state.playhead_ms != playhead_ms || state.playing != playing;
             state.playhead_ms = playhead_ms;
             state.playing = playing;
+            let quality = state.quality;
             let index = state
                 .source
                 .as_ref()
-                .map(|s| index_at(&s.scene, playhead_ms));
+                .map(|s| index_at(&s.scene, quality, playhead_ms));
             let sharp = state
                 .sharp
                 .as_ref()
@@ -305,7 +393,7 @@ impl Preview {
             let Some(source) = &state.source else {
                 return Vec::new();
             };
-            let step = step_ms(&source.scene);
+            let step = step_ms(&source.scene, state.quality);
             let mut indices: Vec<u32> = state.frames.keys().copied().collect();
             indices.sort_unstable();
             runs(&indices)
@@ -386,5 +474,33 @@ mod tests {
     #[test]
     fn cached_frames_read_as_stretches() {
         assert_eq!(runs(&[0, 1, 2, 7, 9, 10]), vec![(0, 2), (7, 7), (9, 10)]);
+    }
+
+    #[test]
+    fn light_draws_fewer_and_smaller_frames_than_normal() {
+        let scene = am_import::parse_scene(
+            r#"<scene width="1080" height="1920" totalTime="1000" fps="60"></scene>"#,
+        )
+        .expect("parses");
+        assert_eq!(frame_count(&scene, Quality::Normal), 30);
+        assert_eq!(frame_count(&scene, Quality::Light), 20);
+        assert_eq!(sized(&scene, Quality::Light.play_side()), (180, 320));
+        assert!(
+            capacity(&scene, Quality::Light) > capacity(&scene, Quality::Sharp),
+            "a smaller picture lets more of them be kept"
+        );
+        // The same moment lands on a frame of each rate.
+        assert_eq!(index_at(&scene, Quality::Normal, 500.0), 15);
+        assert_eq!(index_at(&scene, Quality::Light, 500.0), 10);
+    }
+
+    #[test]
+    fn a_quality_is_kept_by_its_name() {
+        for q in Quality::ALL {
+            assert_eq!(Quality::from_key(q.key()), Some(q));
+            assert_eq!(Quality::from_key(&format!(" {}\n", q.key())), Some(q));
+        }
+        assert_eq!(Quality::from_key("ultra"), None);
+        assert_eq!(Quality::Sharp.next(), Quality::Light);
     }
 }

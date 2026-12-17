@@ -468,6 +468,9 @@ fn key_row(
                         })),
                 ),
         );
+        if let Some(easing) = player.easing_at_playhead() {
+            row = row.child(super::curve_graph::render(&easing));
+        }
     }
     row
 }

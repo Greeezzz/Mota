@@ -624,6 +624,22 @@ impl Player {
         Some(if on { edit::KeyState::Keyed } else { edit::KeyState::Animated })
     }
 
+    /// The curve that leaves the key at the playhead, on the first channel of the
+    /// one selected layer that has a key there.
+    pub(crate) fn easing_at_playhead(&self) -> Option<am_core::Easing> {
+        let loaded = self.loaded.as_ref()?;
+        let id = self.only_selected()?;
+        let layer = loaded.scene.all_layers().into_iter().find(|l| l.id == id)?;
+        let reach = self.key_reach();
+        let at = |t: f32| (layer.keyframe_ms(t) - self.playhead_ms).abs() <= reach;
+        let x = &layer.transform;
+        let found = |keys: Vec<(f32, am_core::Easing)>| keys.into_iter().find(|(t, _)| at(*t)).map(|k| k.1);
+        found(x.location.keyframes().iter().map(|k| (k.time, k.easing.clone())).collect())
+            .or_else(|| found(x.scale.keyframes().iter().map(|k| (k.time, k.easing.clone())).collect()))
+            .or_else(|| found(x.rotation.keyframes().iter().map(|k| (k.time, k.easing.clone())).collect()))
+            .or_else(|| found(x.opacity.keyframes().iter().map(|k| (k.time, k.easing.clone())).collect()))
+    }
+
     /// A key at the playhead on a channel of the selected layer, or none.
     pub(crate) fn toggle_key_on(&mut self, channel: edit::Channel) {
         let Some(id) = self.only_selected() else {

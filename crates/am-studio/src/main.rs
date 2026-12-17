@@ -849,7 +849,16 @@ impl Player {
             playing: false,
             last_tick: None,
             error: None,
-            preview: preview::Preview::new(gpu.clone()),
+            preview: {
+                let mut preview = preview::Preview::new(gpu.clone());
+                if let Some(quality) = store::setting("preview")
+                    .as_deref()
+                    .and_then(preview::Quality::from_key)
+                {
+                    preview.set_quality(quality);
+                }
+                preview
+            },
             projects: Vec::new(),
             current: None,
             card_thumbs: Default::default(),
@@ -1277,6 +1286,14 @@ impl Player {
                 *slot = Some(job_result);
             }
         });
+    }
+
+    /// Light, Normal, Sharp, and round again; kept for next time.
+    pub(crate) fn cycle_preview_quality(&mut self) {
+        let next = self.preview.quality().next();
+        self.preview.set_quality(next);
+        let _ = store::set_setting("preview", next.key());
+        self.notice = Some(format!("preview: {}", next.label().to_lowercase()));
     }
 
     /// The frame under the playhead, at the scene's own size, as a PNG.
@@ -2369,7 +2386,7 @@ fn main() {
                 window.focus(&handle);
                 let closing = player.clone();
                 window.on_window_should_close(cx, move |_, cx| {
-                    closing.update(cx, |player, _| player.flush());
+                    closing.update(cx, |player, _| player.finish());
                     true
                 });
                 player

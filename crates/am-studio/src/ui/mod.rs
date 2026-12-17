@@ -8,6 +8,7 @@ pub mod icons;
 pub(crate) mod inspector;
 pub(crate) mod library;
 mod add_menu;
+mod curve_graph;
 mod effect_menu;
 mod export_menu;
 mod import_card;
@@ -868,7 +869,7 @@ fn transport(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
     let total = player.duration_ms();
     let frame = (player.playhead_ms / 1000.0 * fps as f64).floor() as i64;
     let frames = (total / 1000.0 * fps as f64).floor() as i64;
-    let side = || div().w(px(190.0)).flex().items_center().gap_2().font_family(t::MONO);
+    let side = || div().w(px(230.0)).flex().items_center().gap_2().font_family(t::MONO);
     let undo = history_button(
         "undo",
         "Undo  (Ctrl+Z)",
@@ -969,6 +970,28 @@ fn transport(player: &Player, cx: &mut Context<Player>) -> gpui::Div {
                 .justify_end()
                 .text_xs()
                 .text_color(t::faint())
+                .child(
+                    div()
+                        .id("preview-quality")
+                        .h(px(22.0))
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(t::border())
+                        .text_color(t::muted())
+                        .cursor_pointer()
+                        .hover(|st| st.bg(t::elevated()).text_color(t::text()))
+                        .tooltip(icons::tip(
+                            "Preview quality: Light keeps up on a slow machine. Export is not affected.",
+                        ))
+                        .child(player.preview.quality().label())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cycle_preview_quality();
+                            cx.notify();
+                        })),
+                )
                 .child(format!("frame {frame} / {frames}")),
         )
 }

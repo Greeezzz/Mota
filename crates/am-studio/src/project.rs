@@ -416,11 +416,25 @@ impl Player {
         loaded: Result<crate::Loaded, String>,
     ) -> bool {
         self.flush();
+        // Leaving the one that is open: it is closed the proper way.
+        if let Some(old) = &self.current {
+            if old.dir != entry.dir {
+                store::session_close(&old.dir);
+            }
+        }
         let before = self.opened;
         self.take_loaded(&entry.project(), loaded);
         if self.opened == before {
             self.notice = self.error.clone();
             return false;
+        }
+        // A note left from a run that never closed this project: it ended
+        // abruptly. What was settled is on disk; keep it as a version too.
+        let left_open = store::session_open(&entry.dir);
+        if left_open {
+            if let Some(loaded) = &self.loaded {
+                let _ = crate::versions::keep(&entry.dir, "Recovered", &loaded.xml);
+            }
         }
         entry.meta.used = store::now_ms();
         if let Err(e) = entry.write_meta() {
@@ -434,12 +448,18 @@ impl Player {
         if thumbless {
             self.dirty = Some(Instant::now());
         }
+        if left_open {
+            self.notice = Some("Mota closed unexpectedly last time: your last autosave is open, and kept as a version".into());
+        }
         true
     }
 
     /// Back to the project page.
     pub(crate) fn close_project(&mut self) {
         self.flush();
+        if let Some(open) = &self.current {
+            store::session_close(&open.dir);
+        }
         self.audio = None;
         if let Some(old) = self.loaded.take() {
             for path in old.soundtrack.into_iter().chain(self.old_sounds.drain(..)) {
@@ -512,6 +532,14 @@ impl Player {
             }
         }
         false
+    }
+
+    /// The window is closing: write what is left, and say the project closed fine.
+    pub(crate) fn finish(&mut self) {
+        self.flush();
+        if let Some(open) = &self.current {
+            store::session_close(&open.dir);
+        }
     }
 
     /// Writes whatever is not written yet, now: before the project is closed.
